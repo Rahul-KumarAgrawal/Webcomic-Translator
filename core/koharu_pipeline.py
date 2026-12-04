@@ -31,17 +31,19 @@ class KoharuPipeline:
     6. Rendering (Pillow)
     """
     def __init__(self, cfg):
+        from core.model_paths import MODELS_DIR
         self.cfg = cfg
-        self.models_dir = Path(r"D:\Translate\Translator\Pipeline Koharu")
+        self.models_dir = MODELS_DIR
         self.device = "cuda" # Assumes CUDA is available
         self._load_models()
 
     def _load_models(self):
+        from core.model_paths import detection_path, ocr_path
         logger.info("[Koharu] Initialising models from %s...", self.models_dir)
         try:
             from ultralytics import YOLO
-            self.detector_text = YOLO(str(self.models_dir / "Detection and Layout" / "comic-text-segmenter.pt"))
-            self.detector_bubble = YOLO(str(self.models_dir / "Detection and Layout" / "comic-speech-bubble-detector.pt"))
+            self.detector_text = YOLO(str(detection_path("comic-text-segmenter.pt")))
+            self.detector_bubble = YOLO(str(detection_path("comic-speech-bubble-detector.pt")))
             logger.info("[Koharu] YOLO Detectors loaded.")
         except ImportError:
             logger.warning("[Koharu] 'ultralytics' not installed. Text detection will be limited.")
@@ -50,7 +52,7 @@ class KoharuPipeline:
         try:
             from manga_ocr import MangaOcr
             # Uses manga-ocr-base
-            self.manga_ocr = MangaOcr(str(self.models_dir / "OCR" / "manga-ocr-base"))
+            self.manga_ocr = MangaOcr(str(ocr_path("manga-ocr-base")))
             logger.info("[Koharu] Manga OCR loaded.")
         except Exception as e:
             logger.warning("[Koharu] Manga-OCR failed to load: %s", e)

@@ -23,9 +23,9 @@ echo [SETUP] Working directory: %CD%
 REM -- Detect Python --
 set "PYTHON="
 
-if exist ".\python\python.exe" (
-    set "PYTHON=.\python\python.exe"
-    echo [SETUP] Using local Python: .\python\python.exe
+if exist ".\runtime\python\python.exe" (
+    set "PYTHON=.\runtime\python\python.exe"
+    echo [SETUP] Using local Python: .\runtime\python\python.exe
     goto :python_found
 )
 
@@ -77,19 +77,19 @@ pause & exit /b 1
 
 :install_standalone_python
 echo [SETUP] Downloading standalone Python 3.10...
-if not exist "python" mkdir python
+if not exist "runtime\python" mkdir runtime\python
 set "PY_ZIP=python310.zip"
 powershell -Command "Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.10.11/python-3.10.11-embed-amd64.zip' -OutFile '%PY_ZIP%' -UseBasicParsing"
 if errorlevel 1 (echo [ERROR] Download failed. & pause & exit /b 1)
-powershell -Command "Expand-Archive -Path '%PY_ZIP%' -DestinationPath '.\python' -Force"
+powershell -Command "Expand-Archive -Path '%PY_ZIP%' -DestinationPath '.\runtime\python' -Force"
 del /q "%PY_ZIP%"
-if exist "python\python310._pth" (
-    powershell -Command "(Get-Content 'python\python310._pth') -replace '#import site','import site' | Set-Content 'python\python310._pth'"
+if exist "runtime\python\python310._pth" (
+    powershell -Command "$c = (Get-Content 'runtime\python\python310._pth') -replace '#import site','import site'; if ($c -notcontains '..\..') { $c = $c -replace '^\.\.$', \"..`r`n..\..\" }; Set-Content 'runtime\python\python310._pth' $c"
 )
 powershell -Command "Invoke-WebRequest -Uri 'https://bootstrap.pypa.io/get-pip.py' -OutFile 'get-pip.py' -UseBasicParsing"
-.\python\python.exe get-pip.py --quiet
+.\runtime\python\python.exe get-pip.py --quiet
 del /q get-pip.py
-set "PYTHON=.\python\python.exe"
+set "PYTHON=.\runtime\python\python.exe"
 
 :python_found
 if not defined PYTHON (
@@ -100,28 +100,16 @@ for /f "tokens=*" %%V in ('"%PYTHON%" --version 2^>^&1') do echo [SETUP] Found: 
 
 REM -- Create Folders --
 echo [SETUP] Creating folder structure...
-for %%D in (input output logs fonts backups core memory memory\global memory\series model model\base model\finetuned model\training_data model\cache web web\templates web\static config) do (
+for %%D in (input output logs fonts core memory memory\global memory\series models models\detection models\ocr models\inpainting models\font models\upscaling models\translation models\translation\base models\translation\finetuned models\cache runtime deploy web web\templates web\static config) do (
     if not exist "%%D" mkdir "%%D"
 )
-for %%P in (core memory model web) do (
+for %%P in (core memory web) do (
     if not exist "%%P\__init__.py" type nul > "%%P\__init__.py"
 )
 
 REM -- Pip Setup --
 echo [SETUP] Updating pip...
-"%PYTHON%" -m pip install --upgrade pip --quiet
-
-REM -- Check for Tesseract --
-if not exist ".\Tesseract-OCR\tesseract.exe" (
-    echo.
-    echo  [!] WARNING: Tesseract-OCR not found in ./Tesseract-OCR/
-    echo      The Symbol Fallback and Tesseract Engine will not work.
-    echo      Download it here: https://github.com/UB-Mannheim/tesseract/wiki
-    echo.
-) else (
-    echo [SETUP] Tesseract-OCR engine found.
-)
-"%PYTHON%" -m pip install --upgrade pip setuptools wheel
+"%PYTHON%" -m pip install --upgrade pip setuptools wheel --quiet
 
 REM -- Check for Node.js (npx) for ngrok --
 call npx --version >nul 2>&1
@@ -158,7 +146,7 @@ echo [SETUP] Installing MIT/OCR components...
 
 REM -- Phase 4: Utilities & Elite Engines --
 echo [SETUP] Installing image processing and Elite Engines...
-"%PYTHON%" -m pip install pororo-ocr wget pytesseract
+"%PYTHON%" -m pip install pororo-ocr wget rfdetr==1.7.0
 "%PYTHON%" -m pip install scikit-image opencv-python Pillow pillow-avif-plugin ImageHash pyclipper shapely freetype-py git+https://github.com/facebookresearch/segment-anything.git
 "%PYTHON%" -m pip install transformers sentencepiece accelerate openai==1.63.0 tiktoken deepl groq google-genai py3langid==0.2.2 langdetect langcodes easyocr editdistance
 "%PYTHON%" -m pip install segmentation-models-pytorch safetensors
@@ -170,29 +158,35 @@ REM -- Phase 5: Rust Components --
 echo [SETUP] Installing MIT Rust components...
 "%PYTHON%" -m pip install --extra-index-url https://frederik-uni.github.io/manga-image-translator-rust/python/wheels/simple/ rusty-manga-image-translator 2>nul
 
-REM -- Phase 6: Database & Training Files --
+REM -- Phase 6: Database Initialization --
 echo [SETUP] Initializing database...
 "%PYTHON%" scripts\setup_init_db.py
-if not exist "model\training_data\approved_pairs.jsonl" type nul > "model\training_data\approved_pairs.jsonl"
-if not exist "model\training_data\rejected_pairs.jsonl" type nul > "model\training_data\rejected_pairs.jsonl"
 
 REM -- Phase 7: Model Downloads --
-echo [SETUP] Checking models...
-if not exist "models\inpainting\mayo_panel_cleaner.pt" (
-    echo [SETUP] Downloading specialized inpainting models...
+echo [SETUP] Checking current AI models in ./models/ ...
+set "NEED_MODELS=0"
+for %%M in (
+    "models\detection\ogkalu-text-stable"
+    "models\detection\ogkalu-bubble-stable\comic-speech-bubble-detector.pt"
+    "models\detection\koharu-layout-highres\model.safetensors"
+    "models\detection\comictextdetector.pt.onnx"
+    "models\ocr\hayai-ocr-v2.7-supernova\model.safetensors"
+    "models\ocr\baberu-ocr\onnx\vision_fp16.onnx"
+    "models\ocr\manga-ocr-base"
+    "models\ocr\manga-ocr-ar-experimental\model.safetensors"
+    "models\ocr\pororo"
+    "models\inpainting\mayo_panel_cleaner.pt"
+    "models\inpainting\aot-inpainting\aot.onnx"
+    "models\inpainting\ogkalu\lama-manga-dynamic.onnx"
+    "models\font\font-detection\font-detector_int8.onnx"
+) do (
+    if not exist "%%~M" set "NEED_MODELS=1"
+)
+if "!NEED_MODELS!"=="1" (
+    echo [SETUP] Downloading missing detection, OCR, inpainting, and font models...
     "%PYTHON%" scripts\download_new_models.py
-) else if not exist "Pipeline Koharu\Detection and Layout\models\ogkalu-text-stable" (
-    echo [SETUP] Downloading detection models...
-    "%PYTHON%" scripts\download_new_models.py
-) else if not exist "Pipeline Koharu\OCR\font-detection\font-detector_int8.onnx" (
-    echo [SETUP] Downloading new font-detection models...
-    "%PYTHON%" scripts\download_new_models.py
-) else if not exist "Pipeline Koharu\Inpainting\aot-inpainting\aot.onnx" (
-    echo [SETUP] Downloading AOT-Inpainting ONNX...
-    "%PYTHON%" scripts\download_new_models.py
-) else if not exist "Pipeline Koharu\Detection and Layout\models\detector_int8.onnx" (
-    echo [SETUP] Downloading combined models...
-    "%PYTHON%" scripts\download_new_models.py
+) else (
+    echo [SETUP] All required models already present in ./models/.
 )
 
 REM -- Final Verification --
@@ -204,6 +198,6 @@ if errorlevel 1 (
     echo [SETUP] All core packages verified.
 )
 
-echo %PYTHON%> .python_path.txt
+echo %PYTHON%> runtime\.python_path.txt
 echo [SETUP] Setup Complete!
 pause

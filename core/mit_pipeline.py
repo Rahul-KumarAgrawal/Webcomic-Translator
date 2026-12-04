@@ -25,23 +25,8 @@ logger = logging.getLogger(__name__)
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Force model downloads to D drive instead of wherever the package is installed
-cache_dir = os.path.join(_ROOT, "model", "cache")
-if not os.path.exists(cache_dir):
-    os.makedirs(cache_dir, exist_ok=True)
-os.environ["MIT_MODELS_DIR"] = os.path.join(_ROOT, "models")
-os.environ["HF_HOME"] = cache_dir
-os.environ["HUGGINGFACE_HUB_CACHE"] = cache_dir
-os.environ["TRANSFORMERS_CACHE"] = cache_dir
-os.environ["TORCH_HOME"] = cache_dir
-
-# Paddle caches (PaddleOCR / PaddlePaddle / PaddleX)
-paddle_cache = os.path.join(_ROOT, "model", "paddle_cache")
-os.makedirs(paddle_cache, exist_ok=True)
-os.environ["PPOCR_HOME"]   = paddle_cache
-os.environ["PADDLE_HOME"]  = paddle_cache
-os.environ["PADDLEX_HOME"] = paddle_cache
-os.environ["HUB_HOME"]     = paddle_cache
+from core.model_paths import configure_cache_env
+configure_cache_env()
 
 
 @dataclass

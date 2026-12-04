@@ -23,11 +23,13 @@ Routes:
   POST /settings/upload_font — upload a .ttf font file
 """
 
+import atexit
 import json
 import logging
 import os
 import queue
 import shutil
+import signal
 import site
 import sys
 import time
@@ -43,7 +45,7 @@ if _ROOT not in sys.path:
 # Fixes 'cudnn64_8.dll not found' (Error 126) by linking all required binaries.
 def _link_dlls():
     t0 = time.time()
-    cache_path = os.path.join(_ROOT, ".dll_paths.cache")
+    cache_path = os.path.join(_ROOT, "runtime", ".dll_paths.cache")
     
     # Try loading from cache first for instant startup
     if os.path.exists(cache_path):
@@ -97,6 +99,7 @@ def _link_dlls():
                 linked_count += 1
             except Exception: pass
             
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     with open(cache_path, "w") as f:
         f.write("\n".join(unique_dirs))
 
@@ -117,12 +120,11 @@ print(f"\n[DEBUG] Loading Inpainter from: {core.inpainter.__file__}\n")
 _session_lock = threading.Lock()
 
 SESSIONS_DIR  = os.path.join(_ROOT, "web", "sessions")
-BACKUPS_DIR   = os.path.join(_ROOT, "backups")
 FONTS_DIR     = os.path.join(_ROOT, "fonts")
 CONFIG_PATH   = os.path.join(_ROOT, "config", "settings.yaml")
 LOGS_DIR      = os.path.join(_ROOT, "logs")
 
-for d in [SESSIONS_DIR, BACKUPS_DIR, FONTS_DIR, LOGS_DIR]:
+for d in [SESSIONS_DIR, FONTS_DIR, LOGS_DIR]:
     os.makedirs(d, exist_ok=True)
 
 # ── Flask setup ───────────────────────────────────────────────────────────────
@@ -297,8 +299,8 @@ class TranslationQueue:
     def add(self, cbz_name: str, series: str,
             source_lang: str = "", target_lang: str = "eng_Latn",
             translation_engine: str = "nllb",
-            ocr_engine: str = "mit",
-            detection_engine: str = "mit",
+            ocr_engine: str = "auto",
+            detection_engine: str = "ogkalu_stable_dual",
             inpaint_engine: str = "lama",
             use_mit_pipeline: bool = False,
             use_koharu_pipeline: bool = False,
@@ -577,8 +579,8 @@ def upload():
     source_lang = request.form.get("source_lang", "").strip()   # "" = auto-detect
     target_lang = request.form.get("target_lang", "eng_Latn").strip() or "eng_Latn"
     engine      = request.form.get("translation_engine", "").strip() or _load_cfg().get("translation_engine", "nllb")
-    ocr_engine  = request.form.get("ocr_engine", "").strip() or _load_cfg().get("ocr_engine", "mit")
-    detection_engine = request.form.get("detection_engine", "").strip() or _load_cfg().get("detection_engine", "mit")
+    ocr_engine  = request.form.get("ocr_engine", "").strip() or _load_cfg().get("ocr_engine", "auto")
+    detection_engine = request.form.get("detection_engine", "").strip() or _load_cfg().get("detection_engine", "ogkalu_stable_dual")
     inpaint_engine = request.form.get("inpaint_engine", "").strip() or _load_cfg().get("inpaint_engine", "lama")
 
     # Pipeline routing
@@ -1251,16 +1253,18 @@ def settings_save():
     # Update output folder
     cfg["output_folder"] = request.form.get("output_folder", "./output").strip()
     cfg["gpu_device"]    = request.form.get("gpu_device", "cuda").strip()
-    cfg["ocr_engine"]    = request.form.get("ocr_engine", "mit").strip()
+    cfg["ocr_engine"]    = request.form.get("ocr_engine", "auto").strip()
     cfg["use_sam_masks"] = request.form.get("use_sam_masks") == "on"
     cfg["source_lang"]   = request.form.get("source_lang", "").strip()
     cfg["target_lang"]   = request.form.get("target_lang", "eng_Latn").strip()
-    cfg["detection_engine"] = request.form.get("detection_engine", "mit").strip()
+    cfg["detection_engine"] = request.form.get("detection_engine", "ogkalu_stable_dual").strip()
     cfg["inpaint_engine"] = request.form.get("inpaint_engine", "lama").strip()
     cfg["auto_detect_engine"] = request.form.get("auto_detect_engine", "gemini").strip()
-    cfg["auto_ocr_asian"] = request.form.get("auto_ocr_asian", "ogkalu_ocr").strip()
+    cfg["auto_ocr_japanese"] = request.form.get("auto_ocr_japanese", "hayai_ocr").strip()
+    cfg["auto_ocr_chinese"] = request.form.get("auto_ocr_chinese", "baberu_ocr").strip()
     cfg["auto_ocr_korean"] = request.form.get("auto_ocr_korean", "pororo").strip()
-    cfg["auto_ocr_others"] = request.form.get("auto_ocr_others", "paddle").strip()
+    cfg["auto_ocr_others"] = request.form.get("auto_ocr_others", "baberu_ocr").strip()
+    cfg.pop("auto_ocr_asian", None)
     
     try:
         cfg["webtoon_strip_height"] = int(request.form.get("webtoon_strip_height", 0))
@@ -1446,30 +1450,74 @@ def _get_series_list():
 
 
 def _append_approved_pair(source_lang: str, source_text: str, translated_text: str):
-    path = os.path.join(_ROOT, "model", "training_data", "approved_pairs.jsonl")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({
-            "source_lang": source_lang,
-            "source_text": source_text,
-            "translated_text": translated_text,
-            "timestamp": datetime.now().isoformat(),
-        }, ensure_ascii=False) + "\n")
+    """Training data export removed (all approved pairs remain in SQLite memory)."""
+    return
 
 
 def _append_rejected_pair(source_lang: str, source_text: str, translated_text: str):
-    path = os.path.join(_ROOT, "model", "training_data", "rejected_pairs.jsonl")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({
-            "source_lang": source_lang,
-            "source_text": source_text,
-            "translated_text": translated_text,
-            "timestamp": datetime.now().isoformat(),
-        }, ensure_ascii=False) + "\n")
+    """Training data export removed (all rejected pairs remain in SQLite memory)."""
+    return
 
 
 
+
+
+_win_ctrl_handler_ref = None
+
+
+def _clear_sessions_dir():
+    """Delete all session data (JSONs, crops, bg_cache) while keeping SESSIONS_DIR."""
+    if not os.path.isdir(SESSIONS_DIR):
+        return
+    with _session_lock:
+        try:
+            with os.scandir(SESSIONS_DIR) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            shutil.rmtree(entry.path, ignore_errors=True)
+                        else:
+                            os.remove(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+
+def _register_session_cleanup():
+    """Ensure session data is cleared on normal exit, signals, or Windows CMD close."""
+    global _win_ctrl_handler_ref
+    atexit.register(_clear_sessions_dir)
+
+    def _signal_handler(signum, frame):
+        _clear_sessions_dir()
+        raise SystemExit(0)
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _signal_handler)
+            except (ValueError, OSError):
+                pass
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            HandlerRoutine = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+            def _console_ctrl_handler(ctrl_type):
+                # Clear on CTRL_C (0), CTRL_BREAK (1), CTRL_CLOSE (2), LOGOFF (5), SHUTDOWN (6)
+                if ctrl_type in (0, 1, 2, 5, 6):
+                    _clear_sessions_dir()
+                return False
+
+            _win_ctrl_handler_ref = HandlerRoutine(_console_ctrl_handler)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(_win_ctrl_handler_ref, True)
+        except Exception:
+            pass
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -1478,4 +1526,9 @@ def _append_rejected_pair(source_lang: str, source_text: str, translated_text: s
 _ensure_auth_token()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    _clear_sessions_dir()
+    _register_session_cleanup()
+    try:
+        app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    finally:
+        _clear_sessions_dir()

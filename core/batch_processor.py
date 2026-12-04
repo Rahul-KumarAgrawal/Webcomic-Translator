@@ -246,7 +246,7 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
                     logger.warning("  Auto-detect: failed to convert %s to JPEG (%s), falling back to raw bytes.", test_img_path, img_err)
                     with open(test_img_path, "rb") as f:
                         img_bytes = f.read()
-                
+
                 result = active_engine.detect(img_bytes)
                 if result.get("error"):
                     logger.warning("  Auto-detect: engine '%s' failed on Page %d: %s", active_engine.name, images.index(test_img_path) + 1, result.get("error"))
@@ -338,7 +338,8 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
             logger.error("easyocr not installed. Cannot auto-detect language.")
             return None, 0.0
 
-        easyocr_dir = os.path.join(_ROOT, "models", "easyocr")
+        from core.model_paths import easyocr_dir as _get_easyocr_dir
+        easyocr_dir = str(_get_easyocr_dir())
         os.makedirs(easyocr_dir, exist_ok=True)
         _kwargs = dict(gpu=True, model_storage_directory=easyocr_dir, verbose=False)
 
@@ -696,12 +697,14 @@ def process_cbz(
         # ── Smart OCR Selection ──────────────────────────────────────────────
         if cfg.get("ocr_engine") == "auto":
             src = cfg.get("source_lang_override") or cfg.get("source_lang")
-            if src == "jpn_Jpan" or (src and "zho" in src):
-                selected_ocr = cfg.get("auto_ocr_asian", "ogkalu_ocr")
+            if src == "jpn_Jpan":
+                selected_ocr = cfg.get("auto_ocr_japanese") or cfg.get("auto_ocr_asian", "hayai_ocr")
+            elif src and "zho" in src:
+                selected_ocr = cfg.get("auto_ocr_chinese") or cfg.get("auto_ocr_asian", "baberu_ocr")
             elif src == "kor_Hang":
                 selected_ocr = cfg.get("auto_ocr_korean", "pororo")
             else:
-                selected_ocr = cfg.get("auto_ocr_others", "paddle")
+                selected_ocr = cfg.get("auto_ocr_others", "baberu_ocr")
             
             logger.info(f"  ✨ Smart OCR Selection: source language is '{src}', choosing engine '{selected_ocr}'")
             cfg["ocr_engine"] = selected_ocr
@@ -1518,23 +1521,6 @@ def run_batch(input_dir: str, output_dir: str, series: str, cfg: dict,
             logger.error("Failed: %s — %s", cbz_path.name, result.get("error"))
 
     batch_elapsed = time.time() - batch_start
-
-    # ── Trigger fine-tuning if enough approved pairs ──────────────────────────
-    mm         = MemoryManager()
-    approved   = mm.count_approved_all_series()
-    min_pairs  = cfg.get("memory", {}).get("min_pairs_to_finetune", 10)
-
-    if approved >= min_pairs:
-        logger.info("Approved pairs: %d ≥ %d. Triggering fine-tune...", approved, min_pairs)
-        try:
-            from model.trainer import Trainer
-            trainer = Trainer(cfg)
-            version = trainer.finetune()
-            notify_finetune_done(version, approved)
-        except Exception as exc:
-            logger.error("Fine-tuning error: %s", exc, exc_info=True)
-    else:
-        logger.info("Approved pairs: %d < %d. Skipping fine-tune.", approved, min_pairs)
 
     # ── Toast notification ────────────────────────────────────────────────────
     notify_batch_done(

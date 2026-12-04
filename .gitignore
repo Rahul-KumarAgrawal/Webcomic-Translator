@@ -1,56 +1,58 @@
 # Python / System Junk
 __pycache__/
 *.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
 .DS_Store
 Thumbs.db
+
+# Runtime & Portable Binaries
+runtime/
+.venv/
+venv/
 .dll_paths.cache
 .python_path.txt
-.env
 
-# Large Assets & Models (Keep GitHub Slim)
-python/
-Tesseract-OCR/
+# AI Models & Caches (Keep GitHub Slim)
 models/
-model_cache/
-Pipeline Koharu/
 *.pt
 *.pth
+*.ckpt
 *.onnx
 *.safetensors
 *.bin
 *.weights
 *.h5
 
-# Local Data (Manga & Results)
+# Local Comic Data & Outputs
 input/
 output/
-result/
-result.txt
+logs/
 temp/
 tmp/
-logs/
-backups/
 web/sessions/
 
-# Private Configuration
+# Private Config & Secrets
 config/*.yaml
 config/*.json
+autodetect/config.json
 .env
 .env.*
 
-# Environment & AI Tools
-.venv/
-venv/
-.env
-.agents/
-artifacts/
-graphify-out/
-scratch/
-
-# Database / Local Memory
+# Translation Memory Databases (Personal Data)
 memory/series/
 memory/global/*.db
+memory/global/*.json
 !memory/global/schema.sql
-.vercel
+
+# Vercel Build / Local Link State
+.vercel/
+deploy/.vercel/
+deploy/vercel_deploy/
 node_modules/
-vercel_deploy/
+
+# AI / Editor Scratch
+.agents/
+artifacts/
+scratch/

@@ -38,28 +38,22 @@
             <label for="ocr-engine-select">OCR Engine</label>
             <select id="ocr-engine-select">
               <option value="auto" {% if cfg.get('ocr_engine','auto')=='auto' %}selected{% endif %}>✨ Auto (Smart Selection)</option>
-              <option value="mit" {% if cfg.get('ocr_engine')=='mit' %}selected{% endif %}>🛠️ MIT Mayo (JPN)</option>
-              <option value="paddle" {% if cfg.get('ocr_engine')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR (v2.8 - Standard)</option>
-              <option value="paddle_vertical" {% if cfg.get('ocr_engine')=='paddle_vertical' %}selected{% endif %}>🇨🇳 PaddleOCR (JPN+CHN Vertical)</option>
+              <option value="hayai_ocr" {% if cfg.get('ocr_engine')=='hayai_ocr' %}selected{% endif %}>⚡ Hayai OCR v2.7 (JPN/CHN/KOR/ENG)</option>
+              <option value="baberu_ocr" {% if cfg.get('ocr_engine')=='baberu_ocr' %}selected{% endif %}>🗼 Baberu OCR v1.2 (JPN/CHN/ENG)</option>
+              <option value="manga-ocr" {% if cfg.get('ocr_engine','manga-ocr')=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR (JPN)</option>
+              <option value="manga_ocr_ar" {% if cfg.get('ocr_engine')=='manga_ocr_ar' %}selected{% endif %}>🔬 Manga-OCR AR (JPN - Experimental)</option>
+              <option value="pororo" {% if cfg.get('ocr_engine')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (KOR - Manhwa)</option>
+              <option value="paddle" {% if cfg.get('ocr_engine')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR v2.8 (JPN/CHN/KOR/ENG/FR/ES/DE)</option>
               <option value="easyocr" {% if cfg.get('ocr_engine')=='easyocr' %}selected{% endif %}>🌐 EasyOCR (Multilingual)</option>
-              <option value="tesseract" {% if cfg.get('ocr_engine')=='tesseract' %}selected{% endif %}>Tesseract (Local)</option>
-              <option value="manga-ocr" {% if cfg.get('ocr_engine','manga-ocr')=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR (JPN & CHN)</option>
-              <option value="ogkalu_ocr" {% if cfg.get('ocr_engine')=='ogkalu_ocr' %}selected{% endif %}>🏮 Ogkalu OCR (CHN+JPN vertical)</option>
-              <option value="pororo" {% if cfg.get('ocr_engine')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (KOR - Ogkalu)</option>
-              <option value="ppocr-v5" {% if cfg.get('ocr_engine')=='ppocr-v5' %}selected{% endif %}>🔥 PaddleOCR (v5 - Latest / Ogkalu)</option>
-              <option value="ppocr_v5_onnx" {% if cfg.get('ocr_engine')=='ppocr_v5_onnx' %}selected{% endif %}>⚡ PaddleOCR v5 (ONNX - Lightning Fast)</option>
               <option value="none" {% if cfg.get('ocr_engine')=='none' %}selected{% endif %}>❌ None (Skip OCR)</option>
             </select>
           </div>
           <div class="form-group">
             <label for="detection-engine-select">Detection Engine</label>
             <select id="detection-engine-select">
-              <option value="mit" {% if cfg.get('detection_engine','mit')=='mit' %}selected{% endif %}>🛠️ MIT Engine (comic text and bubble detector)</option>
-              <option value="yolo" {% if cfg.get('detection_engine')=='yolo' %}selected{% endif %}>🚀 YOLO Only (comic text segmenter yolov8m)</option>
-              <option value="yolo_hybrid" {% if cfg.get('detection_engine')=='yolo_hybrid' %}selected{% endif %}>🌸 YOLO Hybrid (comic text segmenter yolov8m)</option>
-              <option value="ogkalu_combine" {% if cfg.get('detection_engine')=='ogkalu_combine' %}selected{% endif %}>🧩 Ogkalu Combined (comic text and bubble detector)</option>
-              <option value="ogkalu_stable_dual" {% if cfg.get('detection_engine')=='ogkalu_stable_dual' %}selected{% endif %}>🥈 Ogkalu Stable (comic text segmenter + Kitsumed bubble seg)</option>
-              <option value="mayo_github" {% if cfg.get('detection_engine')=='mayo_github' %}selected{% endif %}>🥇 Mayo Github (comic text detector + bubble segmentation)</option>
+              <option value="ogkalu_stable_dual" {% if cfg.get('detection_engine', 'ogkalu_stable_dual')=='ogkalu_stable_dual' %}selected{% endif %}>🥇 Ogkalu Stable (Recommended All-Round - Text + Bubble)</option>
+              <option value="koharu_layout" {% if cfg.get('detection_engine')=='koharu_layout' %}selected{% endif %}>🗾 Koharu Layout HighRes (Best JPN Manga - RF-DETR 2XL)</option>
+              <option value="ogkalu_combine" {% if cfg.get('detection_engine')=='ogkalu_combine' %}selected{% endif %}>🧩 Ogkalu Combined (CTD Text + Bubble)</option>
             </select>
           </div>
           <div class="form-group">

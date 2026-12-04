@@ -5,9 +5,10 @@ from PIL import Image, ImageOps
 
 logger = logging.getLogger("core.easyocr")
 
+from core.model_paths import easyocr_dir
+
 # ── Cache Directory ─────────────────────────────────────────────────────────
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_EASY_CACHE = os.path.join(_ROOT, "model", "easyocr_cache")
+_EASY_CACHE = str(easyocr_dir())
 os.makedirs(_EASY_CACHE, exist_ok=True)
 
 _easy_reader_instances = {}

@@ -396,13 +396,15 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
       }
     }
 
-    // JPN/CHN -> manga-ocr, KOR -> pororo, others -> paddle
-    if (finalSrcLang === "jpn_Jpan" || finalSrcLang.includes("zho")) {
-      finalOcrEngine = "manga-ocr";
-    } else if (finalSrcLang === "kor_Hang") {
-      finalOcrEngine = "pororo";
-    } else if (finalSrcLang !== "") {
-      finalOcrEngine = "paddle";
+    // Only auto-select OCR when OCR Engine is set to "auto" (respect explicit user choices)
+    if (ocrEngine === "auto") {
+      if (finalSrcLang === "jpn_Jpan" || finalSrcLang.includes("zho")) {
+        finalOcrEngine = "manga-ocr";
+      } else if (finalSrcLang === "kor_Hang") {
+        finalOcrEngine = "pororo";
+      } else if (finalSrcLang !== "") {
+        finalOcrEngine = "paddle";
+      }
     }
 
     if (finalOcrEngine !== ocrEngine) {

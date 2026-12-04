@@ -50,22 +50,14 @@
                                 <label for="ocr_engine">OCR Engine</label>
                                 <select id="ocr_engine" name="ocr_engine">
                                     <option value="auto" {% if cfg.get('ocr_engine','auto')=='auto' %}selected{% endif %}>✨ Auto (Smart Selection)</option>
-                                    <option value="manga-ocr" {% if cfg.get('ocr_engine')=='manga-ocr'
-                                        %}selected{% endif %}>🌸 Manga-OCR (JPN & CHN)</option>
-                                    <option value="ogkalu_ocr" {% if cfg.get('ocr_engine')=='ogkalu_ocr' %}selected{% endif %}>🏮 Ogaklu OCR (CHN+JPN vertical)</option>
-                                    <option value="paddle" {% if cfg.get('ocr_engine')=='paddle' %}selected{% endif %}>
-                                        🇨🇳 PaddleOCR (v2.8 - Standard)</option>
-                                    <option value="pororo" {% if cfg.get('ocr_engine')=='pororo' %}selected{% endif %}>
-                                        🇰🇷 Pororo (KOR - Ogkalu)</option>
-                                    <option value="ppocr-v5" {% if cfg.get('ocr_engine')=='ppocr-v5' %}selected{% endif
-                                        %}>🔥 PaddleOCR (v5 - Latest / Ogkalu) (Supports: Ko, En, Latin)</option>
-                                    <option value="ppocr_v5_onnx" {% if cfg.get('ocr_engine')=='ppocr_v5_onnx' %}selected{% endif %}>⚡ PaddleOCR v5 (ONNX - Lightning Fast)</option>
-                                    <option value="easyocr" {% if cfg.get('ocr_engine')=='easyocr' %}selected{% endif
-                                        %}>🌐 EasyOCR (Multilingual)</option>
-                                    <option value="mit" {% if cfg.get('ocr_engine','mit')=='mit' %}selected{% endif %}>
-                                        🛠️ MIT Mayo (JPN)</option>
-                                    <option value="none" {% if cfg.get('ocr_engine')=='none' %}selected{% endif %}>🚫
-                                        None (Skip OCR)</option>
+                                    <option value="hayai_ocr" {% if cfg.get('ocr_engine')=='hayai_ocr' %}selected{% endif %}>⚡ Hayai OCR v2.7 (JPN/CHN/KOR/ENG)</option>
+                                    <option value="baberu_ocr" {% if cfg.get('ocr_engine')=='baberu_ocr' %}selected{% endif %}>🗼 Baberu OCR v1.2 (JPN/CHN/ENG)</option>
+                                    <option value="manga-ocr" {% if cfg.get('ocr_engine')=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR (JPN)</option>
+                                    <option value="manga_ocr_ar" {% if cfg.get('ocr_engine')=='manga_ocr_ar' %}selected{% endif %}>🔬 Manga-OCR AR (JPN - Experimental)</option>
+                                    <option value="pororo" {% if cfg.get('ocr_engine')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (KOR - Manhwa)</option>
+                                    <option value="paddle" {% if cfg.get('ocr_engine')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR v2.8 (JPN/CHN/KOR/ENG/FR/ES/DE)</option>
+                                    <option value="easyocr" {% if cfg.get('ocr_engine')=='easyocr' %}selected{% endif %}>🌐 EasyOCR (Multilingual)</option>
+                                    <option value="none" {% if cfg.get('ocr_engine')=='none' %}selected{% endif %}>🚫 None (Skip OCR)</option>
                                 </select>
                             </div>
                             <div class="form-group">
@@ -79,7 +71,7 @@
                                         ⚡ GROQ (Llama 4 Scout - Ultra Fast)</option>
                                     <option value="groq_qwen" {% if cfg.get('auto_detect_engine')=='groq_qwen' %}selected{% endif
                                         %}>
-                                        ⚡ GROQ Qwen (Qwen3.6 27B)</option>
+                                        ⚡ GROQ Qwen (Qwen3.8 27B)</option>
                                     <option value="google" {% if cfg.get('auto_detect_engine')=='google' %}selected{%
                                         endif %}>
                                         🌐 Google Cloud Vision</option>
@@ -93,20 +85,9 @@
                             <div class="form-group">
                                 <label for="detection_engine">Detection Engine</label>
                                 <select id="detection_engine" name="detection_engine">
-                                    <option value="mit" {% if cfg.get('detection_engine','mit')=='mit' %}selected{%
-                                        endif %}>🛠️ MIT Engine (comic text and bubble detector)</option>
-                                    <option value="yolo" {% if cfg.get('detection_engine', 'yolo' )=='yolo' %}selected{%
-                                        endif %}>🚀 YOLO Only (comic text segmenter yolov8m)</option>
-                                    <option value="yolo_hybrid" {% if cfg.get('detection_engine')=='yolo_hybrid'
-                                        %}selected{% endif %}>🌸 YOLO Hybrid (comic text segmenter yolov8m)</option>
-                                    <option value="ogkalu_combine" {% if cfg.get('detection_engine')=='ogkalu_combine'
-                                        %}selected{% endif %}>🧩 Ogkalu Combined (comic text and bubble detector)</option>
-                                    <option value="ogkalu_stable_dual" {% if
-                                        cfg.get('detection_engine')=='ogkalu_stable_dual' %}selected{% endif %}>🥈
-                                        Ogkalu Stable (comic text segmenter + Kitsumed bubble seg)</option>
-                                    <option value="mayo_github" {% if cfg.get('detection_engine')=='mayo_github'
-                                        %}selected{% endif %}>🥇 Mayo Github (comic text detector + bubble segmentation)
-                                    </option>
+                                    <option value="ogkalu_stable_dual" {% if cfg.get('detection_engine', 'ogkalu_stable_dual')=='ogkalu_stable_dual' %}selected{% endif %}>🥇 Ogkalu Stable (Recommended All-Round - Text + Bubble)</option>
+                                    <option value="koharu_layout" {% if cfg.get('detection_engine')=='koharu_layout' %}selected{% endif %}>🗾 Koharu Layout HighRes (Best JPN Manga - RF-DETR 2XL)</option>
+                                    <option value="ogkalu_combine" {% if cfg.get('detection_engine')=='ogkalu_combine' %}selected{% endif %}>🧩 Ogkalu Combined (CTD Text + Bubble)</option>
                                 </select>
                             </div>
                             <div class="form-group">
@@ -172,33 +153,38 @@
                         <div class="card-title">🤖 Auto-Selection Preferences</div>
                         
                         <div class="form-group">
-                            <label for="auto_ocr_asian">Default Auto OCR (Japanese / Chinese)</label>
-                            <select id="auto_ocr_asian" name="auto_ocr_asian">
-                                <option value="ogkalu_ocr" {% if cfg.get('auto_ocr_asian', 'ogkalu_ocr')=='ogkalu_ocr' %}selected{% endif %}>🏮 Ogkalu OCR (Recommended - Vertical JPN/CHN)</option>
-                                <option value="manga-ocr" {% if cfg.get('auto_ocr_asian')=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR (Standard)</option>
-                                <option value="ppocr_v5_onnx" {% if cfg.get('auto_ocr_asian')=='ppocr_v5_onnx' %}selected{% endif %}>⚡ PaddleOCR v5 (ONNX - Lightning Fast)</option>
-                                <option value="paddle" {% if cfg.get('auto_ocr_asian')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR (v2.8)</option>
-                                <option value="pororo" {% if cfg.get('auto_ocr_asian')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (KOR)</option>
-                                <option value="ppocr-v5" {% if cfg.get('auto_ocr_asian')=='ppocr-v5' %}selected{% endif %}>🔥 PaddleOCR (v5 - Latest)</option>
-                                <option value="easyocr" {% if cfg.get('auto_ocr_asian')=='easyocr' %}selected{% endif %}>🌐 EasyOCR</option>
-                                <option value="mit" {% if cfg.get('auto_ocr_asian')=='mit' %}selected{% endif %}>🛠️ MIT Mayo</option>
-                                <option value="tesseract" {% if cfg.get('auto_ocr_asian')=='tesseract' %}selected{% endif %}>🔠 Tesseract</option>
+                            <label for="auto_ocr_japanese">Default Auto OCR (Japanese)</label>
+                            {% set _auto_jp = cfg.get('auto_ocr_japanese') or cfg.get('auto_ocr_asian', 'hayai_ocr') %}
+                            <select id="auto_ocr_japanese" name="auto_ocr_japanese">
+                                <option value="hayai_ocr" {% if _auto_jp=='hayai_ocr' %}selected{% endif %}>⚡ Hayai OCR v2.7 (Recommended Speed - Batched GPU)</option>
+                                <option value="baberu_ocr" {% if _auto_jp=='baberu_ocr' %}selected{% endif %}>🗼 Baberu OCR v1.2 (Recommended Accuracy - JPN/CHN/ENG)</option>
+                                <option value="manga-ocr" {% if _auto_jp=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR (Classic JPN Workhorse)</option>
+                                <option value="manga_ocr_ar" {% if _auto_jp=='manga_ocr_ar' %}selected{% endif %}>🔬 Manga-OCR AR (Experimental JPN Batched)</option>
+                                <option value="paddle" {% if _auto_jp=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR (v2.8)</option>
+                                <option value="easyocr" {% if _auto_jp=='easyocr' %}selected{% endif %}>🌐 EasyOCR</option>
                             </select>
-                            <small class="text-muted d-block mt-4">Used for Japanese, Chinese (Simplified), and Chinese (Traditional).</small>
+                            <small class="text-muted d-block mt-4">Used exclusively for Japanese manga (<code>jpn_Jpan</code>).</small>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="auto_ocr_chinese">Default Auto OCR (Chinese)</label>
+                            {% set _auto_cn = cfg.get('auto_ocr_chinese') or cfg.get('auto_ocr_asian', 'baberu_ocr') %}
+                            <select id="auto_ocr_chinese" name="auto_ocr_chinese">
+                                <option value="baberu_ocr" {% if _auto_cn=='baberu_ocr' %}selected{% endif %}>🗼 Baberu OCR v1.2 (Recommended Accuracy - CHN/JPN/ENG)</option>
+                                <option value="hayai_ocr" {% if _auto_cn=='hayai_ocr' %}selected{% endif %}>⚡ Hayai OCR v2.7 (Recommended Speed - Batched GPU)</option>
+                                <option value="paddle" {% if _auto_cn=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR (v2.8)</option>
+                                <option value="easyocr" {% if _auto_cn=='easyocr' %}selected{% endif %}>🌐 EasyOCR</option>
+                            </select>
+                            <small class="text-muted d-block mt-4">Used for Chinese Simplified (<code>zho_Hans</code>) and Traditional (<code>zho_Hant</code>).</small>
                         </div>
 
                         <div class="form-group">
                             <label for="auto_ocr_korean">Default Auto OCR (Korean)</label>
                             <select id="auto_ocr_korean" name="auto_ocr_korean">
-                                <option value="pororo" {% if cfg.get('auto_ocr_korean', 'pororo')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (Recommended)</option>
-                                <option value="ogkalu_ocr" {% if cfg.get('auto_ocr_korean')=='ogkalu_ocr' %}selected{% endif %}>🏮 Ogkalu OCR (Vertical JPN/CHN)</option>
-                                <option value="manga-ocr" {% if cfg.get('auto_ocr_korean')=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR (Standard)</option>
-                                <option value="ppocr_v5_onnx" {% if cfg.get('auto_ocr_korean')=='ppocr_v5_onnx' %}selected{% endif %}>⚡ PaddleOCR v5 (ONNX - Lightning Fast)</option>
+                                <option value="pororo" {% if cfg.get('auto_ocr_korean', 'pororo')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (Recommended - Fast Korean Manhwa)</option>
+                                <option value="hayai_ocr" {% if cfg.get('auto_ocr_korean')=='hayai_ocr' %}selected{% endif %}>⚡ Hayai OCR v2.7 (Recommended KOR + Mixed ENG)</option>
                                 <option value="paddle" {% if cfg.get('auto_ocr_korean')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR (v2.8)</option>
-                                <option value="ppocr-v5" {% if cfg.get('auto_ocr_korean')=='ppocr-v5' %}selected{% endif %}>🔥 PaddleOCR (v5 - Latest)</option>
                                 <option value="easyocr" {% if cfg.get('auto_ocr_korean')=='easyocr' %}selected{% endif %}>🌐 EasyOCR</option>
-                                <option value="mit" {% if cfg.get('auto_ocr_korean')=='mit' %}selected{% endif %}>🛠️ MIT Mayo</option>
-                                <option value="tesseract" {% if cfg.get('auto_ocr_korean')=='tesseract' %}selected{% endif %}>🔠 Tesseract</option>
                             </select>
                             <small class="text-muted d-block mt-4">Used exclusively for Korean manhwa.</small>
                         </div>
@@ -206,15 +192,10 @@
                         <div class="form-group">
                             <label for="auto_ocr_others">Default Auto OCR (Other Languages)</label>
                             <select id="auto_ocr_others" name="auto_ocr_others">
-                                <option value="paddle" {% if cfg.get('auto_ocr_others', 'paddle')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR (v2.8 - Recommended)</option>
-                                <option value="ogkalu_ocr" {% if cfg.get('auto_ocr_others')=='ogkalu_ocr' %}selected{% endif %}>🏮 Ogkalu OCR (Vertical JPN/CHN)</option>
-                                <option value="manga-ocr" {% if cfg.get('auto_ocr_others')=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR (Standard)</option>
-                                <option value="pororo" {% if cfg.get('auto_ocr_others')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (KOR)</option>
-                                <option value="ppocr-v5" {% if cfg.get('auto_ocr_others')=='ppocr-v5' %}selected{% endif %}>🔥 PaddleOCR (v5 - Latest)</option>
-                                <option value="ppocr_v5_onnx" {% if cfg.get('auto_ocr_others')=='ppocr_v5_onnx' %}selected{% endif %}>⚡ PaddleOCR v5 (ONNX - Lightning Fast)</option>
-                                <option value="easyocr" {% if cfg.get('auto_ocr_others')=='easyocr' %}selected{% endif %}>🌐 EasyOCR</option>
-                                <option value="mit" {% if cfg.get('auto_ocr_others')=='mit' %}selected{% endif %}>🛠️ MIT Mayo</option>
-                                <option value="tesseract" {% if cfg.get('auto_ocr_others')=='tesseract' %}selected{% endif %}>🔠 Tesseract</option>
+                                <option value="baberu_ocr" {% if cfg.get('auto_ocr_others', 'baberu_ocr')=='baberu_ocr' %}selected{% endif %}>🗼 Baberu OCR v1.2 (Recommended ENG Accuracy)</option>
+                                <option value="hayai_ocr" {% if cfg.get('auto_ocr_others')=='hayai_ocr' %}selected{% endif %}>⚡ Hayai OCR v2.7 (ENG/JPN/CHN/KOR)</option>
+                                <option value="paddle" {% if cfg.get('auto_ocr_others')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR v2.8 (Recommended General - ENG/FR/ES/DE)</option>
+                                <option value="easyocr" {% if cfg.get('auto_ocr_others')=='easyocr' %}selected{% endif %}>🌐 EasyOCR (Multilingual)</option>
                             </select>
                             <small class="text-muted d-block mt-4">Used for English, French, Spanish, and all other supported languages.</small>
                         </div>

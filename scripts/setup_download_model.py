@@ -1,12 +1,18 @@
 """
 setup_download_model.py
-Downloads NLLB-200 600M weights from HuggingFace to model/base/
+Downloads NLLB-200 600M weights from HuggingFace to models/translation/base/
 Run by setup.bat — do not run this in parallel with the web app.
 """
 import os
 import sys
 
-dest = os.path.join("model", "base")
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from core.model_paths import translation_base_dir
+
+dest = str(translation_base_dir())
 print(f"  Downloading NLLB-200 600M to: {os.path.abspath(dest)}")
 print("  This may take 5-15 minutes depending on your connection speed...")
 

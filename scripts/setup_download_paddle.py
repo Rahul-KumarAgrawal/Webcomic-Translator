@@ -1,9 +1,15 @@
 import os
+import sys
 import urllib.request
 import tarfile
 
-_ROOT = os.path.dirname(os.path.abspath(__file__))
-PADDLE_CACHE = os.path.join(_ROOT, "model", "paddle_cache", "whl")
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from core.model_paths import paddle_cache_dir
+
+PADDLE_CACHE = os.path.join(str(paddle_cache_dir()), "whl")
 
 MODELS = [
     {

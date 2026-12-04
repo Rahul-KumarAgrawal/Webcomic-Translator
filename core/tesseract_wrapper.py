@@ -6,8 +6,11 @@ import logging
 logger = logging.getLogger(__name__)
 
 # ── Auto-Detect Tesseract Path ──────────────────────────────────────────────
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _COMMON_PATHS = [
-    r"Tesseract-OCR\tesseract.exe",  # Local project folder
+    os.path.join(_ROOT, "runtime", "Tesseract-OCR", "tesseract.exe"),  # Unified runtime folder
+    r"runtime\Tesseract-OCR\tesseract.exe",
+    r"Tesseract-OCR\tesseract.exe",  # Legacy root fallback
     r"C:\Program Files\Tesseract-OCR\tesseract.exe",
     r"C:\Users\%USERNAME%\AppData\Local\Tesseract-OCR\tesseract.exe",
     r"D:\Tesseract-OCR\tesseract.exe",

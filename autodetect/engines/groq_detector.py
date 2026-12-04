@@ -115,4 +115,4 @@ class GroqDetector(BaseDetector):
 
 class GroqQwenDetector(GroqDetector):
     name = "groq_qwen"
-    model = "qwen/qwen3.6-27b"
+    model = "qwen/qwen3.8-27b"

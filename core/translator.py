@@ -348,7 +348,7 @@ class Translator:
 
     def _ensure_model_loaded(self):
         if self._model is None:
-            from model.model_loader import ModelLoader
+            from core.model_loader import ModelLoader
             loader = ModelLoader(self.cfg)
             logger.info("[VRAM] Loading NLLB-200 Translation model onto %s...", self._device)
             self._model, self._tokenizer = loader.load()

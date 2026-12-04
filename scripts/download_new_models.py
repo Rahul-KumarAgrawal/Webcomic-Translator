@@ -1,125 +1,95 @@
+"""Download all active detection, OCR, inpainting, and font-detection models into ./models/."""
+
 import os
-from huggingface_hub import hf_hub_download, snapshot_download
+import shutil
+import sys
 from pathlib import Path
+from huggingface_hub import hf_hub_download, snapshot_download
 
 _ROOT = Path(os.path.dirname(os.path.abspath(__file__))).parent
-save_dir = _ROOT / "Pipeline Koharu" / "Detection and Layout" / "models"
-ocr_dir = _ROOT / "Pipeline Koharu" / "OCR"
-inpainting_dir = _ROOT / "models" / "inpainting"
-inpainting_dir_koharu = _ROOT / "Pipeline Koharu" / "Inpainting"
-detector_dir = _ROOT / "models" / "detector"
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
-for d in [save_dir, ocr_dir, inpainting_dir, inpainting_dir_koharu, detector_dir]:
-    d.mkdir(parents=True, exist_ok=True)
+from core.model_paths import (
+    DETECTION_DIR,
+    OCR_DIR,
+    INPAINTING_DIR,
+    FONT_DIR,
+    ensure_unified_dirs,
+)
 
-# 1. Base Detection Models
-models = [
-    ("ogkalu/comic-text-and-bubble-detector", "detector.onnx"),
-    ("ogkalu/comic-text-and-bubble-detector", "detector-v4-s_int8.onnx"),
-    ("kitsumed/yolov8m_seg-speech-bubble", "model.pt"),
-    ("ogkalu/comic-text-segmenter-yolov8m", "comic-text-segmenter.pt"),
-]
+ensure_unified_dirs()
 
-# 2. Specialized Inpainters & Detectors (New)
-print("--- [Elite Engines] Downloading specialized models ---")
 
-# Mayo/Fashn-AI LaMa
-try:
-    print("Downloading LaMa (Fashn-AI)...")
-    hf_hub_download(repo_id="fashn-ai/LaMa", filename="big-lama.pt", local_dir=str(inpainting_dir))
-    src = inpainting_dir / "big-lama.pt"
-    dst = inpainting_dir / "mayo_panel_cleaner.pt"
-    if src.exists() and not dst.exists():
-        os.rename(src, dst)
-except Exception as e:
-    print(f"  Warning: Failed to download LaMa: {e}")
+def _download_file(repo_id: str, filename: str, dest_dir: Path, label: str = "") -> Path | None:
+    try:
+        print(f"Downloading {label or filename} ({repo_id})...")
+        return Path(hf_hub_download(repo_id=repo_id, filename=filename, local_dir=str(dest_dir)))
+    except Exception as e:
+        print(f"  Warning: Failed to download {filename} from {repo_id}: {e}")
+        return None
 
-# AOT-GAN
-try:
-    print("Downloading AOT-GAN...")
-    snapshot_download(repo_id="ogkalu/aot-inpainting", local_dir=str(inpainting_dir_koharu / "aot-inpainting"))
-except Exception as e:
-    print(f"  Warning: Failed to download AOT-Inpainting: {e}")
 
-# Comic Text Detector (Precision Eyes)
-try:
-    print("Downloading Comic Text Detector (Precision Segmenter)...")
-    hf_hub_download(repo_id="mayocream/comic-text-detector", filename="comictextdetector.pt.onnx", local_dir=str(detector_dir))
-except Exception as e:
-    print(f"  Warning: Failed to download comictextdetector: {e}")
-    
-# Ogkalu LaMa (Dynamic)
-try:
-    print("Downloading Ogkalu LaMa (Dynamic)...")
-    target_ogkalu = inpainting_dir_koharu / "ogkalu"
-    target_ogkalu.mkdir(parents=True, exist_ok=True)
-    hf_hub_download(repo_id="ogkalu/lama-manga-onnx-dynamic", filename="lama-manga-dynamic.onnx", local_dir=str(target_ogkalu))
-except Exception as e:
-    print(f"  Warning: Failed to download Ogkalu LaMa: {e}")
+def _download_repo(repo_id: str, dest_dir: Path, label: str = "") -> None:
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        print(f"Downloading {label or repo_id} -> {dest_dir}...")
+        snapshot_download(repo_id=repo_id, local_dir=str(dest_dir))
+    except Exception as e:
+        print(f"  Warning: Failed to download {repo_id}: {e}")
 
-# Ogkalu Manga OCR ONNX
-try:
-    print("Downloading Ogkalu Manga OCR ONNX (JPN+CHN Vertical)...")
-    target_mocr = ocr_dir / "manga-ocr-onnx"
-    target_mocr.mkdir(parents=True, exist_ok=True)
-    for f in ["decoder_model_int8.onnx", "encoder_model_int8.onnx", "vocab.txt"]:
-        hf_hub_download(repo_id="ogkalu/manga-ocr-onnx", filename=f, local_dir=str(target_mocr))
-except Exception as e:
-    print(f"  Warning: Failed to download Ogkalu Manga OCR: {e}")
 
-# 3. OCR and Larger Repo Collections
-repos = [
-    ("ogkalu/pororo", "pororo"),
-    ("ogkalu/ppocr-v5-torch", "ppocr-v5-torch"),
-    ("ogkalu/ppocr-v5-onnx", "ppocr-v5-onnx"),
-    ("ogkalu/yuzumarker-font-detection-onnx", "font-detection"),
-    ("mayocream/speech-bubble-segmentation", "mayo-bubble-seg"),
-    ("mayocream/comic-text-detector", "mayo-text-classic"),
-    ("ogkalu/comic-text-segmenter-yolov8m", "ogkalu-text-stable"),
-    # We use the kitsumed model for our stable bubble segmentation
-    ("kitsumed/yolov8m_seg-speech-bubble", "ogkalu-bubble-stable"),
-]
+def main() -> None:
+    # 1. Detection models (Ogkalu Stable, Koharu Layout HighRes, Ogkalu Combine / MIT CTD)
+    print("\n--- [1/4] Detection Models ---")
+    _download_file("ogkalu/comic-text-and-bubble-detector", "detector.onnx", DETECTION_DIR, "Ogkalu Combine ONNX")
+    int8_det = _download_file(
+        "ogkalu/comic-text-and-bubble-detector", "detector-v4-s_int8.onnx", DETECTION_DIR, "Ogkalu Combine INT8"
+    )
+    if int8_det and int8_det.exists():
+        dst_ctd = DETECTION_DIR / "comictextdetector.pt.onnx"
+        print(f"Copying {int8_det.name} -> {dst_ctd.name} for CTD / Ogkalu Combine...")
+        shutil.copy2(int8_det, dst_ctd)
 
-print("\n--- [Core Engines] Downloading base models ---")
-for repo, filename in models:
-    print(f"Downloading {filename} from {repo}...")
-    hf_hub_download(repo_id=repo, filename=filename, local_dir=str(save_dir))
-
-for repo_id, folder_name in repos:
-    if "segmentation" in repo_id or "yolo" in repo_id or "detector" in repo_id:
-        target = save_dir / folder_name
-    else:
-        target = ocr_dir / folder_name
-        
-    print(f"Downloading full repo {repo_id} to {target}...")
-    snapshot_download(repo_id=repo_id, local_dir=str(target))
-
-# Overwrite MIT CTD with Ogkalu Combine INT8
-try:
-    src_det = save_dir / "detector-v4-s_int8.onnx"
-    mit_det_dir = _ROOT / "models" / "detection"
-    mit_det_dir.mkdir(parents=True, exist_ok=True)
-    dst_det = mit_det_dir / "comictextdetector.pt.onnx"
-    
-    if src_det.exists():
-        import shutil
-        print(f"Copying {src_det.name} to {dst_det} for Ogkalu Combine...")
-        shutil.copy2(src_det, dst_det)
-except Exception as e:
-    print(f"  Warning: Failed to copy detector_int8.onnx: {e}")
-
-# Rename kitsumed model.pt to what Ogkalu Stable Dual expects
-try:
-    bubble_dir = save_dir / "ogkalu-bubble-stable"
+    _download_repo("ogkalu/comic-text-segmenter-yolov8m", DETECTION_DIR / "ogkalu-text-stable", "Ogkalu Stable Text (YOLOv8m)")
+    bubble_dir = DETECTION_DIR / "ogkalu-bubble-stable"
+    _download_repo("kitsumed/yolov8m_seg-speech-bubble", bubble_dir, "Kitsumed Bubble Seg (YOLOv8m)")
     src_pt = bubble_dir / "model.pt"
     dst_pt = bubble_dir / "comic-speech-bubble-detector.pt"
-    
     if src_pt.exists() and not dst_pt.exists():
-        import shutil
-        print(f"Renaming {src_pt.name} to {dst_pt.name} for Ogkalu Stable Dual...")
         shutil.copy2(src_pt, dst_pt)
-except Exception as e:
-    print(f"  Warning: Failed to rename kitsumed model.pt: {e}")
+
+    _download_repo("mayocream/koharu-layout-highres", DETECTION_DIR / "koharu-layout-highres", "Koharu Layout HighRes (RF-DETR 2XL)")
+
+    # 2. OCR models (Hayai, Baberu, Manga-OCR, Manga-OCR AR, Pororo)
+    print("\n--- [2/4] OCR Models ---")
+    _download_repo("JustANormalTinkerer/hayai-ocr-v2.7-supernova", OCR_DIR / "hayai-ocr-v2.7-supernova", "Hayai OCR v2.7 (JPN/CHN/KOR/ENG)")
+    _download_repo("genshiai-daichi/baberu-ocr", OCR_DIR / "baberu-ocr", "Baberu OCR v1.2 (JPN/CHN/ENG)")
+    _download_repo("kha-white/manga-ocr-base", OCR_DIR / "manga-ocr-base", "Manga-OCR Base (JPN)")
+    _download_repo("muscgab/manga-ocr-ar-experimental", OCR_DIR / "manga-ocr-ar-experimental", "Manga-OCR AR (JPN Experimental)")
+    _download_repo("ogkalu/pororo", OCR_DIR / "pororo", "Pororo OCR (KOR)")
+
+    # 3. Inpainting models (LaMa / PanelCleaner, Ogkalu AOT, Ogkalu Dynamic LaMa)
+    print("\n--- [3/4] Inpainting Models ---")
+    lama_pt = _download_file("fashn-ai/LaMa", "big-lama.pt", INPAINTING_DIR, "LaMa (Fashn-AI)")
+    dst_lama = INPAINTING_DIR / "mayo_panel_cleaner.pt"
+    if lama_pt and lama_pt.exists() and not dst_lama.exists():
+        os.rename(lama_pt, dst_lama)
+
+    _download_repo("ogkalu/aot-inpainting", INPAINTING_DIR / "aot-inpainting", "Ogkalu AOT Inpainting")
+    _download_file(
+        "ogkalu/lama-manga-onnx-dynamic",
+        "lama-manga-dynamic.onnx",
+        INPAINTING_DIR / "ogkalu",
+        "Ogkalu Dynamic LaMa ONNX",
+    )
+
+    # 4. Font detection model (Yuzumarker ONNX)
+    print("\n--- [4/4] Font Detection Model ---")
+    _download_repo("ogkalu/yuzumarker-font-detection-onnx", FONT_DIR / "font-detection", "Yuzumarker Font Detection ONNX")
+
+    print("\n[COMPLETE] All active models and OCR engines are ready!")
 
 
-print("\n[COMPLETE] All models and OCR engines are ready!")
+if __name__ == "__main__":
+    main()

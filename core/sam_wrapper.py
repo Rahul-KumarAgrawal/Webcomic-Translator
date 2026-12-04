@@ -14,11 +14,10 @@ _sam_model = None
 
 def get_sam_checkpoint_path() -> str:
     """Ensure the SAM vit_b model is downloaded and return its path."""
-    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    model_dir = os.path.join(root_dir, "model", "cache")
-    os.makedirs(model_dir, exist_ok=True)
-
-    ckpt_path = os.path.join(model_dir, "sam_vit_b_01ec64.pth")
+    from core.model_paths import sam_checkpoint_path
+    ckpt = sam_checkpoint_path()
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    ckpt_path = str(ckpt)
     if not os.path.exists(ckpt_path):
         url = "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth"
         logger.info(f"Downloading SAM vit_b checkpoint to {ckpt_path} ...")

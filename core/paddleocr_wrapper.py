@@ -11,8 +11,9 @@ if not logger.handlers:
     logger.addHandler(sh)
     logger.setLevel(logging.INFO)
     logger.propagate = False
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_PADDLE_CACHE = os.path.join(_ROOT, "model", "paddle_cache")
+from core.model_paths import paddle_cache_dir
+
+_PADDLE_CACHE = str(paddle_cache_dir())
 os.makedirs(_PADDLE_CACHE, exist_ok=True)
 
 # Environment variables for various Paddle components
@@ -201,7 +202,7 @@ def run_paddle_gap_filling(image: Image.Image, existing_regions: list, cfg: dict
     img_np = img_np[:, :, ::-1] # BGR
     
     # Run global OCR
-    result = ocr.ocr(img_np, cls=True)
+    result = ocr.ocr(img_np, cls=False)
     if not result or not result[0]:
         return []
         
