@@ -249,7 +249,10 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
 
                 result = active_engine.detect(img_bytes)
                 if result.get("error"):
-                    logger.warning("  Auto-detect: engine '%s' failed on Page %d: %s", active_engine.name, images.index(test_img_path) + 1, result.get("error"))
+                    err_msg = str(result.get("error"))
+                    logger.warning("  Auto-detect: engine '%s' failed on Page %d: %s", active_engine.name, images.index(test_img_path) + 1, err_msg)
+                    if any(tok in err_msg for tok in ("NameResolutionError", "Failed to resolve", "ConnectionError", "Max retries exceeded", "Missing API Key", "401", "403")):
+                        break
                     continue
                 if result.get("hasText") and result.get("languages"):
                     top_lang = result["languages"][0]
@@ -341,7 +344,13 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
         from core.model_paths import easyocr_dir as _get_easyocr_dir
         easyocr_dir = str(_get_easyocr_dir())
         os.makedirs(easyocr_dir, exist_ok=True)
-        _kwargs = dict(gpu=True, model_storage_directory=easyocr_dir, verbose=False)
+        has_local_weights = any(Path(easyocr_dir).glob("*.pth"))
+        _kwargs = dict(
+            gpu=True,
+            model_storage_directory=easyocr_dir,
+            verbose=False,
+            download_enabled=not has_local_weights,
+        )
 
         def _count_scripts(text: str) -> Tuple[int, int, int]:
             """Return (kana_count, hangul_count, han_count) for script-based fallback scoring."""
@@ -399,14 +408,20 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
 
             # Run OCR on sample pages with this reader
             group_text = ""
+            gpu_failed = False
             for img_path in sample_pages:
                 try:
-                    results = reader.readtext(img_path, detail=0)
+                    import numpy as np
+                    from PIL import Image
+                    with Image.open(img_path) as im:
+                        img_input = np.array(im.convert("RGB"))
+                    results = reader.readtext(img_input, detail=0)
                     group_text += "\n" + "\n".join(results)
-                except Exception:
-                    pass
+                except Exception as ocr_err:
+                    logger.warning("  Auto-detect local OCR error on %s (%s): %s", os.path.basename(img_path), group_name, ocr_err)
+                    gpu_failed = True
 
-            # Free this reader before potentially loading the next one
+            # Free GPU reader before trying CPU fallback or loading next group
             del reader
             try:
                 import torch
@@ -414,6 +429,25 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
                     torch.cuda.empty_cache()
             except Exception:
                 pass
+
+            # If GPU EasyOCR failed with an exception and produced no text, retry on CPU
+            if gpu_failed and not group_text.strip():
+                try:
+                    cpu_kwargs = {**_kwargs, "gpu": False}
+                    cpu_reader = easyocr.Reader(lang_list, **cpu_kwargs)
+                    for img_path in sample_pages:
+                        try:
+                            import numpy as np
+                            from PIL import Image
+                            with Image.open(img_path) as im:
+                                img_input = np.array(im.convert("RGB"))
+                            results = cpu_reader.readtext(img_input, detail=0)
+                            group_text += "\n" + "\n".join(results)
+                        except Exception as cpu_err:
+                            logger.warning("  Auto-detect CPU fallback failed on %s: %s", os.path.basename(img_path), cpu_err)
+                    del cpu_reader
+                except Exception as cpu_init_err:
+                    logger.warning("  Auto-detect CPU fallback init failed (%s): %s", group_name, cpu_init_err)
 
             # Check this group's text independently using script-aware scoring.
             if len(group_text.strip()) > 5:
