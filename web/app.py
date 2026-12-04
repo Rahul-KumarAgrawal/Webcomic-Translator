@@ -1041,32 +1041,41 @@ def rerender_cbz(cbz_name: str):
                 **(cfg.get("series_fonts") or {}).get(session.get("series", "Unknown"), {}),
             }
 
-            # Extract original CBZ
+            # Check if bg_cache exists
+            bg_cache_dir = os.path.join(SESSIONS_DIR, "bg_cache", cbz_name.replace(".cbz", ""))
+            cached_bg_pages = sorted(Path(bg_cache_dir).glob("page_*.png")) if os.path.isdir(bg_cache_dir) else []
+            has_cache = len(cached_bg_pages) > 0
+
+            # Extract original CBZ (or fall back to bg_cache if input CBZ was moved/removed)
             cbz_path = os.path.join(_ROOT, "input", cbz_name)
-            if not os.path.exists(cbz_path):
-                logger.error("Re-render: original CBZ not found: %s", cbz_path)
+            import tempfile
+            chunk_meta = session.get("chunk_meta")
+            if os.path.exists(cbz_path):
+                if chunk_meta:
+                    webtoon_strip_height = 0
+                    chunk_height = int(chunk_meta.get("chunk_height", 0))
+                    chunk_overlap = int(chunk_meta.get("chunk_overlap", 0))
+                    logger.info("Re-render: Reloaded chunk config from session (h=%d, overlap=%d)", chunk_height, chunk_overlap)
+                else:
+                    webtoon_strip_height = 0
+                    chunk_height = 0
+                    chunk_overlap = 0
+
+                tmp_dir, images = extract_cbz(
+                    cbz_path,
+                    webtoon_strip_height=webtoon_strip_height,
+                    chunk_height=chunk_height,
+                    chunk_overlap=chunk_overlap,
+                )
+            elif has_cache:
+                logger.warning("Re-render: original CBZ not found at %s; using bg_cache (%d pages).", cbz_path, len(cached_bg_pages))
+                tmp_dir = None
+                images = [str(p) for p in cached_bg_pages]
+            else:
+                logger.error("Re-render: original CBZ not found and no bg_cache exists: %s", cbz_path)
                 _tq.update(jid, status="error", error="Original CBZ not found")
                 return
 
-            import tempfile
-            chunk_meta = session.get("chunk_meta")
-            if chunk_meta:
-                webtoon_strip_height = 0
-                chunk_height = int(chunk_meta.get("chunk_height", 0))
-                chunk_overlap = int(chunk_meta.get("chunk_overlap", 0))
-                logger.info("Re-render: Reloaded chunk config from session (h=%d, overlap=%d)", chunk_height, chunk_overlap)
-            else:
-                # If no chunk_meta, we default to NO chunking (standard manga/comic behavior)
-                webtoon_strip_height = 0
-                chunk_height = 0
-                chunk_overlap = 0
-            
-            tmp_dir, images = extract_cbz(
-                cbz_path,
-                webtoon_strip_height=webtoon_strip_height,
-                chunk_height=chunk_height,
-                chunk_overlap=chunk_overlap,
-            )
             output_tmp = tempfile.mkdtemp(prefix="cbz_rerender_")
             
             _tq.update(jid, status="processing", progress=0, total=len(images), progress_text="Rendering pages...")
@@ -1077,9 +1086,6 @@ def rerender_cbz(cbz_name: str):
                 pg = b.get("page_num", 0)
                 bubbles_by_page.setdefault(pg, []).append(b)
 
-            # Check if bg_cache exists
-            bg_cache_dir = os.path.join(SESSIONS_DIR, "bg_cache", cbz_name.replace(".cbz", ""))
-            has_cache = os.path.isdir(bg_cache_dir)
             if has_cache:
                 logger.info("Re-render: found instant bg_cache for %s", cbz_name)
 
@@ -1120,7 +1126,7 @@ def rerender_cbz(cbz_name: str):
                                  )
 
                                  if sb.get("skip_inpaint"):
-                                     if w > 0 and h > 0:
+                                     if w > 0 and h > 0 and tmp_dir is not None and os.path.exists(img_path):
                                          orig_img = Image.open(img_path).convert("RGB")
                                          _restore_ignored_bubble(inpainted_image, orig_img, sb)
                                  else:
@@ -1215,7 +1221,8 @@ def rerender_cbz(cbz_name: str):
             repack_cbz(output_tmp, output_cbz)
 
             # Cleanup
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
             shutil.rmtree(output_tmp, ignore_errors=True)
 
             # (Removed Cleanup Review Data block so users can re-review after rerendering)
