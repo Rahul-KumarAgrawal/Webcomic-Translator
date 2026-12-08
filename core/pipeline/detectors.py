@@ -599,19 +599,26 @@ class DetectorMixin:
 
             crop = image.crop((region.x, region.y, region.x + region.w, region.y + region.h))
             gray = np.array(crop.convert("L"))
-            trim = max(4, int(gray.shape[1] * 0.28)) if is_tall_stack else (2 if gray.shape[1] > 40 else 0)
+            is_narrow_col = is_tall_stack and region.w < 115
+            if is_tall_stack:
+                trim = max(2, min(6, int(gray.shape[1] * 0.10))) if is_narrow_col else max(4, int(gray.shape[1] * 0.28))
+            else:
+                trim = 2 if gray.shape[1] > 40 else 0
             core_gray = gray[:, trim : gray.shape[1] - trim] if gray.shape[1] > trim * 2 + 8 else gray
 
             candidate_splits = []
             if is_tall_stack:
                 bg_p75 = float(np.percentile(core_gray, 75))
-                dark_border_frac = np.mean(core_gray < 105, axis=1)
                 row_std_t = np.std(core_gray, axis=1)
                 row_mean_t = np.mean(core_gray, axis=1)
                 blank_row = (row_std_t < 11.0) & (row_mean_t > 180) & (np.max(core_gray < (bg_p75 - 40), axis=1) == 0)
 
-                # 1) Large ink-free uniform gap (e.g. far-apart upper and lower text in #65)
-                min_gap_h = max(16, int(region.h * 0.035))
+                # 1) Large ink-free uniform gap (narrow 1-col vertical text needs a wider gap so punctuation spacing isn't split)
+                min_gap_h = (
+                    max(28, int(region.w * 0.70), int(region.h * 0.07))
+                    if is_narrow_col
+                    else max(16, int(region.h * 0.035))
+                )
                 gap_runs = []
                 in_g, gs = False, 0
                 for i, is_blank in enumerate(blank_row):
@@ -626,12 +633,20 @@ class DetectorMixin:
                     if gl_i >= min_gap_h and mid_i >= 60 and (region.h - mid_i) >= 60:
                         candidate_splits.append(mid_i)
 
-                # 2) Continuous horizontal dark panel/box border adjacent to a clean blank gutter
+                # 2) Continuous horizontal dark panel/box border crossing edge-to-edge adjacent to a clean blank gutter
                 if not candidate_splits:
+                    full_dark_frac = np.mean(gray < 105, axis=1)
+                    edge_w = max(2, min(4, gray.shape[1] // 10))
+                    touches_both_edges = (np.min(gray[:, :edge_w], axis=1) < 120) & (np.min(gray[:, -edge_w:], axis=1) < 120)
                     mid_y0 = max(60, int(region.h * 0.20))
                     mid_y1 = min(region.h - 60, int(region.h * 0.80))
                     for y in range(mid_y0, mid_y1):
-                        if dark_border_frac[y] > 0.60:
+                        is_border_row = (
+                            full_dark_frac[y] > 0.78 and bool(touches_both_edges[y])
+                            if is_narrow_col
+                            else (np.mean(core_gray[y] < 105) > 0.72 and full_dark_frac[y] > 0.55)
+                        )
+                        if is_border_row:
                             w0, w1 = max(0, y - 16), min(region.h, y + 17)
                             near_blank = sum(1 for r in range(w0, w1) if blank_row[r])
                             if near_blank >= 6:
@@ -738,11 +753,12 @@ class DetectorMixin:
         def _has_horiz_border_and_gutter(a: BubbleRegion, b: BubbleRegion) -> bool:
             if gray_img is None:
                 return False
-            img_h, img_w = gray_img.shape
+            img_h, _img_w = gray_img.shape
             ox1 = max(a.x, b.x)
             ox2 = min(a.x + a.w, b.x + b.w)
-            pad_x = max(2, int((ox2 - ox1) * 0.15))
-            if ox2 - ox1 - pad_x * 2 < 10:
+            ow = ox2 - ox1
+            pad_x = max(2, min(5, int(ow * 0.08))) if ow < 115 else max(4, int(ow * 0.15))
+            if ow - pad_x * 2 < 10:
                 return False
             top_r, bot_r = (a, b) if a.y <= b.y else (b, a)
             gy1 = max(0, min(top_r.y + top_r.h, bot_r.y) - 10)
@@ -750,9 +766,33 @@ class DetectorMixin:
             if gy2 - gy1 < 4:
                 return False
             band = gray_img[gy1:gy2, ox1 + pad_x : ox2 - pad_x]
-            has_border = float(np.max(np.mean(band < 105, axis=1))) > 0.60
+            if ow < 115:
+                edge_w = max(2, min(4, band.shape[1] // 10))
+                touches = (np.min(band[:, :edge_w], axis=1) < 120) & (np.min(band[:, -edge_w:], axis=1) < 120)
+                has_border = bool(np.any((np.mean(band < 105, axis=1) > 0.78) & touches))
+                min_gutter = max(22, int(ow * 0.45))
+            else:
+                has_border = float(np.max(np.mean(band < 105, axis=1))) > 0.65
+                min_gutter = 8
             uniform_blank_rows = int(np.sum((np.std(band, axis=1) < 9.0) & (np.mean(band, axis=1) > 180)))
-            return has_border or uniform_blank_rows >= 8
+            return has_border or uniform_blank_rows >= min_gutter
+
+        def _has_vert_border(a: BubbleRegion, b: BubbleRegion) -> bool:
+            if gray_img is None:
+                return False
+            img_h, img_w = gray_img.shape
+            oy1 = max(a.y, b.y)
+            oy2 = min(a.y + a.h, b.y + b.h)
+            pad_y = max(2, int((oy2 - oy1) * 0.15))
+            if oy2 - oy1 - pad_y * 2 < 10:
+                return False
+            left_r, right_r = (a, b) if a.x <= b.x else (b, a)
+            gx1 = max(0, min(left_r.x + left_r.w, right_r.x) - 10)
+            gx2 = min(img_w, max(left_r.x + left_r.w, right_r.x) + 10)
+            if gx2 - gx1 < 4:
+                return False
+            band = gray_img[oy1 + pad_y : oy2 - pad_y, gx1:gx2]
+            return float(np.max(np.mean(band < 105, axis=0))) > 0.60
 
         def _should_merge_pair(a: BubbleRegion, b: BubbleRegion, bid: int) -> bool:
             ax1, ax2 = a.x, a.x + a.w
@@ -772,7 +812,21 @@ class DetectorMixin:
 
             if is_block_detector:
                 if bid == -1:
-                    # Free-floating side-by-side blocks (#576) stay separate.
+                    # 1) Horizontal paragraph continuation & adjacent edge slivers (fixes split wide blocks & gap-fill slivers)
+                    has_wide_horiz = (a.w >= a.h * 1.4) or (b.w >= b.h * 1.4)
+                    if has_wide_horiz and overlap_y >= 0.65 * min_h and sym_h_gap <= 10:
+                        both_horiz = (a.w >= a.h * 1.2) and (b.w >= b.h * 1.2)
+                        is_edge_sliver = (
+                            min_w <= 110
+                            or bool(getattr(a, "_gap_fill_text", "") or getattr(b, "_gap_fill_text", ""))
+                        )
+                        y_contained = overlap_y >= 0.80 * min_h or (
+                            abs(ay1 - by1) <= 0.35 * max_h and abs(ay2 - by2) <= 0.35 * max_h
+                        )
+                        if (both_horiz or is_edge_sliver) and y_contained and not _has_vert_border(a, b):
+                            return True
+
+                    # 2) Free-floating side-by-side vertical blocks (#576) stay separate.
                     # Only merge vertically stacked boxes with strong X alignment (e.g. DOJIN/R18 badge or broken column),
                     # never across a panel/box border + gutter (#65).
                     same_col = overlap_x > 0.6 * min_w and max(a.w, b.w) <= 1.6 * max(1, min_w)
@@ -950,8 +1004,12 @@ class DetectorMixin:
 
             text_len = len(raw_txt)
             region_area = r.w * r.h
+            src_l = (self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or "").lower()
+            is_zh = any(k in src_l for k in ("zh", "ch", "zho"))
+            is_horiz_heading = r.w >= r.h * 2.0 and text_len >= 4
+            is_zh_horiz_label = is_zh and r.w >= r.h * 1.3 and text_len >= 2
 
-            if text_len <= 4:
+            if text_len <= 4 and not is_horiz_heading and not is_zh_horiz_label:
                 print(f"[SFX Filter] Dropping short/empty outside-bubble text: '{r.source_text}' ({text_len} chars), bbox=({r.x},{r.y},{r.w}x{r.h})")
                 dropped += 1
                 continue
