@@ -4,7 +4,7 @@ import logging
 from typing import List
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image
 
 from core.model_paths import inpaint_path
 from core.pipeline.types import BubbleRegion
@@ -26,12 +26,99 @@ class InpaintMixin:
         elif engine == "panelcleaner":
             return self._run_panelcleaner_inpaint(image, regions)
         elif engine == "solid":
-            result = image.copy()
-            for r in regions:
-                self._clean_region(result, r)
-            return result
+            return self._run_solid_inpaint(image, regions)
 
         return self._run_mit_inpaint(image, regions)
+
+    def _run_solid_inpaint(
+        self,
+        image: Image.Image,
+        regions: List[BubbleRegion],
+        use_segmentation: bool = False,
+        global_mask=None,
+    ) -> Image.Image:
+        """Fast vectorized solid-fill inpainting across all regions in a single numpy buffer."""
+        if not regions:
+            return image.copy()
+        img_np = np.array(image).copy()
+        for r in regions:
+            self._clean_region_np(img_np, r, use_segmentation=use_segmentation, global_mask=global_mask)
+        return Image.fromarray(img_np)
+
+    @staticmethod
+    def _extract_inpaint_patches(
+        img_w: int, img_h: int, mask: np.ndarray, context_pad: int = 48
+    ) -> list:
+        """Return disjoint padded (x1, y1, x2, y2) patches covering all non-zero mask regions."""
+        import cv2
+
+        num_lbls, _, stats, _ = cv2.connectedComponentsWithStats(
+            (mask > 0).astype(np.uint8), connectivity=8
+        )
+        if num_lbls <= 1:
+            return []
+
+        boxes = []
+        for i in range(1, num_lbls):
+            x, y, w, h, _ = stats[i]
+            boxes.append([
+                max(0, int(x) - context_pad),
+                max(0, int(y) - context_pad),
+                min(img_w, int(x + w) + context_pad),
+                min(img_h, int(y + h) + context_pad),
+            ])
+
+        # Iteratively merge overlapping boxes
+        merged = True
+        while merged and len(boxes) > 1:
+            merged = False
+            next_boxes = []
+            while boxes:
+                cur = boxes.pop(0)
+                rest = []
+                for other in boxes:
+                    if cur[0] <= other[2] and cur[2] >= other[0] and cur[1] <= other[3] and cur[3] >= other[1]:
+                        cur = [
+                            min(cur[0], other[0]),
+                            min(cur[1], other[1]),
+                            max(cur[2], other[2]),
+                            max(cur[3], other[3]),
+                        ]
+                        merged = True
+                    else:
+                        rest.append(other)
+                next_boxes.append(cur)
+                boxes = rest
+            boxes = next_boxes
+
+        patch_area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes)
+        if patch_area >= 0.65 * img_w * img_h or (len(boxes) > 3 and img_w * img_h <= 1024 * 1024):
+            return [(0, 0, img_w, img_h)]
+        return [tuple(b) for b in boxes]
+
+    def _inpaint_by_patches(
+        self, image: Image.Image, mask: np.ndarray, patch_fn, context_pad: int = 48
+    ) -> Image.Image:
+        """Run *patch_fn(img_patch, mask_patch)* only on dirty patches and composite onto full page."""
+        original_full = np.array(image)
+        patches = self._extract_inpaint_patches(
+            image.width, image.height, mask, context_pad=context_pad
+        )
+        if not patches:
+            return image
+
+        result_full = original_full.copy()
+        for px1, py1, px2, py2 in patches:
+            img_patch = original_full[py1:py2, px1:px2]
+            mask_patch = mask[py1:py2, px1:px2]
+            if np.max(mask_patch) == 0:
+                continue
+            out_patch = patch_fn(img_patch, mask_patch)
+            mask_3ch = (mask_patch[:, :, np.newaxis] / 255.0).astype(np.float32)
+            blended = img_patch * (1.0 - mask_3ch) + out_patch * mask_3ch
+            result_full[py1:py2, px1:px2] = np.clip(blended, 0, 255).astype(np.uint8)
+
+        return Image.fromarray(result_full)
 
     def _generate_precise_text_mask(self, image: Image.Image, regions: List[BubbleRegion]) -> np.ndarray:
         """Generate a precise text mask via ComicTextDetector intersected with region boxes."""
@@ -54,121 +141,172 @@ class InpaintMixin:
 
         return mask
 
+    def _build_inpaint_mask(
+        self,
+        image: Image.Image,
+        regions: List[BubbleRegion],
+        use_segmentation: bool = False,
+        dilate_px: int = 0,
+    ) -> np.ndarray:
+        """Build a binary uint8 (H, W) inpaint mask, respecting SAM masks and image bounds."""
+        import cv2
+
+        if self.cfg.get("use_sam_masks", False):
+            from core.sam_wrapper import generate_bubble_mask_from_regions, unload_sam
+
+            mask = generate_bubble_mask_from_regions(np.array(image), regions)
+            unload_sam()
+            return mask
+
+        if use_segmentation:
+            return self._generate_precise_text_mask(image, regions)
+
+        img_h, img_w = image.height, image.width
+        mask = np.zeros((img_h, img_w), dtype=np.uint8)
+        for r in regions:
+            if r.mask_pts is not None and len(r.mask_pts) >= 3:
+                pts = np.asarray(r.mask_pts, dtype=np.int32).reshape(-1, 2)
+                bx1 = max(0, int(np.min(pts[:, 0])))
+                by1 = max(0, int(np.min(pts[:, 1])))
+                bx2 = min(img_w, int(np.max(pts[:, 0])) + 1)
+                by2 = min(img_h, int(np.max(pts[:, 1])) + 1)
+                if bx2 > bx1 and by2 > by1:
+                    poly_roi = np.zeros((by2 - by1, bx2 - bx1), dtype=np.uint8)
+                    cv2.fillPoly(poly_roi, [pts - np.array([bx1, by1], dtype=np.int32)], 255)
+                    erode_px = max(2, min(5, int(min(max(1, r.w), max(1, r.h)) * 0.025)))
+                    k = erode_px * 2 + 1
+                    poly_roi = cv2.erode(poly_roi, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+                    if np.max(poly_roi) > 0:
+                        mask[by1:by2, bx1:bx2] = cv2.bitwise_or(mask[by1:by2, bx1:bx2], poly_roi)
+                        continue
+            t_pts = getattr(r, "text_mask_pts", None)
+            if t_pts is not None and len(t_pts) >= 3:
+                pts = np.asarray(t_pts, dtype=np.int32).reshape(-1, 2)
+                pw = int(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+                ph = int(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+                if pw >= 0.7 * max(1, r.w) and ph >= 0.7 * max(1, r.h):
+                    tx1 = max(0, int(np.min(pts[:, 0])) - 5)
+                    ty1 = max(0, int(np.min(pts[:, 1])) - 5)
+                    tx2 = min(img_w, int(np.max(pts[:, 0])) + 6)
+                    ty2 = min(img_h, int(np.max(pts[:, 1])) + 6)
+                    if tx2 > tx1 and ty2 > ty1:
+                        t_roi = np.zeros((ty2 - ty1, tx2 - tx1), dtype=np.uint8)
+                        cv2.fillPoly(t_roi, [pts - np.array([tx1, ty1], dtype=np.int32)], 255)
+                        t_roi = cv2.dilate(t_roi, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+                        mask[ty1:ty2, tx1:tx2] = cv2.bitwise_or(mask[ty1:ty2, tx1:tx2], t_roi)
+                        continue
+            x1 = max(0, r.x)
+            y1 = max(0, r.y)
+            x2 = min(img_w, r.x + r.w)
+            y2 = min(img_h, r.y + r.h)
+            if x2 > x1 and y2 > y1:
+                mask[y1:y2, x1:x2] = 255
+
+        if dilate_px > 0 and np.max(mask) > 0:
+            kernel = np.ones((dilate_px, dilate_px), np.uint8)
+            mask = cv2.dilate(mask, kernel, iterations=1)
+
+        return mask
+
     def _run_panelcleaner_inpaint(
         self, image: Image.Image, regions: List[BubbleRegion], use_segmentation: bool = False
     ) -> Image.Image:
-        """Use PanelCleaner's LaMa model for inpainting."""
+        """Use PanelCleaner's LaMa model for inpainting (patch-cropped for speed & VRAM)."""
         try:
             from core.panelcleaner_wrapper import PanelCleanerPipeline
 
-            if use_segmentation:
-                mask = self._generate_precise_text_mask(image, regions)
-            else:
-                mask = np.zeros((image.height, image.width), dtype=np.uint8)
-                for r in regions:
-                    mask[r.y : r.y + r.h, r.x : r.x + r.w] = 255
-
+            mask = self._build_inpaint_mask(image, regions, use_segmentation=use_segmentation)
             if np.max(mask) == 0:
                 return image
 
             pipeline = PanelCleanerPipeline(device=self.device)
-            inpainted = pipeline.inpaint_lama(np.array(image), mask)
+            res = self._inpaint_by_patches(image, mask, pipeline.inpaint_lama, context_pad=48)
             logger.info("[PanelCleaner] Inpainting complete.")
-            return Image.fromarray(inpainted)
+            return res
         except Exception as exc:
             logger.warning("[PanelCleaner] Inpainting failed (%s). Falling back to Solid Fill.", exc)
-            result = image.copy()
-            for r in regions:
-                self._clean_region(result, r, use_segmentation=use_segmentation)
-            return result
+            return self._run_solid_inpaint(image, regions, use_segmentation=use_segmentation)
 
     def _run_aot_inpaint(
         self, image: Image.Image, regions: List[BubbleRegion], use_segmentation: bool = False
     ) -> Image.Image:
-        """Use AOT-GAN ONNX model for high-detail inpainting."""
+        """Use AOT-GAN ONNX model for high-detail inpainting (cached session + patch crops)."""
         aot_model_path = inpaint_path("aot-inpainting", "aot.onnx")
         if not aot_model_path.exists():
             logger.warning("[AOT] Model not found at %s. Falling back to Solid Fill.", aot_model_path)
-            result = image.copy()
-            for r in regions:
-                self._clean_region(result, r, use_segmentation=use_segmentation)
-            return result
+            return self._run_solid_inpaint(image, regions, use_segmentation=use_segmentation)
 
         try:
             import cv2
             import onnxruntime as ort
 
-            if use_segmentation:
-                mask = self._generate_precise_text_mask(image, regions)
-            else:
-                mask = np.zeros((image.height, image.width), dtype=np.uint8)
-                for r in regions:
-                    mask[r.y : r.y + r.h, r.x : r.x + r.w] = 255
-
+            mask = self._build_inpaint_mask(image, regions, use_segmentation=use_segmentation)
             if np.max(mask) == 0:
                 return image
 
-            MAX_DIM = 2048
-            orig_h, orig_w = image.height, image.width
-            if max(orig_h, orig_w) > MAX_DIM:
-                scale = MAX_DIM / max(orig_h, orig_w)
-                new_h, new_w = int(orig_h * scale), int(orig_w * scale)
-                img_to_proc = np.array(image.resize((new_w, new_h), Image.LANCZOS))
-                mask_to_proc = cv2.resize(mask, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
-                logger.info("[AOT] Page too large (%dx%d), scaling to %dx%d for VRAM safety.", orig_w, orig_h, new_w, new_h)
-            else:
-                img_to_proc = np.array(image)
-                mask_to_proc = mask
+            if not hasattr(self, "_aot_inpaint_sess") or self._aot_inpaint_sess is None:
+                providers = [
+                    ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}),
+                    "CPUExecutionProvider",
+                ]
+                sess_options = ort.SessionOptions()
+                sess_options.log_severity_level = 3
+                logger.info("[AOT] [VRAM] Loading AOT-GAN ONNX Engine...")
+                self._aot_inpaint_sess = ort.InferenceSession(
+                    str(aot_model_path), sess_options=sess_options, providers=providers
+                )
 
-            mask_3ch_full = np.stack([mask] * 3, axis=-1) / 255.0
-            np_img = img_to_proc.astype(np.float32) / 255.0
-            h, w = np_img.shape[:2]
-
-            pad_h = (8 - h % 8) % 8
-            pad_w = (8 - w % 8) % 8
-            if pad_h > 0 or pad_w > 0:
-                np_img = np.pad(np_img, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
-                mask_padded = np.pad(mask_to_proc, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=0)
-            else:
-                mask_padded = mask_to_proc
-
-            img_tensor = (np_img * 2.0 - 1.0).transpose(2, 0, 1)[np.newaxis].astype(np.float32)
-            mask_tensor = (mask_padded / 255.0)[np.newaxis, np.newaxis].astype(np.float32)
-
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            sess_options = ort.SessionOptions()
-            sess_options.log_severity_level = 3
-            sess = ort.InferenceSession(str(aot_model_path), sess_options=sess_options, providers=providers)
-
+            sess = self._aot_inpaint_sess
             inp_name = sess.get_inputs()[0].name
             mask_name = sess.get_inputs()[1].name
             out_name = sess.get_outputs()[0].name
 
-            img_tensor = img_tensor * (1.0 - mask_tensor)
-            out_tensor = sess.run([out_name], {inp_name: img_tensor, mask_name: mask_tensor})[0]
+            def _aot_patch(img_patch: np.ndarray, mask_patch: np.ndarray) -> np.ndarray:
+                orig_h, orig_w = img_patch.shape[:2]
+                MAX_DIM = 2048
+                if max(orig_h, orig_w) > MAX_DIM:
+                    scale = MAX_DIM / max(orig_h, orig_w)
+                    new_h, new_w = int(orig_h * scale), int(orig_w * scale)
+                    img_to_proc = np.array(Image.fromarray(img_patch).resize((new_w, new_h), Image.LANCZOS))
+                    mask_to_proc = cv2.resize(mask_patch, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+                else:
+                    img_to_proc = img_patch
+                    mask_to_proc = mask_patch
 
-            if pad_h > 0 or pad_w > 0:
-                out_tensor = out_tensor[:, :, :h, :w]
+                np_img = img_to_proc.astype(np.float32) / 255.0
+                h, w = np_img.shape[:2]
+                pad_h = (64 - h % 64) % 64
+                pad_w = (64 - w % 64) % 64
+                if pad_h > 0 or pad_w > 0:
+                    np_img = np.pad(np_img, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
+                    mask_padded = np.pad(mask_to_proc, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=0)
+                else:
+                    mask_padded = mask_to_proc
 
-            out = np.clip((out_tensor[0].transpose(1, 2, 0) + 1.0) / 2.0 * 255.0, 0, 255)
-            if out.shape[0] != image.height or out.shape[1] != image.width:
-                out = cv2.resize(out, (image.width, image.height), interpolation=cv2.INTER_LANCZOS4)
+                img_tensor = (np_img * 2.0 - 1.0).transpose(2, 0, 1)[np.newaxis].astype(np.float32)
+                mask_tensor = (mask_padded / 255.0)[np.newaxis, np.newaxis].astype(np.float32)
+                img_tensor = img_tensor * (1.0 - mask_tensor)
 
-            original_full = np.array(image)
-            composite = (original_full * (1 - mask_3ch_full) + out * mask_3ch_full).astype(np.uint8)
+                out_tensor = sess.run([out_name], {inp_name: img_tensor, mask_name: mask_tensor})[0]
+                if pad_h > 0 or pad_w > 0:
+                    out_tensor = out_tensor[:, :, :h, :w]
+
+                out = np.clip((out_tensor[0].transpose(1, 2, 0) + 1.0) / 2.0 * 255.0, 0, 255).astype(np.uint8)
+                if out.shape[0] != orig_h or out.shape[1] != orig_w:
+                    out = cv2.resize(out, (orig_w, orig_h), interpolation=cv2.INTER_LANCZOS4)
+                return out
+
+            res = self._inpaint_by_patches(image, mask, _aot_patch, context_pad=48)
             logger.info("[AOT] Inpainting complete via AOT-GAN ONNX.")
-            return Image.fromarray(composite)
+            return res
         except Exception as exc:
             logger.warning("[AOT] Inpainting failed (%s). Falling back to Solid Fill.", exc)
-            result = image.copy()
-            for r in regions:
-                self._clean_region(result, r, use_segmentation=use_segmentation)
-            return result
+            return self._run_solid_inpaint(image, regions, use_segmentation=use_segmentation)
 
     def _run_ogkalu_inpaint(
         self, image: Image.Image, regions: List[BubbleRegion], use_segmentation: bool = False
     ) -> Image.Image:
-        """Elite Ogkalu Dynamic LaMa ONNX Inpainting Engine."""
+        """Elite Ogkalu Dynamic LaMa ONNX Inpainting Engine (patch-cropped for speed & VRAM)."""
         model_path = inpaint_path("ogkalu", "lama-manga-dynamic.onnx")
         if not model_path.exists():
             logger.warning("[Ogkalu Inpaint] Model not found at %s. Falling back to Solid Fill.", model_path)
@@ -176,85 +314,71 @@ class InpaintMixin:
             print("⚠️  WARNING: Ogkalu LaMa model missing!")
             print(f"Please download lama-manga-dynamic.onnx and place it in: {model_path.parent}")
             print("!" * 60 + "\n")
-            result = image.copy()
-            for r in regions:
-                self._clean_region(result, r, use_segmentation=use_segmentation)
-            return result
+            return self._run_solid_inpaint(image, regions, use_segmentation=use_segmentation)
 
         try:
             import cv2
             import onnxruntime as ort
 
-            if use_segmentation:
-                mask = self._generate_precise_text_mask(image, regions)
-            else:
-                mask = np.zeros((image.height, image.width), dtype=np.uint8)
-                kernel = np.ones((5, 5), np.uint8)
-                for r in regions:
-                    region_mask = np.zeros((image.height, image.width), dtype=np.uint8)
-                    region_mask[r.y : r.y + r.h, r.x : r.x + r.w] = 255
-                    mask = cv2.bitwise_or(mask, cv2.dilate(region_mask, kernel, iterations=1))
-
+            mask = self._build_inpaint_mask(image, regions, use_segmentation=use_segmentation, dilate_px=5)
             if np.max(mask) == 0:
                 return image
 
-            MAX_DIM = 2048
-            orig_h, orig_w = image.height, image.width
-            if max(orig_h, orig_w) > MAX_DIM:
-                scale = MAX_DIM / max(orig_h, orig_w)
-                new_h, new_w = int(orig_h * scale), int(orig_w * scale)
-                img_np_orig = np.array(image.resize((new_w, new_h), Image.LANCZOS))
-                mask_np_orig = cv2.resize(mask, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
-                h, w = new_h, new_w
-                logger.info("[Ogkalu Inpaint] Page too large (%dx%d), scaling to %dx%d for VRAM safety.", orig_w, orig_h, new_w, new_h)
-            else:
-                img_np_orig = np.array(image)
-                mask_np_orig = mask
-                h, w = orig_h, orig_w
-
-            pad_h = (8 - h % 8) % 8
-            pad_w = (8 - w % 8) % 8
-            img_np = img_np_orig.astype(np.float32) / 255.0
-            mask_np = mask_np_orig.astype(np.float32) / 255.0
-
-            if pad_h > 0 or pad_w > 0:
-                img_np = np.pad(img_np, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
-                mask_np = np.pad(mask_np, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=0)
-
-            img_tensor = img_np.transpose(2, 0, 1)[np.newaxis].astype(np.float32)
-            mask_tensor = mask_np[np.newaxis, np.newaxis].astype(np.float32)
-
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
             if not hasattr(self, "_ogkalu_inpaint_sess") or self._ogkalu_inpaint_sess is None:
+                providers = [
+                    ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}),
+                    "CPUExecutionProvider",
+                ]
                 logger.info("[Ogkalu Inpaint] [VRAM] Loading Dynamic LaMa Engine...")
                 sess_options = ort.SessionOptions()
                 sess_options.log_severity_level = 3
-                self._ogkalu_inpaint_sess = ort.InferenceSession(str(model_path), sess_options=sess_options, providers=providers)
+                self._ogkalu_inpaint_sess = ort.InferenceSession(
+                    str(model_path), sess_options=sess_options, providers=providers
+                )
 
-            inputs = {
-                self._ogkalu_inpaint_sess.get_inputs()[0].name: img_tensor,
-                self._ogkalu_inpaint_sess.get_inputs()[1].name: mask_tensor,
-            }
-            out_tensor = self._ogkalu_inpaint_sess.run(None, inputs)[0]
+            sess = self._ogkalu_inpaint_sess
+            inp_name = sess.get_inputs()[0].name
+            mask_name = sess.get_inputs()[1].name
 
-            if pad_h > 0 or pad_w > 0:
-                out_tensor = out_tensor[:, :, :h, :w]
+            def _ogkalu_patch(img_patch: np.ndarray, mask_patch: np.ndarray) -> np.ndarray:
+                orig_h, orig_w = img_patch.shape[:2]
+                MAX_DIM = 2048
+                if max(orig_h, orig_w) > MAX_DIM:
+                    scale = MAX_DIM / max(orig_h, orig_w)
+                    new_h, new_w = int(orig_h * scale), int(orig_w * scale)
+                    img_np_orig = np.array(Image.fromarray(img_patch).resize((new_w, new_h), Image.LANCZOS))
+                    mask_np_orig = cv2.resize(mask_patch, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+                    h, w = new_h, new_w
+                else:
+                    img_np_orig = img_patch
+                    mask_np_orig = mask_patch
+                    h, w = orig_h, orig_w
 
-            out_img = np.clip(out_tensor[0].transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
-            if out_img.shape[0] != image.height or out_img.shape[1] != image.width:
-                out_img = cv2.resize(out_img, (image.width, image.height), interpolation=cv2.INTER_LANCZOS4)
+                pad_h = (64 - h % 64) % 64
+                pad_w = (64 - w % 64) % 64
+                img_np = img_np_orig.astype(np.float32) / 255.0
+                mask_np = mask_np_orig.astype(np.float32) / 255.0
+                if pad_h > 0 or pad_w > 0:
+                    img_np = np.pad(img_np, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
+                    mask_np = np.pad(mask_np, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=0)
 
-            original_full = np.array(image)
-            mask_3ch = np.stack([mask / 255.0] * 3, axis=-1)
-            final_np = (original_full * (1 - mask_3ch) + out_img * mask_3ch).astype(np.uint8)
+                img_tensor = img_np.transpose(2, 0, 1)[np.newaxis].astype(np.float32)
+                mask_tensor = mask_np[np.newaxis, np.newaxis].astype(np.float32)
+                out_tensor = sess.run(None, {inp_name: img_tensor, mask_name: mask_tensor})[0]
+                if pad_h > 0 or pad_w > 0:
+                    out_tensor = out_tensor[:, :, :h, :w]
+
+                out_img = np.clip(out_tensor[0].transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
+                if out_img.shape[0] != orig_h or out_img.shape[1] != orig_w:
+                    out_img = cv2.resize(out_img, (orig_w, orig_h), interpolation=cv2.INTER_LANCZOS4)
+                return out_img
+
+            res = self._inpaint_by_patches(image, mask, _ogkalu_patch, context_pad=48)
             logger.info("[Ogkalu Inpaint] Inpainting complete.")
-            return Image.fromarray(final_np)
+            return res
         except Exception as exc:
             logger.error("[Ogkalu Inpaint] Failed: %s", exc)
-            result = image.copy()
-            for r in regions:
-                self._clean_region(result, r, use_segmentation=use_segmentation)
-            return result
+            return self._run_solid_inpaint(image, regions, use_segmentation=use_segmentation)
 
     def _run_mit_inpaint(self, image: Image.Image, regions: List[BubbleRegion]) -> Image.Image:
         """Inpaint (erase) text from bubble regions via MIT LaMa/inpainting."""
@@ -270,17 +394,7 @@ class InpaintMixin:
                 inp_enum = MITInpainter.default
 
             np_img = np.array(image)
-
-            if self.cfg.get("use_sam_masks", False):
-                from core.sam_wrapper import generate_bubble_mask_from_regions, unload_sam
-
-                mask = generate_bubble_mask_from_regions(np_img, regions)
-                unload_sam()
-            else:
-                mask = np.zeros(np_img.shape[:2], dtype=np.uint8)
-                for r in regions:
-                    x1, y1, x2, y2 = r.bbox
-                    mask[y1:y2, x1:x2] = 255
+            mask = self._build_inpaint_mask(image, regions)
 
             inp_cfg = InpainterConfig(inpainter=inp_enum)
 
@@ -308,8 +422,131 @@ class InpaintMixin:
     def _clean_region(
         self, image: Image.Image, region: BubbleRegion, use_segmentation: bool = False, global_mask=None
     ):
-        """Inpaint a single region with sampled background color and feathered edges."""
-        img_w, img_h = image.size
+        """Inpaint a single region in-place on *image* (wrapper over vectorized _clean_region_np)."""
+        img_np = np.array(image)
+        self._clean_region_np(img_np, region, use_segmentation=use_segmentation, global_mask=global_mask)
+        image.paste(Image.fromarray(img_np))
+
+    def _clean_region_np(
+        self, img_np: np.ndarray, region: BubbleRegion, use_segmentation: bool = False, global_mask=None
+    ) -> None:
+        """Inpaint a single region directly inside *img_np* (H, W, 3) uint8, staying inside bubbles."""
+        import cv2
+
+        img_h, img_w = img_np.shape[:2]
+
+        if region.mask_pts is not None and len(region.mask_pts) >= 3:
+            pts = np.asarray(region.mask_pts, dtype=np.int32).reshape(-1, 2)
+            bx1 = max(0, int(np.min(pts[:, 0])))
+            by1 = max(0, int(np.min(pts[:, 1])))
+            bx2 = min(img_w, int(np.max(pts[:, 0])) + 1)
+            by2 = min(img_h, int(np.max(pts[:, 1])) + 1)
+            bw, bh = bx2 - bx1, by2 - by1
+
+            if bw > 4 and bh > 4:
+                local_pts = pts - np.array([bx1, by1], dtype=np.int32)
+                poly_mask = np.zeros((bh, bw), dtype=np.uint8)
+                cv2.fillPoly(poly_mask, [local_pts], 255)
+
+                erode_px = max(3, min(6, int(min(bw, bh) * 0.025)))
+                ksize = erode_px * 2 + 1
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+                eroded = cv2.erode(poly_mask, kernel, iterations=1)
+                if np.max(eroded) == 0:
+                    eroded = cv2.erode(poly_mask, np.ones((3, 3), np.uint8), iterations=1)
+                if np.max(eroded) == 0:
+                    eroded = poly_mask
+
+                patch_np = img_np[by1:by2, bx1:bx2]
+                text_mask = np.zeros((bh, bw), dtype=np.uint8)
+                tx1 = max(0, region.x - bx1)
+                ty1 = max(0, region.y - by1)
+                tx2 = min(bw, region.x + region.w - bx1)
+                ty2 = min(bh, region.y + region.h - by1)
+                if tx2 > tx1 and ty2 > ty1:
+                    text_mask[ty1:ty2, tx1:tx2] = 255
+
+                ring_pixels = patch_np[(eroded > 0) & (text_mask == 0)]
+                if len(ring_pixels) >= 20:
+                    bg_color = tuple(int(c) for c in np.median(ring_pixels, axis=0))
+                else:
+                    inside_pixels = patch_np[eroded > 0]
+                    if len(inside_pixels) > 0:
+                        bg_color = tuple(int(c) for c in np.median(inside_pixels, axis=0))
+                    else:
+                        bg_color = self._sample_bg_color_np(img_np, region)
+
+                fill_mask = eroded
+                if tx2 > tx1 and ty2 > ty1:
+                    color_dist = np.max(
+                        np.abs(patch_np.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
+                        axis=2,
+                    )
+                    bg_like = ((poly_mask > 0) & (color_dist <= 85)).astype(np.uint8)
+                    num_lbls, lbl_map = cv2.connectedComponents(bg_like, connectivity=8)
+                    if num_lbls > 1:
+                        seed_lbls = lbl_map[ty1:ty2, tx1:tx2]
+                        unique_lbls = [int(l) for l in np.unique(seed_lbls) if l > 0]
+                        if unique_lbls:
+                            if len(unique_lbls) == 1:
+                                interior = (lbl_map == unique_lbls[0]).astype(np.uint8) * 255
+                            else:
+                                lut = np.zeros(num_lbls, dtype=np.uint8)
+                                for l in unique_lbls:
+                                    lut[l] = 255
+                                interior = lut[lbl_map]
+                            contours, _ = cv2.findContours(
+                                interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                            )
+                            if contours:
+                                filled = np.zeros_like(interior)
+                                cv2.drawContours(filled, contours, -1, 255, cv2.FILLED)
+                                text_area = max(1, int(np.sum(text_mask > 0)))
+                                covered = int(np.sum((filled > 0) & (text_mask > 0)))
+                                if covered >= 0.7 * text_area:
+                                    fill_mask = filled
+
+                blurred = cv2.GaussianBlur(fill_mask.astype(np.float32), (3, 3), 0)
+                alpha = np.where(fill_mask > 0, np.clip(blurred, 0, 255) / 255.0, 0.0)[:, :, np.newaxis]
+                bg_arr = np.array(bg_color, dtype=np.float32).reshape(1, 1, 3)
+                blended = patch_np.astype(np.float32) * (1.0 - alpha) + bg_arr * alpha
+                img_np[by1:by2, bx1:bx2] = np.clip(blended, 0, 255).astype(np.uint8)
+                return
+
+        # If no bubble polygon is attached (free-floating or unsegmented angled bubble),
+        # use the oriented text segmentation polygon only when it covers the full region box.
+        t_mask_pts = getattr(region, "text_mask_pts", None)
+        if t_mask_pts is not None and len(t_mask_pts) >= 3:
+            pts = np.asarray(t_mask_pts, dtype=np.int32).reshape(-1, 2)
+            pw = int(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+            ph = int(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+            if pw >= 0.7 * max(1, region.w) and ph >= 0.7 * max(1, region.h):
+                pad = 6
+                tx1 = max(0, min(region.x, int(np.min(pts[:, 0]))) - pad)
+                ty1 = max(0, min(region.y, int(np.min(pts[:, 1]))) - pad)
+                tx2 = min(img_w, max(region.x + region.w, int(np.max(pts[:, 0])) + 1) + pad)
+                ty2 = min(img_h, max(region.y + region.h, int(np.max(pts[:, 1])) + 1) + pad)
+                tw, th = tx2 - tx1, ty2 - ty1
+                if tw > 4 and th > 4:
+                    local_pts = pts - np.array([tx1, ty1], dtype=np.int32)
+                    raw_poly = np.zeros((th, tw), dtype=np.uint8)
+                    cv2.fillPoly(raw_poly, [local_pts], 255)
+                    fill_mask = cv2.dilate(raw_poly, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+                    ring = cv2.dilate(fill_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) - fill_mask
+                    patch_np = img_np[ty1:ty2, tx1:tx2]
+                    ring_pixels = patch_np[ring > 0]
+                    bg_color = (
+                        tuple(int(c) for c in np.median(ring_pixels, axis=0))
+                        if len(ring_pixels) >= 15
+                        else self._sample_bg_color_np(img_np, region)
+                    )
+                    blurred = cv2.GaussianBlur(fill_mask.astype(np.float32), (5, 5), 0)
+                    alpha = np.where(fill_mask > 0, np.clip(blurred, 0, 255) / 255.0, 0.0)[:, :, np.newaxis]
+                    bg_arr = np.array(bg_color, dtype=np.float32).reshape(1, 1, 3)
+                    blended = patch_np.astype(np.float32) * (1.0 - alpha) + bg_arr * alpha
+                    img_np[ty1:ty2, tx1:tx2] = np.clip(blended, 0, 255).astype(np.uint8)
+                    return
+
         x1, y1, x2, y2 = region.bbox
         pad = 4
         fx1 = max(0, x1 - pad)
@@ -317,44 +554,48 @@ class InpaintMixin:
         fx2 = min(img_w, x2 + pad)
         fy2 = min(img_h, y2 + pad)
 
-        bg_color = self._sample_bg_color(image, region)
         patch_w = fx2 - fx1
         patch_h = fy2 - fy1
         if patch_w <= 0 or patch_h <= 0:
             return
 
-        fill_patch = Image.new("RGB", (patch_w, patch_h), bg_color)
+        bg_color = self._sample_bg_color_np(img_np, region)
 
         if use_segmentation and global_mask is not None:
-            patch_mask_np = global_mask[fy1:fy2, fx1:fx2]
-            mask = Image.fromarray(patch_mask_np).convert("L").filter(ImageFilter.GaussianBlur(radius=0.5))
+            patch_mask_np = global_mask[fy1:fy2, fx1:fx2].astype(np.float32)
+            mask_np = cv2.GaussianBlur(patch_mask_np, (3, 3), 0)
         else:
-            mask = Image.new("L", (patch_w, patch_h), 255)
-            mask_draw = ImageDraw.Draw(mask)
-            feather = 6
+            mask_np = np.full((patch_h, patch_w), 255.0, dtype=np.float32)
+            feather = min(6, patch_w // 2, patch_h // 2)
             for i in range(feather):
-                alpha = int(255 * (i / feather))
-                mask_draw.rectangle([i, i, patch_w - 1 - i, i], fill=alpha)
-                mask_draw.rectangle([i, patch_h - 1 - i, patch_w - 1 - i, patch_h - 1 - i], fill=alpha)
-                mask_draw.rectangle([i, i, i, patch_h - 1 - i], fill=alpha)
-                mask_draw.rectangle([patch_w - 1 - i, i, patch_w - 1 - i, patch_h - 1 - i], fill=alpha)
+                alpha_val = 255.0 * (i / 6.0)
+                mask_np[i, i : patch_w - i] = alpha_val
+                mask_np[patch_h - 1 - i, i : patch_w - i] = alpha_val
+                mask_np[i : patch_h - i, i] = alpha_val
+                mask_np[i : patch_h - i, patch_w - 1 - i] = alpha_val
+            mask_np = cv2.GaussianBlur(mask_np, (5, 5), 0)
 
-        mask = mask.filter(ImageFilter.GaussianBlur(radius=2))
-        image.paste(fill_patch, (fx1, fy1), mask)
+        alpha = (np.clip(mask_np, 0, 255) / 255.0)[:, :, np.newaxis]
+        bg_arr = np.array(bg_color, dtype=np.float32).reshape(1, 1, 3)
+        patch_np = img_np[fy1:fy2, fx1:fx2].astype(np.float32)
+        img_np[fy1:fy2, fx1:fx2] = np.clip(patch_np * (1.0 - alpha) + bg_arr * alpha, 0, 255).astype(np.uint8)
 
     def _sample_bg_color(self, image: Image.Image, region: BubbleRegion) -> tuple:
         """Sample dominant background RGB from region edges."""
+        return self._sample_bg_color_np(np.array(image), region)
+
+    def _sample_bg_color_np(self, np_img: np.ndarray, region: BubbleRegion) -> tuple:
+        """Sample dominant background RGB from region edges directly on an (H, W, 3) array."""
         x1, y1, x2, y2 = region.bbox
-        img_w, img_h = image.size
+        img_h, img_w = np_img.shape[:2]
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(img_w, x2), min(img_h, y2)
 
         if x2 - x1 < 4 or y2 - y1 < 4:
             cx = min(max((x1 + x2) // 2, 0), img_w - 1)
             cy = min(max((y1 + y2) // 2, 0), img_h - 1)
-            return tuple(image.getpixel((cx, cy)))[:3]
+            return tuple(int(c) for c in np_img[cy, cx, :3])
 
-        np_img = np.array(image)
         edge_pixels = []
         border = 2
 
@@ -369,7 +610,7 @@ class InpaintMixin:
 
         if not edge_pixels:
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-            return tuple(image.getpixel((cx, cy)))[:3]
+            return tuple(int(c) for c in np_img[cy, cx, :3])
 
         all_pixels = np.concatenate([p.reshape(-1, 3) for p in edge_pixels], axis=0)
         return tuple(np.median(all_pixels, axis=0).astype(int))

@@ -47,6 +47,11 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
 
         self._mit_cfg = cfg.get("mit", {})
         self._mocr_model = None
+        self._ogkalu_text_model = None
+        self._ogkalu_bubble_model = None
+        self._aot_inpaint_sess = None
+        self._ogkalu_inpaint_sess = None
+        self._last_bubble_masks = []
         self._models_dir = MODELS_DIR
 
     def detect_and_ocr(self, image_path: str) -> Tuple[Image.Image, List[BubbleRegion]]:
@@ -95,6 +100,7 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         logger.info("[Modular] Using detection=%s, ocr=%s, inpaint=%s", det_engine, ocr_engine, inp_engine)
 
         # ── 1. Detection ────────────────────────────────────────────────────
+        self._last_bubble_masks = []
         det_key = str(det_engine).lower()
         if det_key == "ogkalu_combine":
             regions = self._run_ogkalu_combine_detect(image)
@@ -110,13 +116,29 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         # ── 1c. OCR Gap-Filling (Safety Net) ────────────────────────────────
         if self.cfg.get("enable_gap_filling", False):
             try:
+                import cv2
+                import numpy as np
                 from core.paddleocr_wrapper import run_paddle_gap_filling
 
                 new_data = run_paddle_gap_filling(image, regions, self.cfg)
                 if new_data:
                     logger.info("[Modular] Gap-Filling found %d missed text areas.", len(new_data))
+                    bubble_polys = [np.asarray(p) for p in (getattr(self, "_last_bubble_masks", None) or [])]
                     for d in new_data:
-                        regions.append(BubbleRegion(x=d["x"], y=d["y"], w=d["w"], h=d["h"], source_text=d["text"]))
+                        matched_bid, matched_pts = self._match_bubble_for_box(
+                            d["x"], d["y"], d["x"] + d["w"], d["y"] + d["h"], bubble_polys
+                        )
+                        br = BubbleRegion(
+                            x=d["x"],
+                            y=d["y"],
+                            w=d["w"],
+                            h=d["h"],
+                            source_text=d["text"],
+                            bubble_id=matched_bid,
+                            mask_pts=matched_pts,
+                        )
+                        br._gap_fill_text = d["text"]
+                        regions.append(br)
             except Exception as e:
                 if not hasattr(self, "_gap_fill_warned"):
                     logger.warning(f"[Modular] Gap-Filling failed (will only warn once): {e}")
@@ -125,6 +147,10 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
             if not hasattr(self, "_gap_fill_off_logged"):
                 logger.info("[Modular] Gap-Filling is OFF (skipping missed text scan).")
                 self._gap_fill_off_logged = True
+
+        # ── 1d. Split multi-paragraph blocks & merge same-column fragments before OCR ─
+        regions = self._split_tall_regions(image, regions)
+        regions = self._merge_nearby_regions(regions, image=image)
 
         # ── 2. OCR ──────────────────────────────────────────────────────────
         ocr_key = str(ocr_engine).lower()
@@ -184,8 +210,19 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
                 logger.warning(f"[Baberu OCR] Failed: {e}. Falling back to Manga-OCR.")
                 regions = self._run_manga_ocr_on_regions(image, regions)
 
+        # Drop unmatched bubble-fallback candidates that produced no OCR text before symbol fallback
+        regions = [
+            r for r in regions
+            if not getattr(r, "_bubble_fallback", False) or (r.source_text and r.source_text.strip())
+        ]
+
         # ── 2b. Symbol-Only Fallback ────────────────────────────────────────
         regions = self._fallback_symbol_ocr(image, regions, ocr_key)
+
+        # Preserve Paddle gap-filling text if the primary OCR returned empty
+        for r in regions:
+            if (not r.source_text or not r.source_text.strip()) and getattr(r, "_gap_fill_text", ""):
+                r.source_text = r._gap_fill_text
 
         with_text = sum(1 for r in regions if r.source_text and r.source_text.strip())
         empty = sum(1 for r in regions if not r.source_text or not r.source_text.strip())
@@ -193,7 +230,7 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         print(f"[PIPELINE] After OCR: {len(regions)} regions ({with_text} with text, {empty} empty, {free_with_text} free-floating WITH text)")
 
         # ── 3. Final Deduplication & Merging ────────────────────────────────
-        regions = self._merge_nearby_regions(regions)
+        regions = self._merge_nearby_regions(regions, image=image)
 
         # ── 4. SFX / Noise Filtering ────────────────────────────────────────
         pre_sfx = len(regions)
@@ -256,6 +293,10 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
             logger.info("[Modular] [VRAM] Unloading Ogkalu Inpaint session from VRAM...")
             del self._ogkalu_inpaint_sess
             self._ogkalu_inpaint_sess = None
+        if hasattr(self, "_aot_inpaint_sess") and self._aot_inpaint_sess is not None:
+            logger.info("[Modular] [VRAM] Unloading AOT Inpaint session from VRAM...")
+            del self._aot_inpaint_sess
+            self._aot_inpaint_sess = None
         if hasattr(self, "_koharu_layout_model") and self._koharu_layout_model is not None:
             logger.info("[Modular] [VRAM] Unloading Koharu Layout HighRes from VRAM...")
             del self._koharu_layout_model
@@ -282,6 +323,14 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         if hasattr(self, "_font_det_session") and self._font_det_session is not None:
             del self._font_det_session
             self._font_det_session = None
+        if hasattr(self, "_ogkalu_text_model") and self._ogkalu_text_model is not None:
+            logger.info("[Modular] [VRAM] Unloading Ogkalu Stable Text model from VRAM...")
+            del self._ogkalu_text_model
+            self._ogkalu_text_model = None
+        if hasattr(self, "_ogkalu_bubble_model") and self._ogkalu_bubble_model is not None:
+            logger.info("[Modular] [VRAM] Unloading Ogkalu Stable Bubble model from VRAM...")
+            del self._ogkalu_bubble_model
+            self._ogkalu_bubble_model = None
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

@@ -194,22 +194,27 @@ def run_paddle_gap_filling(image: Image.Image, existing_regions: list, cfg: dict
     If text is found that is NOT already inside an existing region (YOLO bubble), 
     returns a list of new suggested regions (x, y, w, h, text).
     """
-    source_lang_hint = cfg.get("source_lang") if cfg else "japan"
+    source_lang_hint = (cfg.get("source_lang_override") or cfg.get("source_lang")) if cfg else "japan"
     paddle_lang = map_lang_to_paddle(source_lang_hint)
     
     ocr = get_paddle_ocr(paddle_lang)
-    img_np = np.array(image.convert("RGB"))
-    img_np = img_np[:, :, ::-1] # BGR
-    
-    # Run global OCR
+    img_np = np.array(image.convert("RGB"))[:, :, ::-1].copy()  # contiguous BGR
+    img_h, img_w = img_np.shape[:2]
+
+    # Mask out already-detected text regions so PaddleOCR skips running CRNN recognition on them
+    existing_bboxes = [r.bbox for r in existing_regions]
+    for ex1, ey1, ex2, ey2 in existing_bboxes:
+        cx1, cy1 = max(0, int(ex1)), max(0, int(ey1))
+        cx2, cy2 = min(img_w, int(ex2)), min(img_h, int(ey2))
+        if cx2 > cx1 and cy2 > cy1:
+            img_np[cy1:cy2, cx1:cx2] = 255
+
+    # Run global OCR on unmasked areas only
     result = ocr.ocr(img_np, cls=False)
     if not result or not result[0]:
         return []
-        
+
     new_regions = []
-    
-    # Pre-calculate existing bounding boxes
-    existing_bboxes = [r.bbox for r in existing_regions]
     
     for line in result[0]:
         if len(line) < 2: continue
@@ -227,15 +232,15 @@ def run_paddle_gap_filling(image: Image.Image, existing_regions: list, cfg: dict
         # We use a low baseline threshold to ensure we don't accidentally drop long dialogue.
         # The actual SFX deletion is safely handled downstream in inpainter.py's strictness filter.
         try:
-            crop = image.crop((x1, y1, x2, y2)).convert("L")
-            stat = np.array(crop)
-            variance = np.std(stat)
+            cx1, cy1 = max(0, x1), max(0, y1)
+            cx2, cy2 = min(img_w, x2), min(img_h, y2)
+            variance = float(np.std(img_np[cy1:cy2, cx1:cx2])) if (cx2 > cx1 and cy2 > cy1) else 50.0
             
             if variance < 40:
                 min_score = 0.15  # Very sensitive for clean bubbles
             else:
                 min_score = 0.35  # Moderate for busy backgrounds (let inpainter.py filter the rest)
-        except:
+        except Exception:
             min_score = 0.3
             
         if score < min_score: continue 
@@ -260,33 +265,104 @@ def run_paddle_gap_filling(image: Image.Image, existing_regions: list, cfg: dict
                 "text": text
             })
 
-    # ── Merge nearby new regions into "Virtual Bubbles" ─────────────────────
+    # ── Merge nearby gap-fill lines into coherent blocks (same font scale, no dark border/paragraph jump) ──
     if not new_regions:
         return []
 
-    # Simple vertical/horizontal proximity merge
+    gray_full = np.mean(img_np.astype(np.float32), axis=2)
+
+    def _has_dark_separator(a: dict, b: dict) -> bool:
+        ax1, ay1, ax2, ay2 = a["x"], a["y"], a["x"] + a["w"], a["y"] + a["h"]
+        bx1, by1, bx2, by2 = b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"]
+        # Check horizontal gap strip for a dark horizontal box/panel line
+        gy1, gy2 = min(ay2, by2), max(ay1, by1)
+        ox1, ox2 = max(ax1, bx1), min(ax2, bx2)
+        if gy2 > gy1 and ox2 - ox1 >= 12:
+            band = gray_full[max(0, gy1):min(img_h, gy2), max(0, ox1):min(img_w, ox2)]
+            if band.size > 0 and float(np.max(np.mean(band < 95, axis=1))) > 0.65:
+                return True
+        # Check vertical gap strip for a dark vertical box/panel line
+        gx1, gx2 = min(ax2, bx2), max(ax1, bx1)
+        oy1, oy2 = max(ay1, by1), min(ay2, by2)
+        if gx2 > gx1 and oy2 - oy1 >= 12:
+            band = gray_full[max(0, oy1):min(img_h, oy2), max(0, gx1):min(img_w, gx2)]
+            if band.size > 0 and float(np.max(np.mean(band < 95, axis=0))) > 0.65:
+                return True
+        return False
+
+    def _should_merge_gap_boxes(a: dict, b: dict) -> bool:
+        ax1, ay1, ax2, ay2 = a["x"], a["y"], a["x"] + a["w"], a["y"] + a["h"]
+        bx1, by1, bx2, by2 = b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"]
+        wa, ha = a["w"], a["h"]
+        wb, hb = b["w"], b["h"]
+
+        overlap_x = min(ax2, bx2) - max(ax1, bx1)
+        overlap_y = min(ay2, by2) - max(ay1, by1)
+        v_gap = max(by1 - ay2, ay1 - by2)
+        h_gap = max(bx1 - ax2, ax1 - bx2)
+
+        a_horiz = wa >= ha * 1.1
+        b_horiz = wb >= hb * 1.1
+        a_vert = ha >= wa * 1.1
+        b_vert = hb >= wb * 1.1
+
+        merged_pair = False
+        if a_horiz and b_horiz:
+            min_h = min(ha, hb)
+            max_h = max(ha, hb)
+            max_v_gap = min(14, max(5, int(0.8 * min_h)))
+            if max_h <= 2.0 * max(1, min_h) and overlap_x >= 0.35 * min(wa, wb) and -0.35 * min_h <= v_gap <= max_v_gap:
+                merged_pair = True
+        elif a_vert and b_vert:
+            min_w = min(wa, wb)
+            max_w = max(wa, wb)
+            max_h_gap = min(16, max(5, int(0.8 * min_w)))
+            if max_w <= 2.0 * max(1, min_w) and overlap_y >= 0.45 * min(ha, hb) and -0.35 * min_w <= h_gap <= max_h_gap:
+                merged_pair = True
+        elif overlap_x > 0 and overlap_y > 0:
+            inter = overlap_x * overlap_y
+            smaller_area = max(1, min(wa * ha, wb * hb))
+            scale_ratio = max(wa, wb) / max(1, min(wa, wb))
+            if inter >= 0.5 * smaller_area and scale_ratio <= 2.0:
+                merged_pair = True
+
+        if not merged_pair:
+            return False
+        return not _has_dark_separator(a, b)
+
+    n = len(new_regions)
+    visited = [False] * n
     merged_new = []
-    new_regions.sort(key=lambda r: (r["y"], r["x"]))
-    
-    curr = new_regions[0]
-    for nxt in new_regions[1:]:
-        # If very close (overlapping or within 20px), merge them
-        dist_y = nxt["y"] - (curr["y"] + curr["h"])
-        overlap_x = min(curr["x"] + curr["w"], nxt["x"] + nxt["w"]) - max(curr["x"], nxt["x"])
-        
-        if dist_y < 25 and overlap_x > 0:
-            # Merge
-            x1 = min(curr["x"], nxt["x"])
-            y1 = min(curr["y"], nxt["y"])
-            x2 = max(curr["x"] + curr["w"], nxt["x"] + nxt["w"])
-            y2 = max(curr["y"] + curr["h"], nxt["y"] + nxt["h"])
-            curr = {
-                "x": x1, "y": y1, "w": x2-x1, "h": y2-y1,
-                "text": (curr["text"] + " " + nxt["text"]).strip()
-            }
-        else:
-            merged_new.append(curr)
-            curr = nxt
-    merged_new.append(curr)
+    for i in range(n):
+        if visited[i]:
+            continue
+        visited[i] = True
+        queue = [i]
+        comp = []
+        while queue:
+            cur_idx = queue.pop(0)
+            comp.append(new_regions[cur_idx])
+            for j in range(n):
+                if not visited[j] and _should_merge_gap_boxes(new_regions[cur_idx], new_regions[j]):
+                    visited[j] = True
+                    queue.append(j)
+
+        if len(comp) == 1:
+            merged_new.append(comp[0])
+            continue
+
+        avg_aspect = sum(r["h"] / max(r["w"], 1) for r in comp) / len(comp)
+        comp.sort(key=(lambda r: (-r["x"], r["y"])) if avg_aspect > 1.2 else (lambda r: (r["y"], r["x"])))
+        x1 = min(r["x"] for r in comp)
+        y1 = min(r["y"] for r in comp)
+        x2 = max(r["x"] + r["w"] for r in comp)
+        y2 = max(r["y"] + r["h"] for r in comp)
+        merged_new.append({
+            "x": x1,
+            "y": y1,
+            "w": x2 - x1,
+            "h": y2 - y1,
+            "text": " ".join(r["text"].strip() for r in comp if r.get("text")).strip(),
+        })
 
     return merged_new

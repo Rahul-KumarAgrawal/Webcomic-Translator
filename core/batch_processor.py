@@ -1062,16 +1062,6 @@ def _process_pages_standard(
     font_cfg   = _get_font_cfg(cfg, series)
     inpaint_engine = cfg.get("inpaint_engine", "lama")
 
-    panelcleaner = None
-    if inpaint_engine == "panelcleaner":
-        from core.panelcleaner_wrapper import PanelCleanerPipeline
-        device = cfg.get("gpu_device", "cuda")
-        try:
-            panelcleaner = PanelCleanerPipeline(device=device)
-        except Exception as e:
-            logger.error(f"Failed to load PanelCleaner models: {e}")
-            raise
-
     all_bubble_results = []
     seen_bubbles = []  # list of (global_y, source_text) for dedup
     
@@ -1188,81 +1178,87 @@ def _process_pages_standard(
 
     # ── Phase 3: Inpaint & Render All Pages ──────────────────────────────────
     logger.info("━━━ Phase 3: Inpainting (%s) and Rendering final pages...", inpaint_engine)
-    if inpainter.cfg.get("font_detection_engine") == "yuzumarker":
+    use_yuzumarker = inpainter.cfg.get("font_detection_engine") == "yuzumarker"
+    if use_yuzumarker:
         print("\n[AI] Using Yuzumarker Font Detection for rendering.")
-    for page_idx, p_data in enumerate(page_data_list):
+
+    def _render_one_page(page_idx: int, p_data: dict) -> tuple:
         page_num = p_data["page_num"]
         img_path = p_data["img_path"]
         image = p_data["image"]
         regions = p_data["regions"]
         valid_regions = p_data["valid_regions"]
+        page_results = []
 
-        logger.info("  Render Page %d/%d", page_num, total_pages)
-        if not image: continue
+        if not image:
+            return page_idx, page_num, page_results
 
         try:
-            # Inpaint
-            import numpy as np
-            if inpaint_engine == "panelcleaner" and panelcleaner and regions:
-                np_img = np.array(image)
-                # Build mask from pipeline-detected regions instead of PanelCleaner's own detector
-                mask = np.zeros((image.height, image.width), dtype=np.uint8)
-                for r in regions:
-                    mask[r.y:r.y+r.h, r.x:r.x+r.w] = 255
-                inpainted_np = panelcleaner.inpaint_lama(np_img, mask)
-                inpainted = Image.fromarray(inpainted_np)
-            elif inpaint_engine in ("lama", "aot", "solid", "ogkalu") and regions:
+            if inpaint_engine in ("lama", "aot", "solid", "ogkalu", "panelcleaner") and regions:
                 inpainted = inpainter.inpaint(image, regions)
             else:
                 inpainted = image.copy()
 
             bg_cache_path = os.path.join(bg_cache_dir, f"page_{page_num:04d}.png")
-            inpainted.save(bg_cache_path, format="PNG")
+            inpainted.save(bg_cache_path, format="PNG", compress_level=1)
 
-            # Render
             out_page = os.path.join(output_tmp, Path(img_path).stem + ".png")
             final = inpainter.render_text(inpainted, regions)
-            final.save(out_page, format="PNG", optimize=False)
+            final.save(out_page, format="PNG", compress_level=1)
 
-            # Record results for review UI
+            from core.translator import BubbleResult
+            is_manual = cfg.get("translation_engine") == "manual"
             for b_idx, region in enumerate(valid_regions):
                 crop_url = _save_crop(image, region, page_num, b_idx, crops_dir, cbz_name)
-                
-                if cfg.get("translation_engine") == "manual":
-                    from core.translator import BubbleResult
+                if is_manual:
                     res = BubbleResult(region.source_text, "", "", 0.0, "manual", False, False, None)
                 else:
-                    # Get translation result
                     trans_result = getattr(region, "_result", None)
-                    
-                    # Create BubbleResult WITH CONFIDENCE preserved from region
-                    from core.translator import BubbleResult
                     res = BubbleResult(
                         source_text=region.source_text,
                         translated_text=trans_result.translated_text if trans_result else "",
                         source_lang=trans_result.source_lang if trans_result else "",
-                        confidence=getattr(region, 'confidence', 0.85),  # ← Use region confidence!
+                        confidence=getattr(region, "confidence", 0.85),
                         source="inpainter_ocr",
                         approved=False,
                         edited=False,
-                        memory_id=None
+                        memory_id=None,
                     )
-                
                 if res:
-                    all_bubble_results.append((res, region, page_num, crop_url))
-
+                    page_results.append((res, region, page_num, crop_url))
         except Exception as exc:
             logger.error("  Render Error on page %d: %s", page_num, exc)
             import shutil as _sh
             out_page = os.path.join(output_tmp, Path(img_path).name)
             _sh.copy2(img_path, out_page)
 
-        if progress_callback:
-            # Scale 0-100% for Phase 3
-            progress_callback(page_idx + 1, total_pages, text=f"Rendering Page {page_num}/{total_pages}")
+        return page_idx, page_num, page_results
 
-    if panelcleaner:
-        panelcleaner.unload()
+    can_parallel_phase3 = (inpaint_engine in ("solid", "none", "") and not use_yuzumarker and len(page_data_list) > 1)
+    if can_parallel_phase3:
+        import concurrent.futures
+        max_workers = min(8, os.cpu_count() or 4, len(page_data_list))
+        logger.info("  [Parallel Phase 3] Rendering %d pages across %d worker threads...", len(page_data_list), max_workers)
+        per_page = {}
+        done_count = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_render_one_page, idx, pd) for idx, pd in enumerate(page_data_list)]
+            for fut in concurrent.futures.as_completed(futures):
+                p_idx, p_num, p_res = fut.result()
+                per_page[p_idx] = p_res
+                done_count += 1
+                if progress_callback:
+                    progress_callback(done_count, total_pages, text=f"Rendering Page {p_num}/{total_pages}")
+        for idx in sorted(per_page):
+            all_bubble_results.extend(per_page[idx])
+    else:
+        for page_idx, p_data in enumerate(page_data_list):
+            logger.info("  Render Page %d/%d", p_data["page_num"], total_pages)
+            _, p_num, p_res = _render_one_page(page_idx, p_data)
+            all_bubble_results.extend(p_res)
+            if progress_callback:
+                progress_callback(page_idx + 1, total_pages, text=f"Rendering Page {p_num}/{total_pages}")
+
     inpainter.unload_models()
     translator.unload_model()
     return all_bubble_results
@@ -1499,6 +1495,7 @@ def _save_session_data(cbz_name: str, bubble_results, series: str, chunk_meta: d
             "w":               region.w,
             "h":               region.h,
             "mask_pts":        getattr(region, "mask_pts", None),
+            "text_mask_pts":   getattr(region, "text_mask_pts", None),
             # All bubbles detected by bubble detector are treated as "in bubble"
             # Use conservative threshold. If no metadata, assume it's real content.
             "is_in_bubble":    True,

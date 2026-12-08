@@ -94,7 +94,7 @@
                                 <label for="inpaint_engine">Inpainting Engine</label>
                                 <select id="inpaint_engine" name="inpaint_engine">
                                     <option value="lama" {% if cfg.get('inpaint_engine', 'lama' )=='lama' %}selected{%
-                                        endif %}>LaMa (MIT Default)</option>
+                                        endif %}>MIT Default (AOT)</option>
                                     <option value="aot" {% if cfg.get('inpaint_engine')=='aot' %}selected{% endif %}>🎨 Ogkalu AOT (High Detail / Koharu)</option>
                                     <option value="panelcleaner" {% if cfg.get('inpaint_engine')=='panelcleaner'
                                         %}selected{% endif %}>🧹 PanelCleaner (High Quality)</option>
@@ -172,6 +172,7 @@
                             <select id="auto_ocr_chinese" name="auto_ocr_chinese">
                                 <option value="baberu_ocr" {% if _auto_cn=='baberu_ocr' %}selected{% endif %}>🗼 Baberu OCR v1.2 (Recommended Accuracy - CHN/JPN/ENG)</option>
                                 <option value="hayai_ocr" {% if _auto_cn=='hayai_ocr' %}selected{% endif %}>⚡ Hayai OCR v2.7 (Recommended Speed - Batched GPU)</option>
+                                <option value="manga-ocr" {% if _auto_cn=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR</option>
                                 <option value="paddle" {% if _auto_cn=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR (v2.8)</option>
                                 <option value="easyocr" {% if _auto_cn=='easyocr' %}selected{% endif %}>🌐 EasyOCR</option>
                             </select>
@@ -440,7 +441,7 @@
                                 <label for="mit_inpainter">Inpainter</label>
                                 <select id="mit_inpainter" name="mit_inpainter">
                                     <option value="default" {% if mit.get('inpainter','default')=='default' %}selected{%
-                                        endif %}>LaMa</option>
+                                        endif %}>Default (AOT)</option>
                                     <option value="none" {% if mit.get('inpainter')=='none' %}selected{% endif %}>None
                                     </option>
                                 </select>

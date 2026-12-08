@@ -316,7 +316,7 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
   const ocrEngineSel = document.getElementById("ocr-engine-select");
   const ocrEngine = ocrEngineSel ? ocrEngineSel.value : "auto";
   const detEngineSel = document.getElementById("detection-engine-select");
-  const detEngine = detEngineSel ? detEngineSel.value : "mit";
+  const detEngine = detEngineSel ? detEngineSel.value : "ogkalu_stable_dual";
 
   // Manhwa chunking
   const chunkToggle = document.getElementById("chunk-enable-toggle");
@@ -396,17 +396,7 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
       }
     }
 
-    // Only auto-select OCR when OCR Engine is set to "auto" (respect explicit user choices)
-    if (ocrEngine === "auto") {
-      if (finalSrcLang === "jpn_Jpan" || finalSrcLang.includes("zho")) {
-        finalOcrEngine = "manga-ocr";
-      } else if (finalSrcLang === "kor_Hang") {
-        finalOcrEngine = "pororo";
-      } else if (finalSrcLang !== "") {
-        finalOcrEngine = "paddle";
-      }
-    }
-
+    // Keep "auto" intact so backend Smart OCR Selection uses settings.yaml auto_ocr_* preferences
     if (finalOcrEngine !== ocrEngine) {
       console.log(`[Auto-OCR] Switched ${ocrEngine} -> ${finalOcrEngine} for lang ${finalSrcLang}`);
     }
@@ -555,48 +545,71 @@ function initBubbleReview() {
       bubbleAction(currentAction, btn);
     });
   });
+  async function bulkIgnorePage(pageNum, isIgnore) {
+    const cards = Array.from(document.querySelectorAll(`.bubble-card[data-page="${pageNum}"]`));
+    const targets = [];
+    let cbzName = "";
+
+    for (const card of cards) {
+      const currentlyIgnored = card.dataset.ignored === "true";
+      if (currentlyIgnored === isIgnore) continue;
+      const btn = isIgnore ? card.querySelector(".btn-ignore") : card.querySelector(".btn-info");
+      if (!btn) continue;
+      if (!isIgnore && btn.dataset.action !== "undo_ignore") continue;
+      if (!cbzName) {
+        const grid = card.closest(".bubble-grid");
+        cbzName = grid ? grid.dataset.cbzName : "";
+      }
+      const textarea = card.querySelector(".bubble-translation textarea");
+      const transText = textarea ? textarea.value.trim() : (card.dataset.translatedText || "");
+      targets.push({
+        card,
+        btn,
+        item: {
+          bubble_index: parseInt(card.dataset.bubbleNum) - 1,
+          source_text: card.dataset.sourceText || "",
+          translated_text: isIgnore ? "" : transText,
+        },
+      });
+    }
+
+    if (!targets.length) return;
+    try {
+      const resp = await fetch("/ignore_page", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          cbz_name: cbzName,
+          skip_inpaint: isIgnore,
+          items: targets.map(t => t.item),
+        }),
+      });
+      const data = await resp.json();
+      if (!data.ok) {
+        showToast(`Error: ${data.error}`, "error");
+        return;
+      }
+      for (const { card, btn } of targets) {
+        applyBubbleIgnoreUI(card, btn, isIgnore ? "ignore" : "undo_ignore");
+      }
+      updateReviewProgressUI();
+      showToast(
+        isIgnore
+          ? `🙈 Ignored ${targets.length} bubbles on Page ${pageNum}`
+          : `↺ Restored ${targets.length} bubbles on Page ${pageNum}`,
+        "success"
+      );
+    } catch (err) {
+      showToast(`Request failed: ${err.message}`, "error");
+    }
+  }
+
   document.querySelectorAll(".btn-ignore-page").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      const pageNum = btn.dataset.page;
-      const cards = document.querySelectorAll(`.bubble-card[data-page="${pageNum}"]`);
-      let count = 0;
-      const promises = [];
-      for (const card of cards) {
-        if (card.dataset.ignored !== "true") {
-          const ignoreBtn = card.querySelector(".btn-ignore");
-          if (ignoreBtn) {
-            promises.push(bubbleAction("ignore", ignoreBtn));
-            count++;
-          }
-        }
-      }
-      await Promise.all(promises);
-      if (count > 0) {
-        showToast(`🙈 Ignored ${count} bubbles on Page ${pageNum}`, "success");
-      }
-    });
+    btn.addEventListener("click", () => bulkIgnorePage(btn.dataset.page, true));
   });
 
   document.querySelectorAll(".btn-undo-ignore-page").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      const pageNum = btn.dataset.page;
-      const cards = document.querySelectorAll(`.bubble-card[data-page="${pageNum}"]`);
-      let count = 0;
-      const promises = [];
-      for (const card of cards) {
-        if (card.dataset.ignored === "true") {
-          const ignoreBtn = card.querySelector(".btn-info"); // Undo button has btn-info class
-          if (ignoreBtn && ignoreBtn.dataset.action === "undo_ignore") {
-            promises.push(bubbleAction("undo_ignore", ignoreBtn));
-            count++;
-          }
-        }
-      }
-      await Promise.all(promises);
-      if (count > 0) {
-        showToast(`↺ Restored ${count} bubbles on Page ${pageNum}`, "success");
-      }
-    });
+    btn.addEventListener("click", () => bulkIgnorePage(btn.dataset.page, false));
   });
 
   // ── OCR Edit / Save / Cancel ────────────────────────────────────────────────
@@ -671,6 +684,51 @@ function initBubbleReview() {
   });
 }
 
+function applyBubbleIgnoreUI(card, btn, action) {
+  const isIgnore = action === "ignore";
+  const isUndoIgnore = action === "undo_ignore";
+  if (typeof reviewProgress !== "undefined") {
+    const oldState = card.dataset.currentState;
+    if (oldState === "approve") reviewProgress.approved = Math.max(0, reviewProgress.approved - 1);
+    else if (oldState === "edit") reviewProgress.edited = Math.max(0, reviewProgress.edited - 1);
+    else if (oldState === "reject") reviewProgress.rejected = Math.max(0, reviewProgress.rejected - 1);
+    else if (oldState === "ignore") reviewProgress.edited = Math.max(0, reviewProgress.edited - 1);
+
+    if (action === "approve") reviewProgress.approved++;
+    else if (action === "edit") reviewProgress.edited++;
+    else if (action === "reject") reviewProgress.rejected++;
+    else if (action === "ignore") reviewProgress.edited++;
+
+    card.dataset.currentState = isUndoIgnore ? "unreviewed" : action;
+  }
+
+  if (isIgnore) {
+    card.dataset.ignored = "true";
+    card.style.opacity = "0.5";
+    btn.innerHTML = "↺ Undo Ignore";
+    btn.classList.remove("btn-warning");
+    btn.classList.add("btn-info");
+    btn.dataset.action = "undo_ignore";
+  } else if (isUndoIgnore) {
+    card.dataset.ignored = "false";
+    card.style.opacity = "1";
+    btn.innerHTML = "🙈 Ignore (Keep Original)";
+    btn.classList.remove("btn-info");
+    btn.classList.add("btn-warning");
+    btn.dataset.action = "ignore";
+  } else {
+    card.style.opacity = action === "edit" ? "0.5" : "1.0";
+    const ignoreBtn = card.querySelector(".btn-info");
+    if (ignoreBtn && ignoreBtn.dataset.action === "undo_ignore") {
+      ignoreBtn.innerHTML = "🙈 Ignore (Keep Original)";
+      ignoreBtn.classList.remove("btn-info");
+      ignoreBtn.classList.add("btn-warning");
+      ignoreBtn.dataset.action = "ignore";
+      card.dataset.ignored = "false";
+    }
+  }
+}
+
 async function bubbleAction(action, btn) {
   const card = btn.closest(".bubble-card");
   const grid = card.closest(".bubble-grid");
@@ -683,7 +741,6 @@ async function bubbleAction(action, btn) {
   const transText = textarea ? textarea.value.trim() : card.dataset.translatedText;
 
   const isIgnore = action === "ignore";
-  const isUndoIgnore = action === "undo_ignore";
   const endpoint = { approve: "/approve", reject: "/reject", edit: "/edit", ignore: "/ignore", undo_ignore: "/undo_ignore" }[action];
   try {
     const resp = await fetch(endpoint, {
@@ -700,52 +757,7 @@ async function bubbleAction(action, btn) {
     });
     const data = await resp.json();
     if (data.ok) {
-      if (typeof reviewProgress !== "undefined") {
-        const oldState = card.dataset.currentState;
-        if (oldState === "approve") reviewProgress.approved = Math.max(0, reviewProgress.approved - 1);
-        else if (oldState === "edit") reviewProgress.edited = Math.max(0, reviewProgress.edited - 1);
-        else if (oldState === "reject") reviewProgress.rejected = Math.max(0, reviewProgress.rejected - 1);
-        else if (oldState === "ignore") reviewProgress.edited = Math.max(0, reviewProgress.edited - 1);
-
-        if (action === "approve") reviewProgress.approved++;
-        else if (action === "edit") reviewProgress.edited++;
-        else if (action === "reject") reviewProgress.rejected++;
-        else if (action === "ignore") reviewProgress.edited++;
-
-        card.dataset.currentState = (action === "undo_ignore") ? "unreviewed" : action;
-      }
-
-      if (isIgnore) {
-        card.dataset.ignored = "true";
-        card.style.opacity = "0.5";
-        btn.innerHTML = "↺ Undo Ignore";
-        btn.classList.remove("btn-warning");
-        btn.classList.add("btn-info");
-        btn.dataset.action = "undo_ignore";
-      } else if (isUndoIgnore) {
-        card.dataset.ignored = "false";
-        card.style.opacity = "1";
-        btn.innerHTML = "🙈 Ignore (Keep Original)";
-        btn.classList.remove("btn-info");
-        btn.classList.add("btn-warning");
-        btn.dataset.action = "ignore";
-      } else {
-        if (action === "edit") {
-          card.style.opacity = "0.5";
-        } else {
-          card.style.opacity = "1.0"; // Approved/Rejected remain fully bright
-        }
-
-        // Reset Ignore button if it was in Undo state
-        const ignoreBtn = card.querySelector(".btn-info");
-        if (ignoreBtn && ignoreBtn.dataset.action === "undo_ignore") {
-          ignoreBtn.innerHTML = "🙈 Ignore (Keep Original)";
-          ignoreBtn.classList.remove("btn-info");
-          ignoreBtn.classList.add("btn-warning");
-          ignoreBtn.dataset.action = "ignore";
-          card.dataset.ignored = "false";
-        }
-      }
+      applyBubbleIgnoreUI(card, btn, action);
       updateReviewProgressUI();
     } else {
       showToast(`Error: ${data.error}`, "error");

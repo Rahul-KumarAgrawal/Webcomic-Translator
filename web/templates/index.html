@@ -59,7 +59,7 @@
           <div class="form-group">
             <label for="inpaint-engine-select">Inpainting Engine</label>
             <select id="inpaint-engine-select" name="inpaint_engine">
-              <option value="lama" {% if cfg.get('inpaint_engine', 'lama' )=='lama' %}selected{% endif %}>LaMa (MIT Default)</option>
+              <option value="lama" {% if cfg.get('inpaint_engine', 'lama' )=='lama' %}selected{% endif %}>MIT Default (AOT)</option>
               <option value="aot" {% if cfg.get('inpaint_engine')=='aot' %}selected{% endif %}>🎨 Ogkalu AOT (High Detail / Koharu)</option>
               <option value="panelcleaner" {% if cfg.get('inpaint_engine')=='panelcleaner' %}selected{% endif %}>🧹 PanelCleaner (High Quality)</option>
               <option value="ogkalu" {% if cfg.get('inpaint_engine')=='ogkalu' %}selected{% endif %}>🪄 Ogkalu Inpainting (Dynamic LaMa)</option>

@@ -43,13 +43,15 @@ def main() -> None:
     # 1. Detection models (Ogkalu Stable, Koharu Layout HighRes, Ogkalu Combine / MIT CTD)
     print("\n--- [1/4] Detection Models ---")
     _download_file("ogkalu/comic-text-and-bubble-detector", "detector.onnx", DETECTION_DIR, "Ogkalu Combine ONNX")
-    int8_det = _download_file(
+    _download_file(
         "ogkalu/comic-text-and-bubble-detector", "detector-v4-s_int8.onnx", DETECTION_DIR, "Ogkalu Combine INT8"
     )
-    if int8_det and int8_det.exists():
-        dst_ctd = DETECTION_DIR / "comictextdetector.pt.onnx"
-        print(f"Copying {int8_det.name} -> {dst_ctd.name} for CTD / Ogkalu Combine...")
-        shutil.copy2(int8_det, dst_ctd)
+    _download_file(
+        "zyddnys/manga-image-translator",
+        "comictextdetector.pt.onnx",
+        DETECTION_DIR,
+        "MIT ComicTextDetector ONNX",
+    )
 
     _download_repo("ogkalu/comic-text-segmenter-yolov8m", DETECTION_DIR / "ogkalu-text-stable", "Ogkalu Stable Text (YOLOv8m)")
     bubble_dir = DETECTION_DIR / "ogkalu-bubble-stable"

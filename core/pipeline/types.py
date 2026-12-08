@@ -20,6 +20,7 @@ class BubbleRegion:
     font_cfg: dict = field(default_factory=dict)
     bubble_id: int = -1           # -1 if outside any bubble (narration), otherwise ID of the bubble mask
     mask_pts: Optional[np.ndarray] = None  # Full segmentation mask points from YOLO/layout detector
+    text_mask_pts: Optional[np.ndarray] = None  # Tight text-shape polygon from text segmentation model
     skip_inpaint: bool = False    # True if the bubble should be ignored (keep original art)
 
     @property

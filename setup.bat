@@ -143,6 +143,8 @@ echo [SETUP] Installing MIT/OCR components...
 "%PYTHON%" -m pip install torch-summary einops kornia timm open_clip_torch safetensors ctranslate2 onnxruntime-gpu
 "%PYTHON%" -m pip install manga-ocr
 "%PYTHON%" -m pip install paddlepaddle-gpu==2.6.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu118/ paddleocr==2.8.1
+"%PYTHON%" -m pip uninstall -y onnxruntime 2>nul
+"%PYTHON%" -m pip install --force-reinstall --no-deps onnxruntime-gpu
 
 REM -- Phase 4: Utilities & Elite Engines --
 echo [SETUP] Installing image processing and Elite Engines...

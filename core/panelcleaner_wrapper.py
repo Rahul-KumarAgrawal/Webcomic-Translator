@@ -25,36 +25,15 @@ if not os.path.exists(LAMA_MODEL_PATH):
 # Persistent instances to avoid re-loading for every page
 _DETECTOR_SESS = None
 _LAMA_MODEL = None
+_CALL_ORDER = None
 
 class PanelCleanerPipeline:
     def __init__(self, device="cuda"):
         self.device = device
         global _DETECTOR_SESS, _LAMA_MODEL
-        
-        # 1. Text Detector Session
-        if _DETECTOR_SESS is None:
-            providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
-            sess_options = ort.SessionOptions()
-            sess_options.log_severity_level = 3
-            
-            # Search for detector.onnx
-            possible_det = [
-                ONNX_MODEL_PATH,
-                str(detection_path("detector.onnx")),
-                str(detection_path("detector-v4-s_int8.onnx")),
-            ]
-            actual_det = next((p for p in possible_det if os.path.exists(p)), None)
-            
-            if not actual_det:
-                logger.error("[PanelCleaner] detector.onnx not found in any expected location!")
-                raise FileNotFoundError("detector.onnx missing")
-                
-            logger.info(f"[VRAM] Loading PanelCleaner Detector: {os.path.basename(actual_det)}")
-            _DETECTOR_SESS = ort.InferenceSession(actual_det, sess_options, providers=providers)
-            
         self.detector_sess = _DETECTOR_SESS
 
-        # 2. Inpainting Model (LaMa or AOT)
+        # Inpainting Model (LaMa or AOT)
         if _LAMA_MODEL is None:
             possible_inp = [
                 str(inpaint_path("mayo_panel_cleaner.pt")),
@@ -83,117 +62,136 @@ class PanelCleanerPipeline:
             
         self.lama_model = _LAMA_MODEL
 
+    def _ensure_detector(self):
+        global _DETECTOR_SESS
+        if _DETECTOR_SESS is None:
+            providers = [('CUDAExecutionProvider', {'cudnn_conv_algo_search': 'HEURISTIC'}), 'CPUExecutionProvider']
+            sess_options = ort.SessionOptions()
+            sess_options.log_severity_level = 3
+            possible_det = [
+                ONNX_MODEL_PATH,
+                str(detection_path("detector.onnx")),
+                str(detection_path("detector-v4-s_int8.onnx")),
+            ]
+            actual_det = next((p for p in possible_det if os.path.exists(p)), None)
+            if not actual_det:
+                logger.error("[PanelCleaner] detector.onnx not found in any expected location!")
+                raise FileNotFoundError("detector.onnx missing")
+            logger.info(f"[VRAM] Loading PanelCleaner Detector: {os.path.basename(actual_det)}")
+            _DETECTOR_SESS = ort.InferenceSession(actual_det, sess_options, providers=providers)
+        self.detector_sess = _DETECTOR_SESS
+
     def detect_text_mask(self, image: np.ndarray) -> np.ndarray:
         """
         Runs the comic text detector.
         Returns a binary mask (H, W) where 255 is text, 0 is background.
         """
+        self._ensure_detector()
         h, w = image.shape[:2]
-        
-        # Resize preserving aspect ratio into 1024x1024
+        input_meta = self.detector_sess.get_inputs()
+        input_names = [inp.name for inp in input_meta]
+
+        if "orig_target_sizes" in input_names:
+            # Ogkalu RT-DETR detector (labels, boxes, scores)
+            shape = input_meta[0].shape
+            in_h = shape[2] if len(shape) > 2 and isinstance(shape[2], int) else 640
+            in_w = shape[3] if len(shape) > 3 and isinstance(shape[3], int) else 640
+
+            resized = cv2.resize(image, (in_w, in_h))
+            input_tensor = (resized.astype(np.float32) / 255.0).transpose((2, 0, 1))[np.newaxis, ...]
+            orig_target_sizes = np.array([[h, w]], dtype=np.int64)
+            outputs = self.detector_sess.run(
+                None,
+                {"images": input_tensor, "orig_target_sizes": orig_target_sizes},
+            )
+            labels, boxes, scores = outputs[0][0], outputs[1][0], outputs[2][0]
+            mask = np.zeros((h, w), dtype=np.uint8)
+            for lbl, box, sc in zip(labels, boxes, scores):
+                # Label 0 is speech bubble; labels >= 1 are text / text-free regions
+                if float(sc) > 0.3 and int(lbl) != 0:
+                    x1, y1, x2, y2 = [int(round(v)) for v in box]
+                    x1, y1 = max(0, x1), max(0, y1)
+                    x2, y2 = min(w, x2), min(h, y2)
+                    if x2 > x1 and y2 > y1:
+                        mask[y1:y2, x1:x2] = 255
+
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            return cv2.dilate(mask, kernel, iterations=2)
+
+        # Classic ComicTextDetector segmentation ONNX (1024x1024)
         scale = 1024 / max(h, w)
         new_w, new_h = int(w * scale), int(h * scale)
         resized = cv2.resize(image, (new_w, new_h))
-        
-        # Pad to 1024x1024 (bottom right padding)
+
         pad_h = 1024 - new_h
         pad_w = 1024 - new_w
-        padded = cv2.copyMakeBorder(resized, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=(0,0,0))
-        
-        # Prepare input
+        padded = cv2.copyMakeBorder(resized, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+
         input_tensor = padded.astype(np.float32) / 255.0
         input_tensor = input_tensor.transpose((2, 0, 1))[np.newaxis, ...]
-        
-        # Newer RT-DETR models require original target sizes
-        orig_target_sizes = np.array([[1024, 1024]], dtype=np.int64)
-        
-        # Run ONNX inference
-        try:
-            outputs = self.detector_sess.run(None, {
-                'images': input_tensor,
-                'orig_target_sizes': orig_target_sizes
-            })
-        except Exception:
-            # Fallback for older models that only take 'images'
-            outputs = self.detector_sess.run(None, {'images': input_tensor})
-            
-        # Get segmentation output (usually at index 1)
+
+        outputs = self.detector_sess.run(None, {"images": input_tensor})
         seg_output = outputs[1]
-        
-        # Robust indexing: handle both [1, 1, 1024, 1024] and flatter shapes
+
         if len(seg_output.shape) == 4:
             seg = seg_output[0, 0]
         elif len(seg_output.shape) == 3:
             seg = seg_output[0]
         else:
-            seg = seg_output # Already 2D or 1D
-            
-        # Threshold and create mask
+            seg = seg_output
+
         mask = (seg > 0.3).astype(np.uint8) * 255
-        
-        # Unpad
         mask = mask[:new_h, :new_w]
-        
-        # Resize back to original
         mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-        
-        # Dilation and smoothing (PanelCleaner default processing)
+
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        mask = cv2.dilate(mask, kernel, iterations=3)
-        return mask
+        return cv2.dilate(mask, kernel, iterations=3)
 
     def _detect_model_call_order(self):
         """
         Probe the TorchScript model once with a dummy tensor to discover
         which argument order it expects: (img, mask) or (mask, img) or unified 4ch.
-        Caches the result so we only probe once per session.
-        
-        NOTE: LaMa models have 3 downsampling layers + FFT blocks, so the probe
-        must use at least 64x64 spatial dimensions. We use 256x256 to be safe.
+        Caches the result globally so we only probe once per process.
         """
-        if hasattr(self, '_call_order'):
-            return self._call_order
+        global _CALL_ORDER
+        if _CALL_ORDER is not None:
+            return _CALL_ORDER
 
-        # Must be large enough for LaMa's architecture (3 downsamples + FFT)
         probe_size = 256
         dummy_img = torch.randn(1, 3, probe_size, probe_size, device=self.device)
         dummy_mask = torch.zeros(1, 1, probe_size, probe_size, device=self.device)
 
-        # Strategy A: (img, mask) — standard order (mayo_panel_cleaner.pt uses this)
         try:
             with torch.inference_mode():
                 self.lama_model(dummy_img, dummy_mask)
-            self._call_order = 'img_mask'
+            _CALL_ORDER = 'img_mask'
             logger.info("[PanelCleaner] Model call order detected: (image, mask)")
-            return self._call_order
+            return _CALL_ORDER
         except Exception:
             pass
 
-        # Strategy B: (mask, img) — flipped order
         try:
             with torch.inference_mode():
                 self.lama_model(dummy_mask, dummy_img)
-            self._call_order = 'mask_img'
+            _CALL_ORDER = 'mask_img'
             logger.info("[PanelCleaner] Model call order detected: (mask, image)")
-            return self._call_order
+            return _CALL_ORDER
         except Exception:
             pass
 
-        # Strategy C: unified 4-channel input
         try:
             unified = torch.cat([dummy_img, dummy_mask], dim=1)
             with torch.inference_mode():
                 self.lama_model(unified)
-            self._call_order = 'unified'
+            _CALL_ORDER = 'unified'
             logger.info("[PanelCleaner] Model call order detected: unified 4ch input")
-            return self._call_order
+            return _CALL_ORDER
         except Exception:
             pass
 
-        # Fallback — standard (image, mask) order is most common for traced LaMa
-        self._call_order = 'img_mask'
+        _CALL_ORDER = 'img_mask'
         logger.warning("[PanelCleaner] Could not detect model call order, defaulting to (image, mask)")
-        return self._call_order
+        return _CALL_ORDER
 
     def _run_model(self, img_t, mask_t):
         """Call the model with the previously detected argument order."""

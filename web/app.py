@@ -930,6 +930,47 @@ def undo_ignore_bubble():
         return jsonify({"error": str(exc)}), 500
 
 
+@app.route("/ignore_page", methods=["POST"])
+@require_auth
+def ignore_page_bulk():
+    """Toggle skip_inpaint for an entire page of bubbles in a single lock/write."""
+    data = request.json or {}
+    cbz_name = data.get("cbz_name", "")
+    skip_inpaint = bool(data.get("skip_inpaint", True))
+    items = data.get("items") or []
+    try:
+        if cbz_name and items:
+            session_path = os.path.join(SESSIONS_DIR, cbz_name.replace(".cbz", "") + ".json")
+            if os.path.exists(session_path):
+                with _session_lock:
+                    with open(session_path, "r", encoding="utf-8") as f:
+                        sdata = json.load(f)
+                    bubbles = sdata.get("bubbles", [])
+                    for item in items:
+                        idx = item.get("bubble_index")
+                        target = None
+                        if idx is not None and 0 <= idx < len(bubbles):
+                            target = bubbles[idx]
+                        else:
+                            src = (item.get("source_text") or "").strip()
+                            for b in bubbles:
+                                if b.get("source_text", "").strip() == src:
+                                    target = b
+                                    break
+                        if target is not None:
+                            target["translated_text"] = "" if skip_inpaint else (item.get("translated_text") or "")
+                            target["approved"] = False
+                            target["edited"] = False
+                            target["skip_inpaint"] = skip_inpaint
+                            target["rejected"] = False
+                    with open(session_path, "w", encoding="utf-8") as f:
+                        json.dump(sdata, f, ensure_ascii=False, indent=2)
+        return jsonify({"ok": True, "count": len(items)})
+    except Exception as exc:
+        logger.error("Bulk page ignore error: %s", exc)
+        return jsonify({"error": str(exc)}), 500
+
+
 @app.route("/edit_bulk", methods=["POST"])
 @require_auth
 def edit_bubble_bulk():
@@ -1091,55 +1132,89 @@ def rerender_cbz(cbz_name: str):
 
             all_regions = []
 
-            if cfg.get("font_detection_engine") == "yuzumarker":
+            use_yuzumarker = cfg.get("font_detection_engine") == "yuzumarker"
+            if use_yuzumarker:
                 print("\n[AI] Using Yuzumarker Font Detection for rendering.")
 
-            for page_idx, img_path in enumerate(images):
+            def _render_cached_page(args):
+                page_idx, img_path = args
                 page_num = page_idx + 1
                 page_bubbles = bubbles_by_page.get(page_num, [])
-
+                page_regions = []
                 if not page_bubbles:
-                    # No bubbles on this page — copy as-is
                     out_page = os.path.join(output_tmp, Path(img_path).name)
                     shutil.copy2(img_path, out_page)
-                else:
-                    from PIL import Image
-                    out_page = os.path.join(output_tmp, Path(img_path).stem + ".png")
-                    
-                    if has_cache:
-                         # 🚀 INSTANT RERENDER: Load erased background and draw text
-                         cached_bg_path = os.path.join(bg_cache_dir, f"page_{page_num:04d}.png")
-                         if os.path.exists(cached_bg_path):
-                             inpainted_image = Image.open(cached_bg_path).convert("RGB")
-                             regions = []
-                             for sb in page_bubbles:
-                                 # Fallback gracefully if older session JSON doesn't have coordinates
-                                 x = sb.get("x", 0)
-                                 y = sb.get("y", 0)
-                                 w = sb.get("w", 0)
-                                 h = sb.get("h", 0)
-                                 br = BubbleRegion(
-                                     x=x, y=y, w=w, h=h,
-                                     source_text=sb.get("source_text", ""),
-                                     translated_text=sb.get("translated_text", "") if not sb.get("skip_inpaint") else "",
-                                     font_cfg=font_cfg
-                                 )
+                    return page_num, page_regions
 
-                                 if sb.get("skip_inpaint"):
-                                     if w > 0 and h > 0 and tmp_dir is not None and os.path.exists(img_path):
-                                         orig_img = Image.open(img_path).convert("RGB")
-                                         _restore_ignored_bubble(inpainted_image, orig_img, sb)
-                                 else:
-                                     regions.append(br)
+                from PIL import Image
+                out_page = os.path.join(output_tmp, Path(img_path).stem + ".png")
+                cached_bg_path = os.path.join(bg_cache_dir, f"page_{page_num:04d}.png")
+                if not os.path.exists(cached_bg_path):
+                    logger.warning(f"Cache miss for page {page_num:04d}, copying original")
+                    shutil.copy2(img_path, out_page)
+                    return page_num, page_regions
 
-                                 all_regions.append((None, br, page_num, ""))
-                             
-                             final = inpainter.render_text(inpainted_image, regions)
-                             final.save(out_page, format="PNG", optimize=False)
-                         else:
-                             logger.warning(f"Cache miss for page {page_num:04d}, copying original")
-                             shutil.copy2(img_path, out_page)
+                inpainted_image = Image.open(cached_bg_path).convert("RGB")
+                orig_img = None
+                regions = []
+                for sb in page_bubbles:
+                    x = sb.get("x", 0)
+                    y = sb.get("y", 0)
+                    w = sb.get("w", 0)
+                    h = sb.get("h", 0)
+                    sb_mask = sb.get("mask_pts")
+                    sb_text_mask = sb.get("text_mask_pts")
+                    br = BubbleRegion(
+                        x=x, y=y, w=w, h=h,
+                        source_text=sb.get("source_text", ""),
+                        translated_text=sb.get("translated_text", "") if not sb.get("skip_inpaint") else "",
+                        font_cfg=font_cfg,
+                        bubble_id=0 if sb_mask else -1,
+                        mask_pts=sb_mask,
+                        text_mask_pts=sb_text_mask,
+                    )
+                    if sb.get("skip_inpaint"):
+                        if w > 0 and h > 0 and tmp_dir is not None and os.path.exists(img_path):
+                            if orig_img is None:
+                                orig_img = Image.open(img_path).convert("RGB")
+                            _restore_ignored_bubble(inpainted_image, orig_img, sb)
                     else:
+                        regions.append(br)
+                    page_regions.append((None, br, page_num, ""))
+
+                final = inpainter.render_text(inpainted_image, regions)
+                final.save(out_page, format="PNG", compress_level=1)
+                return page_num, page_regions
+
+            if has_cache and not use_yuzumarker:
+                import concurrent.futures
+                max_workers = min(8, os.cpu_count() or 4, max(1, len(images)))
+                done_count = 0
+                per_page_results = {}
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [pool.submit(_render_cached_page, (idx, p)) for idx, p in enumerate(images)]
+                    for fut in concurrent.futures.as_completed(futures):
+                        pg_num, pg_regs = fut.result()
+                        per_page_results[pg_num] = pg_regs
+                        done_count += 1
+                        _tq.update(jid, progress=done_count)
+                for pg_num in sorted(per_page_results):
+                    all_regions.extend(per_page_results[pg_num])
+            elif has_cache:
+                for idx, img_path in enumerate(images):
+                    pg_num, pg_regs = _render_cached_page((idx, img_path))
+                    all_regions.extend(pg_regs)
+                    _tq.update(jid, progress=pg_num)
+            else:
+                for page_idx, img_path in enumerate(images):
+                    page_num = page_idx + 1
+                    page_bubbles = bubbles_by_page.get(page_num, [])
+
+                    if not page_bubbles:
+                        out_page = os.path.join(output_tmp, Path(img_path).name)
+                        shutil.copy2(img_path, out_page)
+                    else:
+                        out_page = os.path.join(output_tmp, Path(img_path).stem + ".png")
                         # 🐢 FALLBACK: Old slow behavior (re-run OCR and Masking)
                         image, detected_regions = inpainter.detect_and_ocr(img_path)
 
@@ -1148,15 +1223,12 @@ def rerender_cbz(cbz_name: str):
                             skip = False
                             matched_sb = None
 
-                            # First try exact text match
                             for sb in page_bubbles:
                                 if region.source_text.strip() == sb.get("source_text", "").strip():
                                     matched_sb = sb
                                     break
                             
                             if not matched_sb:
-                                # Fallback to spatial matching (IoU) if text doesn't match exactly
-                                # (e.g. because user edited the OCR text manually or OCR jitter)
                                 best_iou = 0.0
                                 rx, ry, rw, rh = region.x, region.y, region.w, region.h
                                 for sb in page_bubbles:
@@ -1191,10 +1263,8 @@ def rerender_cbz(cbz_name: str):
 
                         inpainted_img = inpainter.inpaint(image, filtered_regions)
                         final_img = inpainter.render_text(inpainted_img, filtered_regions)
-                        final_img.save(out_page, format="PNG", optimize=False)
-                
-                # Update progress
-                _tq.update(jid, progress=page_num)
+                        final_img.save(out_page, format="PNG", compress_level=1)
+                    _tq.update(jid, progress=page_num)
 
             # Repack into output CBZ
             output_dir = cfg.get("output_folder", "./output")

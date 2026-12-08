@@ -146,6 +146,30 @@ class OCRMixin:
             logger.error(f"[Pororo] Elite Engine failed: {e}")
             raise
 
+    @staticmethod
+    def _prepare_ocr_crop(
+        image: Image.Image, region: BubbleRegion, expand_px: int = 4, border: int = 10
+    ) -> Image.Image:
+        """
+        Crop *region* with slight context expansion and pad with its border median color
+        so edge glyphs are not clipped when resized by vision OCR models.
+        """
+        img_w, img_h = image.size
+        cx1 = max(0, region.x - expand_px)
+        cy1 = max(0, region.y - expand_px)
+        cx2 = min(img_w, region.x + region.w + expand_px)
+        cy2 = min(img_h, region.y + region.h + expand_px)
+        if cx2 <= cx1 or cy2 <= cy1:
+            return ImageOps.expand(region.crop(image).convert("RGB"), border=border, fill="white")
+
+        crop_pil = image.crop((cx1, cy1, cx2, cy2)).convert("RGB")
+        crop_np = np.array(crop_pil)
+        edge_pixels = np.concatenate(
+            [crop_np[0, :], crop_np[-1, :], crop_np[:, 0], crop_np[:, -1]], axis=0
+        )
+        fill_color = tuple(int(c) for c in np.median(edge_pixels, axis=0))
+        return ImageOps.expand(crop_pil, border=border, fill=fill_color)
+
     def _run_manga_ocr_on_regions(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
         """High-quality Japanese OCR via manga-ocr."""
         if not self._mocr_model:
@@ -158,7 +182,7 @@ class OCRMixin:
 
         for region in regions:
             try:
-                crop = ImageOps.expand(region.crop(image), border=20, fill="white")
+                crop = self._prepare_ocr_crop(image, region, expand_px=4, border=16)
                 region.source_text = self._mocr_model(crop)
                 region.confidence = 0.85 if region.source_text and region.source_text.strip() else 0.0
             except Exception as e:
@@ -184,7 +208,7 @@ class OCRMixin:
             logger.info("[Modular] [VRAM] Loading Manga-OCR AR (experimental, JPN)...")
             self._manga_ocr_ar = mod.MangaOCR(path=model_dir, device=self.device, fast=False)
 
-        crops = [region.crop(image).convert("RGB") for region in regions]
+        crops = [self._prepare_ocr_crop(image, region, expand_px=4, border=10) for region in regions]
         texts = self._manga_ocr_ar(crops, batch_size=min(32, max(1, len(crops))))
         for region, text in zip(regions, texts):
             region.source_text = (text or "").strip()
@@ -216,7 +240,7 @@ class OCRMixin:
         import re
         import unicodedata
 
-        crops = [region.crop(image).convert("RGB") for region in regions]
+        crops = [self._prepare_ocr_crop(image, region, expand_px=4, border=10) for region in regions]
         use_cuda_graph = str(self.device).startswith("cuda")
         texts = self._hayai_model.ocr(
             crops,
@@ -267,7 +291,7 @@ class OCRMixin:
             self._baberu_ocr = mod.BaberuOnnxOCR(onnx_dir, tokenizer_dir, vision="vision_fp16.onnx")
 
         for region in regions:
-            crop = region.crop(image).convert("RGB")
+            crop = self._prepare_ocr_crop(image, region, expand_px=4, border=10)
             txt = (self._baberu_ocr(crop) or "").strip()
             region.source_text = txt
             region.confidence = 0.90 if txt else 0.0
