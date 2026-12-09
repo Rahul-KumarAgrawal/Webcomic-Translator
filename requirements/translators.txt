@@ -1,0 +1,12 @@
+# Translation APIs, local NLLB/CTranslate2 inference, and language detection
+groq>=0.1.0
+google-genai>=1.0.0
+openai>=1.63.0
+deepl>=1.16.0
+ctranslate2>=4.0.0
+tiktoken
+httpx>=0.28.1
+langdetect>=1.0.9
+langcodes
+py3langid==0.2.2
+editdistance

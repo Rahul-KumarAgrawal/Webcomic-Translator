@@ -35,9 +35,9 @@ class OCRMixin:
 
             def try_paddle():
                 try:
-                    from core.paddleocr_wrapper import get_paddle_ocr
+                    from core.paddleocr_wrapper import get_paddle_ocr, get_ppocr_v5
 
-                    ocr = get_paddle_ocr("en")
+                    ocr = get_ppocr_v5("en") or get_paddle_ocr("en")
                     if ocr:
                         crop_np = np.array(crop_pil.convert("RGB"))[:, :, ::-1]
                         result = ocr.ocr(crop_np, cls=False)
@@ -295,4 +295,276 @@ class OCRMixin:
             txt = (self._baberu_ocr(crop) or "").strip()
             region.source_text = txt
             region.confidence = 0.90 if txt else 0.0
+        return regions
+
+    @staticmethod
+    def needs_vlm_ocr(image: Image.Image, region: BubbleRegion, source_lang: str = "") -> bool:
+        """
+        Return True if a region's PP-OCRv5 result is missing, low-confidence,
+        stylized/dense, or has comic-font OCR quirks and should be refined by Qwen3-VL.
+        """
+        import re
+
+        txt = (region.source_text or "").strip()
+        area = int(region.w * region.h)
+
+        # Skip tiny free-floating SFX / artwork noise (never worth a VLM call)
+        if region.bubble_id == -1 and area < 35000:
+            if not txt:
+                return area >= 8000
+            words = txt.split()
+            if len(txt) <= 14 and len(words) <= 2 and "?" not in txt:
+                return False
+
+        if not txt:
+            return True
+
+        conf = float(getattr(region, "confidence", 0.0))
+        conf_thresh = 0.95 if region.bubble_id >= 0 else 0.90
+        if conf < conf_thresh:
+            return True
+
+        # UI stat boxes or fused multi-digit stat strings
+        if "BWH" in txt or "Status" in txt or re.search(r"\d{4,}", txt):
+            return True
+
+        # Large dense prose / multi-column boxes (e.g. epilogues)
+        if area > 100000 or len(txt) >= 120:
+            return True
+
+        # Free-floating multi-word stylized/tilted titles & boxes
+        if region.bubble_id == -1 and len(txt) >= 15:
+            return True
+
+        # Known comic-font swap patterns, stray artifacts, fused words, or broken punctuation
+        if re.search(
+            r"\bM[1/]\b|[ÃÀ]|^\s*[:;][A-ZÁÉÍÓÚÜÑ]|[A-Za-zÁÉÍÓÚÜÑ]{16,}|"
+            r"(?:^|\s)[14/|\\](?:\s|$)|[a-z][A-Z]|[A-ZÁÉÍÓÚÜÑ]{4,}-[A-ZÁÉÍÓÚÜÑ]{4,}|"
+            r"\b[A-Z]{2,}\.\s+[A-Z]{2,}",
+            txt,
+        ):
+            return True
+        if re.search(
+            r"\b(?:LNA|LINA|MLY|MLIY|LN|AUNQLE|DESPLES|SLJET\w*|VOLUPTOSA|NUINCA|WUCHO|YLINA|LYNA|ESTOX|LHHH|UHHH|QHE|QL[AEIOUÉÁ]|"
+            r"CHID|SHEN|SHF|OCIO|EPILOG|EPILUG|CENERAL|CRANO|GRANO|OBIET|RESHLT|PHDE|DIBLJ|ALIN|JEJET)\w*",
+            txt,
+        ):
+            return True
+
+        # Spanish sentence missing opening ¿/¡ when ending in ? or ! (only multi-word)
+        sl = (source_lang or "").lower()
+        if ("spa" in sl or sl == "es") and " " in txt:
+            if ("?" in txt and "¿" not in txt) or ("!" in txt and "¡" not in txt):
+                return True
+
+        return False
+
+    def run_qwen_vl_batch(self, page_items: List[tuple]) -> None:
+        """
+        Run Qwen3-VL-2B-Instruct (4-bit BNB NF4) globally across [(image, regions), ...]
+        sorted by crop area for maximum GPU speed and ~1.7GB VRAM usage.
+        """
+        flat_entries = []  # (image, region)
+        for image, regions in page_items:
+            if image is None or not regions:
+                continue
+            for region in regions:
+                flat_entries.append((image, region))
+
+        if not flat_entries:
+            return
+
+        import re
+        import torch
+
+        model_dir = ocr_path("qwen3-vl-2b-4bit")
+        if not (model_dir / "model.safetensors").exists():
+            logger.info("[Qwen3-VL] Local 4-bit weights missing at %s; downloading...", model_dir)
+            from huggingface_hub import snapshot_download
+
+            model_dir.mkdir(parents=True, exist_ok=True)
+            snapshot_download(repo_id="unsloth/Qwen3-VL-2B-Instruct-bnb-4bit", local_dir=str(model_dir))
+
+        if not hasattr(self, "_qwen3_vl_model") or self._qwen3_vl_model is None:
+            from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
+
+            logger.info("[Modular] [VRAM] Loading Qwen3-VL-2B-Instruct (4-bit NF4)...")
+            self._qwen3_vl_processor = AutoProcessor.from_pretrained(
+                str(model_dir),
+                min_pixels=16 * 32 * 32,
+                max_pixels=384 * 32 * 32,
+                local_files_only=True,
+            )
+            if hasattr(self._qwen3_vl_processor, "tokenizer"):
+                self._qwen3_vl_processor.tokenizer.padding_side = "left"
+
+            # In transformers 5.x + Qwen3VL, `visual` sits under `model.visual`, so
+            # checkpoint `llm_int8_skip_modules` ("visual") must also include "model.visual"
+            # to prevent transformers from wrapping bfloat16 vision layers into Linear4bit (uint8).
+            model_cfg = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
+            qc = getattr(model_cfg, "quantization_config", None)
+            if isinstance(qc, dict):
+                skips = list(qc.get("llm_int8_skip_modules") or [])
+                for extra in (
+                    "model.visual",
+                    "model.visual.merger",
+                    "model.visual.deepstack_merger_list",
+                    "model.multi_modal_projector",
+                ):
+                    if extra not in skips:
+                        skips.append(extra)
+                qc["llm_int8_skip_modules"] = skips
+
+            load_kwargs = {
+                "config": model_cfg,
+                "attn_implementation": "sdpa",
+                "low_cpu_mem_usage": True,
+                "local_files_only": True,
+            }
+            if str(self.device).startswith("cuda"):
+                load_kwargs["device_map"] = "auto"
+
+            self._qwen3_vl_model = Qwen3VLForConditionalGeneration.from_pretrained(
+                str(model_dir), **load_kwargs
+            ).eval()
+
+            # Unwrap any unquantized 2D float weights that transformers 5.x wraps as Linear4bit
+            import torch.nn as nn
+
+            for _pname, parent in list(self._qwen3_vl_model.named_modules()):
+                for child_name, mod in list(parent.named_children()):
+                    if type(mod).__name__ == "Linear4bit" and getattr(mod, "weight", None) is not None:
+                        w = mod.weight
+                        if w.ndim == 2 and w.shape[1] != 1 and w.is_floating_point():
+                            lin = nn.Linear(
+                                w.shape[1], w.shape[0], bias=(mod.bias is not None), device=w.device, dtype=w.dtype
+                            )
+                            with torch.no_grad():
+                                lin.weight.copy_(w)
+                                if mod.bias is not None:
+                                    lin.bias.copy_(mod.bias)
+                            setattr(parent, child_name, lin)
+
+            logger.info("[Modular] Qwen3-VL-2B (4-bit) loaded.")
+
+        src_lang = (self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or "").lower()
+        lang_tag = ""
+        if "spa" in src_lang or src_lang == "es":
+            lang_tag = " Spanish/English"
+        elif "jpn" in src_lang or "ja" in src_lang:
+            lang_tag = " Japanese"
+        elif "zho" in src_lang or "zh" in src_lang:
+            lang_tag = " Chinese"
+        elif "kor" in src_lang or "ko" in src_lang:
+            lang_tag = " Korean"
+
+        prompt = (
+            f"Transcribe the exact{lang_tag} text shown in this image crop. "
+            "Preserve accents, case, and symbols (→, :). Join hyphenated line-breaks. "
+            "If there is no readable text, output NONE."
+        )
+
+        from PIL import Image as _PILImage
+        from core.paddleocr_wrapper import _extract_clean_bubble_crop
+
+        crops = []
+        for im, reg in flat_entries:
+            c = _extract_clean_bubble_crop(im, reg, expand_px=2)
+            # Upscale tiny crops / short UI stat strips 2x so thin '→', '@', and 'U' strokes are sharp
+            if (c.width < 110 or c.height < 110) and (c.width * c.height * 4 <= 380000):
+                c = c.resize((c.width * 2, c.height * 2), resample=_PILImage.LANCZOS)
+            crops.append(c)
+        processor = self._qwen3_vl_processor
+        model = self._qwen3_vl_model
+
+        # Keep small/normal bubbles batched; run huge prose boxes individually
+        indexed = sorted(enumerate(crops), key=lambda t: t[1].width * t[1].height)
+        small_items = [(idx, c) for idx, c in indexed if (c.width * c.height) <= 160000]
+        large_items = [(idx, c) for idx, c in indexed if (c.width * c.height) > 160000]
+        batch_size = int(self.cfg.get("qwen_vl_batch_size", 10))
+        batches = [small_items[s : s + batch_size] for s in range(0, len(small_items), batch_size)]
+        batches.extend([[item] for item in large_items])
+        model_device = next(model.parameters()).device
+
+        for batch in batches:
+            batch_indices = [idx for idx, _ in batch]
+            batch_imgs = [crop for _, crop in batch]
+            batch_msgs = [
+                [{"role": "user", "content": [{"type": "image", "image": crop}, {"type": "text", "text": prompt}]}]
+                for crop in batch_imgs
+            ]
+
+            texts_in = [
+                processor.apply_chat_template(msg, tokenize=False, add_generation_prompt=True)
+                for msg in batch_msgs
+            ]
+            inputs = processor(
+                text=texts_in,
+                images=batch_imgs,
+                padding=True,
+                return_tensors="pt",
+            ).to(model_device)
+
+            max_area = max(c.width * c.height for c in batch_imgs)
+            if max_area > 350000:
+                max_tok = 480
+            elif max_area > 90000:
+                max_tok = 220
+            elif max_area < 28000:
+                max_tok = 48
+            else:
+                max_tok = 112
+
+            with torch.inference_mode():
+                generated_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=max_tok,
+                    do_sample=False,
+                    use_cache=True,
+                    repetition_penalty=1.08,
+                    no_repeat_ngram_size=5,
+                )
+
+            prompt_len = inputs["input_ids"].shape[1]
+            out_ids = generated_ids[:, prompt_len:]
+            decoded = processor.batch_decode(
+                out_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+            )
+
+            for flat_idx, raw_txt in zip(batch_indices, decoded):
+                txt = (raw_txt or "").strip()
+                txt = re.sub(r"^```[^\n]*\n?|```$", "", txt).strip()
+                if len(txt) >= 2 and ((txt[0] == '"' and txt[-1] == '"') or (txt[0] == "'" and txt[-1] == "'")):
+                    if txt.count('"') == 2 and not txt.endswith('."'):
+                        txt = txt[1:-1].strip()
+                low = txt.lower().strip("[](). ")
+                if low in ("empty", "blank", "none", "n/a") or any(
+                    p in low for p in ("no hay texto", "there is no text", "no readable text", "no text in", "imagen proporcionada")
+                ):
+                    txt = ""
+                elif not re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,}|[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", txt) and txt.count("-") >= 3:
+                    # Drop looping clock/dash/punctuation hallucinations on narrow blank crops
+                    txt = ""
+                _im, region = flat_entries[flat_idx]
+                region.source_text = txt
+                region.confidence = 0.94 if txt else 0.0
+
+    def _run_qwen3_vl_ocr(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
+        """Qwen3-VL-2B-Instruct (4-bit BNB NF4) — Fast context-aware multilingual comic OCR."""
+        if not regions:
+            return regions
+        self.run_qwen_vl_batch([(image, regions)])
+        return regions
+
+    def _run_hybrid_qwen3_vl_ocr(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
+        """Hybrid OCR: fast PP-OCRv5 ONNX first, escalating only hard/uncertain bubbles to Qwen3-VL-2B."""
+        if not regions:
+            return regions
+        from core.paddleocr_wrapper import run_paddle_ocr_on_regions
+
+        regions = run_paddle_ocr_on_regions(image, regions, self.cfg, use_v5=True)
+        src_lang = self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or ""
+        hard_regions = [r for r in regions if self.needs_vlm_ocr(image, r, source_lang=src_lang)]
+        if hard_regions:
+            self.run_qwen_vl_batch([(image, hard_regions)])
         return regions

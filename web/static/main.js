@@ -954,7 +954,7 @@ function initBulkLLMTranslator() {
       return;
     }
 
-    let prompt = "Translate the following manga text blocks to English. Keep the exact numbering and line count output as a numbered list:\n\n";
+    let prompt = "Translate the following manga text blocks to English. Keep the exact numbering and line count, and output the numbered list in markdown format inside a single copyable code block:\n\n";
     allCards.forEach((card) => {
       const num = card.dataset.bubbleNum;
       if (card.dataset.ignored === "true") {
@@ -988,7 +988,7 @@ function initBulkLLMTranslator() {
     lines.forEach(line => {
       // Regex: Matches "21. text", "21) text", "21: text", or "21 text"
       // Using a non-greedy delimiter to ensure translations starting with dots (e.g. "...") aren't eaten.
-      const match = line.match(/^\s*(\d+)(?:[\.\)\:]\s*|\s+)(.*)/);
+      const match = line.match(/^\s*(?:[-*]\s+)?(\d+)(?:[\.\)\:]\s*|\s+)(.*)/);
       if (match) {
         const num = match[1];
         const text = match[2].trim();

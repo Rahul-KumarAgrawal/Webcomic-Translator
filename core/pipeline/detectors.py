@@ -1,6 +1,7 @@
 """Text & speech-bubble detection engines and region post-processing filters."""
 
 import logging
+import re
 from typing import List
 
 import numpy as np
@@ -582,6 +583,12 @@ class DetectorMixin:
 
     # ── Region splitting, merging, deduplication & SFX filtering ──────────────
 
+    @staticmethod
+    def _column_width_threshold(img_w: int, img_h: int) -> int:
+        """Scale the single-column vertical text width threshold with page width (handling 2-page spreads)."""
+        page_w = img_w * 0.5 if img_w > img_h * 1.1 else img_w
+        return max(115, int(page_w * 0.12))
+
     def _split_tall_regions(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
         """Split wide multi-paragraph blocks or tall split-panel/multi-bubble stacks across clean horizontal gaps."""
         result = []
@@ -599,9 +606,16 @@ class DetectorMixin:
 
             crop = image.crop((region.x, region.y, region.x + region.w, region.y + region.h))
             gray = np.array(crop.convert("L"))
-            is_narrow_col = is_tall_stack and region.w < 115
+            img_w, img_h = image.size
+            col_w_thresh = self._column_width_threshold(img_w, img_h)
+            is_narrow_col = is_tall_stack and region.w < col_w_thresh
             if is_tall_stack:
-                trim = max(2, min(6, int(gray.shape[1] * 0.10))) if is_narrow_col else max(4, int(gray.shape[1] * 0.28))
+                if is_narrow_col:
+                    trim = max(2, min(10, int(gray.shape[1] * 0.08)))
+                elif region.bubble_id != -1:
+                    trim = max(4, int(gray.shape[1] * 0.12))
+                else:
+                    trim = max(4, int(gray.shape[1] * 0.28))
             else:
                 trim = 2 if gray.shape[1] > 40 else 0
             core_gray = gray[:, trim : gray.shape[1] - trim] if gray.shape[1] > trim * 2 + 8 else gray
@@ -613,12 +627,13 @@ class DetectorMixin:
                 row_mean_t = np.mean(core_gray, axis=1)
                 blank_row = (row_std_t < 11.0) & (row_mean_t > 180) & (np.max(core_gray < (bg_p75 - 40), axis=1) == 0)
 
-                # 1) Large ink-free uniform gap (narrow 1-col vertical text needs a wider gap so punctuation spacing isn't split)
-                min_gap_h = (
-                    max(28, int(region.w * 0.70), int(region.h * 0.07))
-                    if is_narrow_col
-                    else max(16, int(region.h * 0.035))
-                )
+                # 1) Large ink-free uniform gap (1-col vertical text & in-bubble text need wider gaps so punctuation/short glyphs aren't split)
+                if is_narrow_col:
+                    min_gap_h = max(28, int(region.w * 0.70), int(region.h * 0.07))
+                elif region.bubble_id != -1:
+                    min_gap_h = max(28, int(region.w * 0.45), int(region.h * 0.07))
+                else:
+                    min_gap_h = max(16, int(region.h * 0.035))
                 gap_runs = []
                 in_g, gs = False, 0
                 for i, is_blank in enumerate(blank_row):
@@ -633,23 +648,24 @@ class DetectorMixin:
                     if gl_i >= min_gap_h and mid_i >= 60 and (region.h - mid_i) >= 60:
                         candidate_splits.append(mid_i)
 
-                # 2) Continuous horizontal dark panel/box border crossing edge-to-edge adjacent to a clean blank gutter
+                # 2) Continuous horizontal dark panel/box border crossing edge-to-edge with clean blank gutters on both sides
                 if not candidate_splits:
                     full_dark_frac = np.mean(gray < 105, axis=1)
                     edge_w = max(2, min(4, gray.shape[1] // 10))
                     touches_both_edges = (np.min(gray[:, :edge_w], axis=1) < 120) & (np.min(gray[:, -edge_w:], axis=1) < 120)
                     mid_y0 = max(60, int(region.h * 0.20))
                     mid_y1 = min(region.h - 60, int(region.h * 0.80))
+                    require_edge_border = is_narrow_col or region.bubble_id != -1
                     for y in range(mid_y0, mid_y1):
                         is_border_row = (
                             full_dark_frac[y] > 0.78 and bool(touches_both_edges[y])
-                            if is_narrow_col
+                            if require_edge_border
                             else (np.mean(core_gray[y] < 105) > 0.72 and full_dark_frac[y] > 0.55)
                         )
                         if is_border_row:
-                            w0, w1 = max(0, y - 16), min(region.h, y + 17)
-                            near_blank = sum(1 for r in range(w0, w1) if blank_row[r])
-                            if near_blank >= 6:
+                            above_blank = int(np.sum(blank_row[max(0, y - 18) : y]))
+                            below_blank = int(np.sum(blank_row[y + 1 : min(region.h, y + 19)]))
+                            if above_blank >= 4 and below_blank >= 4:
                                 candidate_splits.append(y)
                                 break
             else:
@@ -736,7 +752,99 @@ class DetectorMixin:
                     sub_reg._gap_fill_text = ""
                 result.append(sub_reg)
 
-        return result
+        return self._split_wide_multicolumn(image, result)
+
+    def _split_wide_multicolumn(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
+        """Split wide horizontal regions that span multiple side-by-side speech bubbles/columns."""
+        out: List[BubbleRegion] = []
+        for region in regions:
+            if region.w < 260 or region.h < 120 or (region.w / max(region.h, 1)) < 1.25:
+                out.append(region)
+                continue
+
+            crop = image.crop((region.x, region.y, region.x + region.w, region.y + region.h))
+            gray = np.array(crop.convert("L")).astype(np.float32)
+            trim_y = min(6, max(2, int(region.h * 0.03)))
+            core = gray[trim_y : region.h - trim_y, :] if region.h > trim_y * 2 + 12 else gray
+
+            # Row-adaptive ink mask works across two-tone gray/white backgrounds and dark backgrounds
+            row_med = np.median(core, axis=1, keepdims=True)
+            ink = np.abs(core - row_med) > 52.0
+            col_ink_frac = np.mean(ink, axis=0)
+            col_dark_frac = np.mean(core < 95.0, axis=0)
+
+            # Column gutter: almost zero ink across the entire vertical height
+            gutter_col = (col_ink_frac < 0.025) & (col_dark_frac < 0.03)
+            min_gutter_w = max(14, int(region.h * 0.055))
+
+            gutter_runs = []
+            in_g, gs = False, 0
+            for x_i, is_g in enumerate(gutter_col):
+                if is_g and not in_g:
+                    gs, in_g = x_i, True
+                elif not is_g and in_g:
+                    if gs > 0 and (x_i - gs) >= min_gutter_w:
+                        gutter_runs.append((gs, x_i, x_i - gs))
+                    in_g = False
+
+            if not gutter_runs:
+                out.append(region)
+                continue
+
+            # Candidate split midpoints that leave >= 80px wide slices on each side
+            cand_xs = [gs + gl // 2 for gs, _ge, gl in gutter_runs if (gs + gl // 2) >= 80 and (region.w - (gs + gl // 2)) >= 80]
+            if not cand_xs:
+                out.append(region)
+                continue
+
+            # Validate that each resulting slice has multi-line text height (prevents splitting 1-line text at spaces)
+            bounds = [0] + cand_xs + [region.w]
+            valid_slices = []
+            for j in range(len(bounds) - 1):
+                sx = bounds[j]
+                sw = bounds[j + 1] - sx
+                if sw < 80:
+                    continue
+                sub_ink = ink[:, sx : sx + sw]
+                row_has_ink = np.mean(sub_ink, axis=1) > 0.02
+                # Count distinct horizontal ink bands (lines of text)
+                bands = 0
+                in_b = False
+                for r_flag in row_has_ink:
+                    if r_flag and not in_b:
+                        bands += 1
+                        in_b = True
+                    elif not r_flag and in_b:
+                        in_b = False
+                ink_rows = int(np.sum(row_has_ink))
+                if ink_rows >= max(18, int(core.shape[0] * 0.25)) and bands >= 2:
+                    valid_slices.append((sx, sw))
+
+            if len(valid_slices) <= 1:
+                out.append(region)
+                continue
+
+            logger.info(
+                "[Split] Wide multi-column region (%dx%d) split into %d columns",
+                region.w,
+                region.h,
+                len(valid_slices),
+            )
+            for sx, sw in valid_slices:
+                sub_reg = BubbleRegion(
+                    x=region.x + sx,
+                    y=region.y,
+                    w=sw,
+                    h=region.h,
+                    source_text="",
+                    bubble_id=region.bubble_id,
+                    mask_pts=region.mask_pts,
+                )
+                if getattr(region, "_gap_fill_text", ""):
+                    sub_reg._gap_fill_text = ""
+                out.append(sub_reg)
+
+        return out
 
     def _merge_nearby_regions(self, regions: List[BubbleRegion], image: Image.Image = None) -> List[BubbleRegion]:
         """Merge fragments belonging to the same speech bubble without merging separate left/right or split-panel bubbles."""
@@ -753,11 +861,13 @@ class DetectorMixin:
         def _has_horiz_border_and_gutter(a: BubbleRegion, b: BubbleRegion) -> bool:
             if gray_img is None:
                 return False
-            img_h, _img_w = gray_img.shape
+            img_h, img_w = gray_img.shape
+            col_w_thresh = self._column_width_threshold(img_w, img_h)
             ox1 = max(a.x, b.x)
             ox2 = min(a.x + a.w, b.x + b.w)
             ow = ox2 - ox1
-            pad_x = max(2, min(5, int(ow * 0.08))) if ow < 115 else max(4, int(ow * 0.15))
+            is_narrow_ow = ow < col_w_thresh
+            pad_x = max(2, min(5, int(ow * 0.08))) if is_narrow_ow else max(4, int(ow * 0.15))
             if ow - pad_x * 2 < 10:
                 return False
             top_r, bot_r = (a, b) if a.y <= b.y else (b, a)
@@ -766,33 +876,61 @@ class DetectorMixin:
             if gy2 - gy1 < 4:
                 return False
             band = gray_img[gy1:gy2, ox1 + pad_x : ox2 - pad_x]
-            if ow < 115:
+            blank_band = (np.std(band, axis=1) < 9.0) & (np.mean(band, axis=1) > 180)
+            if is_narrow_ow:
                 edge_w = max(2, min(4, band.shape[1] // 10))
                 touches = (np.min(band[:, :edge_w], axis=1) < 120) & (np.min(band[:, -edge_w:], axis=1) < 120)
-                has_border = bool(np.any((np.mean(band < 105, axis=1) > 0.78) & touches))
+                border_rows = np.where((np.mean(band < 105, axis=1) > 0.78) & touches)[0]
+                has_border = any(
+                    int(np.sum(blank_band[:r])) >= 2 and int(np.sum(blank_band[r + 1 :])) >= 2
+                    for r in border_rows
+                ) if len(band) >= 8 else bool(len(border_rows) > 0)
                 min_gutter = max(22, int(ow * 0.45))
             else:
                 has_border = float(np.max(np.mean(band < 105, axis=1))) > 0.65
-                min_gutter = 8
-            uniform_blank_rows = int(np.sum((np.std(band, axis=1) < 9.0) & (np.mean(band, axis=1) > 180)))
+                min_gutter = max(8, int(ow * 0.12))
+            uniform_blank_rows = int(np.sum(blank_band))
             return has_border or uniform_blank_rows >= min_gutter
 
         def _has_vert_border(a: BubbleRegion, b: BubbleRegion) -> bool:
             if gray_img is None:
                 return False
+            left_r, right_r = (a, b) if a.x <= b.x else (b, a)
+            # Overlapping edge slivers (e.g. gap-fill continuation) are not separated by a panel border
+            if (left_r.x + left_r.w) > right_r.x + 2 and (
+                getattr(a, "_gap_fill_text", "") or getattr(b, "_gap_fill_text", "")
+            ):
+                return False
             img_h, img_w = gray_img.shape
             oy1 = max(a.y, b.y)
             oy2 = min(a.y + a.h, b.y + b.h)
-            pad_y = max(2, int((oy2 - oy1) * 0.15))
-            if oy2 - oy1 - pad_y * 2 < 10:
+            if oy2 - oy1 < 12:
+                return False
+            gx1 = max(0, min(left_r.x + left_r.w, right_r.x) - 8)
+            gx2 = min(img_w, max(left_r.x + left_r.w, right_r.x) + 8)
+            if gx2 - gx1 < 3:
+                return False
+            band = gray_img[oy1:oy2, gx1:gx2]
+            return float(np.max(np.mean(band < 95, axis=0))) > 0.82
+
+        def _has_vert_gutter_between(a: BubbleRegion, b: BubbleRegion) -> bool:
+            """Return True if two tall multi-line regions are separated by a full-height ink-free column gutter."""
+            if gray_img is None or min(a.h, b.h) < 120:
                 return False
             left_r, right_r = (a, b) if a.x <= b.x else (b, a)
-            gx1 = max(0, min(left_r.x + left_r.w, right_r.x) - 10)
-            gx2 = min(img_w, max(left_r.x + left_r.w, right_r.x) + 10)
-            if gx2 - gx1 < 4:
+            gap = right_r.x - (left_r.x + left_r.w)
+            if gap < 14:
                 return False
-            band = gray_img[oy1 + pad_y : oy2 - pad_y, gx1:gx2]
-            return float(np.max(np.mean(band < 105, axis=0))) > 0.60
+            oy1 = max(a.y, b.y)
+            oy2 = min(a.y + a.h, b.y + b.h)
+            if oy2 - oy1 < 60:
+                return False
+            band = gray_img[oy1:oy2, left_r.x + left_r.w : right_r.x].astype(np.float32)
+            if band.size == 0:
+                return False
+            row_med = np.median(gray_img[oy1:oy2, max(0, left_r.x) : min(gray_img.shape[1], right_r.x + right_r.w)].astype(np.float32), axis=1, keepdims=True)
+            ink_frac = float(np.mean(np.abs(band - row_med) > 52.0))
+            return ink_frac < 0.025
 
         def _should_merge_pair(a: BubbleRegion, b: BubbleRegion, bid: int) -> bool:
             ax1, ax2 = a.x, a.x + a.w
@@ -811,19 +949,42 @@ class DetectorMixin:
             pair_is_vertical = is_cjk and ((a.h / max(a.w, 1) + b.h / max(b.w, 1)) * 0.5 > 1.3)
 
             if is_block_detector:
+                def _is_sfx_gap_fill(reg: BubbleRegion) -> bool:
+                    gt = (getattr(reg, "_gap_fill_text", "") or "").strip()
+                    if not gt:
+                        return False
+                    lines = [ln.strip() for ln in gt.splitlines() if ln.strip()]
+                    if len(lines) >= 2 and all(len(ln) <= 14 and not any(ch in ln for ch in ".,;:¿¡?!") for ln in lines):
+                        return True
+                    return bool(
+                        re.fullmatch(
+                            r"(?:Wobble|Whispe|Whisper|Boing|Bounce|Squish|Swell|Swel|Plap|Schlap|Grope|Bulge|Grind|Thump|Creak|Woosh|Huff|Blush|Bluuush|Plump|Thick|increaseo(?:\s+e/3)?)\W*",
+                            gt,
+                            re.IGNORECASE,
+                        )
+                    )
+
                 if bid == -1:
-                    # 1) Horizontal paragraph continuation & adjacent edge slivers (fixes split wide blocks & gap-fill slivers)
+                    # 1) Horizontal paragraph continuation & adjacent edge slivers (fixes split titles/boxes)
+                    # Never merge SFX gap-fills (e.g. "Wobble\nWobble", "increaseo") into narration boxes.
+                    if _is_sfx_gap_fill(a) or _is_sfx_gap_fill(b):
+                        return False
+
                     has_wide_horiz = (a.w >= a.h * 1.4) or (b.w >= b.h * 1.4)
                     if has_wide_horiz and overlap_y >= 0.65 * min_h and sym_h_gap <= 10:
                         both_horiz = (a.w >= a.h * 1.2) and (b.w >= b.h * 1.2)
                         is_edge_sliver = (
-                            min_w <= 110
+                            min_w <= 130
                             or bool(getattr(a, "_gap_fill_text", "") or getattr(b, "_gap_fill_text", ""))
                         )
+                        is_narrow_gf = min_w <= 70 and bool(getattr(a, "_gap_fill_text", "") or getattr(b, "_gap_fill_text", ""))
+                        tall_r, short_r = (a, b) if a.h >= b.h else (b, a)
+                        vert_contained = short_r.y >= tall_r.y - 12 and (short_r.y + short_r.h) <= (tall_r.y + tall_r.h + 12)
+                        heights_similar = (max_h <= 1.65 * max(1, min_h)) or (is_narrow_gf and vert_contained)
                         y_contained = overlap_y >= 0.80 * min_h or (
                             abs(ay1 - by1) <= 0.35 * max_h and abs(ay2 - by2) <= 0.35 * max_h
                         )
-                        if (both_horiz or is_edge_sliver) and y_contained and not _has_vert_border(a, b):
+                        if (both_horiz or (is_edge_sliver and heights_similar)) and y_contained and not _has_vert_border(a, b) and not _has_vert_gutter_between(a, b):
                             return True
 
                     # 2) Free-floating side-by-side vertical blocks (#576) stay separate.
@@ -845,6 +1006,22 @@ class DetectorMixin:
                     return True
                 if (not pair_is_vertical) and overlap_x > 0.5 * min_w and -6 <= sym_v_gap < 12:
                     return True
+                # Horizontal edge slivers only merge into wide prose bubbles (>= 240px wide),
+                # never gluing adjacent exterior SFX (e.g. "WHISPE") onto normal narrow speech bubbles.
+                max_w_pair = max(a.w, b.w)
+                if (not pair_is_vertical) and max_w_pair >= 240 and sym_h_gap <= 15 and overlap_y >= 0.70 * min_h:
+                    if _is_sfx_gap_fill(a) or _is_sfx_gap_fill(b):
+                        return False
+                    has_wide_horiz = max_w_pair >= max_h * 1.05
+                    is_edge_sliver = (
+                        min_w <= 150
+                        or bool(getattr(a, "_gap_fill_text", "") or getattr(b, "_gap_fill_text", ""))
+                    )
+                    y_contained = overlap_y >= 0.80 * min_h or (
+                        abs(ay1 - by1) <= 0.25 * max_h and abs(ay2 - by2) <= 0.25 * max_h
+                    )
+                    if has_wide_horiz and is_edge_sliver and y_contained and not _has_vert_border(a, b) and not _has_vert_gutter_between(a, b):
+                        return True
                 has_fragment = bool(getattr(a, "_gap_fill_text", "") or getattr(b, "_gap_fill_text", ""))
                 is_narrow_strip = min_w < 22 if pair_is_vertical else min_h < 22
                 acy = (ay1 + ay2) * 0.5
@@ -865,6 +1042,33 @@ class DetectorMixin:
             if overlap_y > 0.5 * min_h and sym_h_gap < (max_h_gap if pair_is_vertical else 10):
                 return True
             return False
+
+        # Adopt horizontal edge slivers / gap-fill continuations (bid == -1) into adjacent wide prose/bubble blocks (bid >= 0)
+        # Fixes epilogue/wide-text boxes whose clipped margins missed the bubble mask.
+        if is_block_detector:
+            wide_parents = [r for r in regions if r.bubble_id != -1 and r.w >= 250 and r.w >= r.h * 1.05]
+            if wide_parents:
+                for r in regions:
+                    if r.bubble_id != -1:
+                        continue
+                    is_sliver = bool(getattr(r, "_gap_fill_text", "")) or r.w <= 320
+                    if not is_sliver:
+                        continue
+                    for p in wide_parents:
+                        h_gap = max(r.x - (p.x + p.w), p.x - (r.x + r.w))
+                        ov_y = min(r.y + r.h, p.y + p.h) - max(r.y, p.y)
+                        if (
+                            h_gap <= 15
+                            and r.y >= p.y - 24
+                            and (r.y + r.h) <= (p.y + p.h + 24)
+                            and ov_y >= 0.70 * min(r.h, p.h)
+                            and not _has_vert_border(r, p)
+                            and not _has_vert_gutter_between(r, p)
+                        ):
+                            r.bubble_id = p.bubble_id
+                            if r.mask_pts is None:
+                                r.mask_pts = p.mask_pts
+                            break
 
         # Group by bubble_id so unrelated bubbles at similar Y coordinates don't interfere
         groups: dict = {}
@@ -985,6 +1189,8 @@ class DetectorMixin:
         """Filter out 1-character bubble-tail/artifact text and short/oversized free-floating SFX."""
         import re
 
+        from core.ocr_postprocessor import is_garbage_ocr_text
+
         page_area = image.size[0] * image.size[1]
         max_area_ratio = 0.08 - (0.05 * float(self.cfg.get("sfx_strictness", 0.55)))
 
@@ -993,8 +1199,9 @@ class DetectorMixin:
         for r in regions:
             raw_txt = r.source_text.strip() if r.source_text else ""
             compact_txt = re.sub(r"\s+", "", raw_txt)
-            if len(compact_txt) <= 1:
-                print(f"[SFX Filter] Dropping 1-char/empty bubble text: '{raw_txt}' (bid={r.bubble_id}), bbox=({r.x},{r.y},{r.w}x{r.h})")
+            r_conf = float(getattr(r, "confidence", 1.0) or 0.0)
+            if len(compact_txt) <= 1 or is_garbage_ocr_text(raw_txt, conf=r_conf):
+                print(f"[SFX Filter] Dropping noise/1-char text: '{raw_txt}' (bid={r.bubble_id}), bbox=({r.x},{r.y},{r.w}x{r.h})")
                 dropped += 1
                 continue
 
@@ -1004,6 +1211,10 @@ class DetectorMixin:
 
             text_len = len(raw_txt)
             region_area = r.w * r.h
+            if min(r.w, r.h) < 14 or (region_area < 450 and text_len <= 3) or (r_conf > 0.0 and r_conf < 0.48 and text_len <= 8):
+                print(f"[SFX Filter] Dropping tiny/low-conf free-floating text: '{raw_txt}' (conf={r_conf:.2f}), bbox=({r.x},{r.y},{r.w}x{r.h})")
+                dropped += 1
+                continue
             src_l = (self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or "").lower()
             is_zh = any(k in src_l for k in ("zh", "ch", "zho"))
             is_horiz_heading = r.w >= r.h * 2.0 and text_len >= 4

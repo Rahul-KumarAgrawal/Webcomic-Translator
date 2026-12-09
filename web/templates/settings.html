@@ -55,7 +55,10 @@
                                     <option value="manga-ocr" {% if cfg.get('ocr_engine')=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR (JPN)</option>
                                     <option value="manga_ocr_ar" {% if cfg.get('ocr_engine')=='manga_ocr_ar' %}selected{% endif %}>🔬 Manga-OCR AR (JPN - Experimental)</option>
                                     <option value="pororo" {% if cfg.get('ocr_engine')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (KOR - Manhwa)</option>
-                                    <option value="paddle" {% if cfg.get('ocr_engine')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR v2.8 (JPN/CHN/KOR/ENG/FR/ES/DE)</option>
+                                    <option value="paddle" {% if cfg.get('ocr_engine')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR 2.8.1 (Fast GPU)</option>
+                                    <option value="ppocr_v5" {% if cfg.get('ocr_engine')=='ppocr_v5' %}selected{% endif %}>⚡ PP-OCRv5 (PyTorch GPU — Best Latin/Spanish)</option>
+                                    <option value="hybrid_qwen3_vl" {% if cfg.get('ocr_engine')=='hybrid_qwen3_vl' %}selected{% endif %}>⚡ Hybrid (PP-OCRv5 + Qwen3-VL-2B 4-bit)</option>
+                                    <option value="qwen3_vl" {% if cfg.get('ocr_engine')=='qwen3_vl' or cfg.get('ocr_engine')=='qwen25_vl' %}selected{% endif %}>🧠 Qwen3-VL-2B (4-bit Quantized VLM)</option>
                                     <option value="easyocr" {% if cfg.get('ocr_engine')=='easyocr' %}selected{% endif %}>🌐 EasyOCR (Multilingual)</option>
                                     <option value="none" {% if cfg.get('ocr_engine')=='none' %}selected{% endif %}>🚫 None (Skip OCR)</option>
                                 </select>
@@ -195,7 +198,10 @@
                             <select id="auto_ocr_others" name="auto_ocr_others">
                                 <option value="baberu_ocr" {% if cfg.get('auto_ocr_others', 'baberu_ocr')=='baberu_ocr' %}selected{% endif %}>🗼 Baberu OCR v1.2 (Recommended ENG Accuracy)</option>
                                 <option value="hayai_ocr" {% if cfg.get('auto_ocr_others')=='hayai_ocr' %}selected{% endif %}>⚡ Hayai OCR v2.7 (ENG/JPN/CHN/KOR)</option>
-                                <option value="paddle" {% if cfg.get('auto_ocr_others')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR v2.8 (Recommended General - ENG/FR/ES/DE)</option>
+                                <option value="paddle" {% if cfg.get('auto_ocr_others', 'paddle')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR 2.8.1 (Fast GPU)</option>
+                                <option value="ppocr_v5" {% if cfg.get('auto_ocr_others')=='ppocr_v5' %}selected{% endif %}>⚡ PP-OCRv5 (PyTorch GPU — Recommended ENG/FR/ES/DE)</option>
+                                <option value="hybrid_qwen3_vl" {% if cfg.get('auto_ocr_others')=='hybrid_qwen3_vl' %}selected{% endif %}>⚡ Hybrid (PP-OCRv5 + Qwen3-VL-2B 4-bit — Best Speed+Accuracy)</option>
+                                <option value="qwen3_vl" {% if cfg.get('auto_ocr_others')=='qwen3_vl' or cfg.get('auto_ocr_others')=='qwen25_vl' %}selected{% endif %}>🧠 Qwen3-VL-2B (4-bit Quantized — Context VLM)</option>
                                 <option value="easyocr" {% if cfg.get('auto_ocr_others')=='easyocr' %}selected{% endif %}>🌐 EasyOCR (Multilingual)</option>
                             </select>
                             <small class="text-muted d-block mt-4">Used for English, French, Spanish, and all other supported languages.</small>

@@ -78,6 +78,7 @@ class RendererMixin:
                 mkey = (len(region.mask_pts), tuple(int(v) for v in region.mask_pts[0]))
                 mask_counts[mkey] = mask_counts.get(mkey, 0) + 1
 
+        active_regions = [r for r in regions if r.translated_text]
         for region in regions:
             if not region.translated_text:
                 continue
@@ -91,7 +92,10 @@ class RendererMixin:
                 mkey = (len(region.mask_pts), tuple(int(v) for v in region.mask_pts[0]))
                 is_shared_mask = mask_counts.get(mkey, 1) > 1
 
-            row_spans = self._build_bubble_row_spans(region, use_full_bubble=not is_shared_mask)
+            other_regions = [r for r in active_regions if r is not region]
+            row_spans = self._build_bubble_row_spans(
+                region, use_full_bubble=not is_shared_mask, other_regions=other_regions
+            )
             font_size = (
                 self._auto_font_size(region, region.translated_text, font_path, row_spans=row_spans)
                 if size_setting == "auto"
@@ -179,7 +183,11 @@ class RendererMixin:
         return loaded
 
     @staticmethod
-    def _build_bubble_row_spans(region: BubbleRegion, use_full_bubble: bool = True) -> Optional[dict]:
+    def _build_bubble_row_spans(
+        region: BubbleRegion,
+        use_full_bubble: bool = True,
+        other_regions: Optional[List[BubbleRegion]] = None,
+    ) -> Optional[dict]:
         """Compute eroded interior (left_x, right_x) spans per local row y inside region.mask_pts."""
         if region.mask_pts is None or len(region.mask_pts) < 3 or region.w <= 8 or region.h <= 8:
             return None
@@ -201,11 +209,73 @@ class RendererMixin:
             local_pts = pts - np.array([base_x, base_y], dtype=np.int32)
             poly_mask = np.zeros((bh, bw), dtype=np.uint8)
             cv2.fillPoly(poly_mask, [local_pts], 255)
-            erode_px = max(5, min(14, int(min(bw, bh) * 0.07)))
+
+            # Prevent overlapping/merged bubble masks from spilling text into neighboring bubbles
+            if use_full_bubble and other_regions:
+                ax1, ay1, ax2, ay2 = region.x, region.y, region.x + region.w, region.y + region.h
+                base_x2, base_y2 = base_x + bw, base_y + bh
+                for other in other_regions:
+                    ox1, oy1, ox2, oy2 = other.x, other.y, other.x + other.w, other.y + other.h
+                    if other.mask_pts is not None and len(other.mask_pts) >= 3:
+                        opts = np.asarray(other.mask_pts, dtype=np.int32).reshape(-1, 2)
+                        omx1, omy1 = int(np.min(opts[:, 0])), int(np.min(opts[:, 1]))
+                        omx2, omy2 = int(np.max(opts[:, 0])) + 1, int(np.max(opts[:, 1])) + 1
+                    else:
+                        omx1, omy1, omx2, omy2 = ox1, oy1, ox2, oy2
+                    if omx1 >= base_x2 or omx2 <= base_x or omy1 >= base_y2 or omy2 <= base_y:
+                        continue
+
+                    # Exclude the rival region's own detected text box
+                    rx1 = max(0, ox1 - base_x)
+                    ry1 = max(0, oy1 - base_y)
+                    rx2 = min(bw, ox2 - base_x)
+                    ry2 = min(bh, oy2 - base_y)
+                    if rx2 > rx1 and ry2 > ry1:
+                        poly_mask[ry1:ry2, rx1:rx2] = 0
+
+                    # Clip along the Voronoi midpoint between the two text boxes across the neighbor's overlap span
+                    h_gap = max(ox1 - ax2, ax1 - ox2)
+                    v_gap = max(oy1 - ay2, ay1 - oy2)
+                    cy1 = max(0, omy1 - base_y)
+                    cy2 = min(bh, omy2 - base_y)
+                    cx1 = max(0, omx1 - base_x)
+                    cx2 = min(bw, omx2 - base_x)
+                    if h_gap >= v_gap and cy2 > cy1:
+                        cut_x = (
+                            (ax2 + ox1) // 2
+                            if ox1 >= ax2
+                            else ((ax1 + ox2) // 2 if ax1 >= ox2 else (ax1 + ax2 + ox1 + ox2) // 4)
+                        )
+                        lx_cut = cut_x - base_x
+                        if (ox1 + ox2) >= (ax1 + ax2):
+                            if 0 <= lx_cut < bw:
+                                poly_mask[cy1:cy2, lx_cut:] = 0
+                        elif 0 < lx_cut <= bw:
+                            poly_mask[cy1:cy2, :lx_cut] = 0
+                    elif v_gap > h_gap and cx2 > cx1:
+                        cut_y = (
+                            (ay2 + oy1) // 2
+                            if oy1 >= ay2
+                            else ((ay1 + oy2) // 2 if ay1 >= oy2 else (ay1 + ay2 + oy1 + oy2) // 4)
+                        )
+                        ly_cut = cut_y - base_y
+                        if (oy1 + oy2) >= (ay1 + ay2):
+                            if 0 <= ly_cut < bh:
+                                poly_mask[ly_cut:, cx1:cx2] = 0
+                        elif 0 < ly_cut <= bh:
+                            poly_mask[:ly_cut, cx1:cx2] = 0
+            erode_px = max(4, min(9, int(min(bw, bh) * 0.045)))
             k = erode_px * 2 + 1
-            interior = cv2.erode(poly_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+            interior = cv2.erode(
+                poly_mask,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
+                borderType=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
             if np.max(interior) == 0:
-                interior = cv2.erode(poly_mask, np.ones((5, 5), np.uint8))
+                interior = cv2.erode(
+                    poly_mask, np.ones((5, 5), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0
+                )
             if np.max(interior) == 0:
                 return None
 
@@ -243,6 +313,7 @@ class RendererMixin:
         draw: ImageDraw.ImageDraw,
         row_spans: Optional[dict] = None,
         force_all: bool = False,
+        allow_top_fallback: bool = True,
     ) -> tuple:
         """
         Wrap and place text lines inside *region* (or full bubble polygon via *row_spans*).
@@ -250,7 +321,7 @@ class RendererMixin:
         """
         padding = 6
         font_size = font.size if hasattr(font, "size") else 12
-        line_h = font_size + 2
+        line_h = max(font_size + 2, int(round(font_size * 1.12)))
         words = text.split() or [text]
 
         if row_spans is not None:
@@ -330,10 +401,41 @@ class RendererMixin:
 
         start_ry = max(top_ry, top_ry + (usable_h - est_lines * line_h) // 2)
         fits, placed = _wrap_from(start_ry)
-        if not fits and start_ry > top_ry:
-            fits2, placed2 = _wrap_from(top_ry)
-            if fits2 or len(placed2) > len(placed):
-                fits, placed = fits2, placed2
+        if not fits:
+            step = max(8, line_h // 2)
+            if allow_top_fallback:
+                lo_ry, hi_ry = top_ry, bot_ry
+            else:
+                # Stay inside the central 80% of tall bubbles so text never crams into top/bottom tips
+                edge_margin = int(usable_h * 0.10) if usable_h >= line_h * 4 else 0
+                lo_ry = min(start_ry, top_ry + edge_margin)
+                hi_ry = max(start_ry + 1, bot_ry - edge_margin)
+            offsets = []
+            max_delta = max(start_ry - lo_ry, hi_ry - start_ry)
+            for d in range(step, max_delta + step, step):
+                if start_ry - d >= lo_ry:
+                    offsets.append(start_ry - d)
+                if start_ry + d < hi_ry:
+                    offsets.append(start_ry + d)
+            if allow_top_fallback and lo_ry not in offsets:
+                offsets.append(lo_ry)
+            best_partial = (fits, placed)
+            mid_ry = top_ry + usable_h * 0.5
+            max_center_shift = usable_h * 0.18
+            for cand_ry in offsets:
+                fits2, placed2 = _wrap_from(cand_ry)
+                if fits2:
+                    if not allow_top_fallback and placed2:
+                        block_mid = (placed2[0][3] + placed2[-1][3] + line_h) * 0.5
+                        if (placed2[-1][3] + line_h) > hi_ry or abs(block_mid - mid_ry) > max_center_shift:
+                            continue
+                    fits, placed = fits2, placed2
+                    break
+                if allow_top_fallback and len(placed2) > len(best_partial[1]):
+                    best_partial = (fits2, placed2)
+            else:
+                if allow_top_fallback:
+                    fits, placed = best_partial
         if fits and placed:
             actual_h = len(placed) * line_h
             centered_ry = max(top_ry, top_ry + (usable_h - actual_h) // 2)
@@ -351,6 +453,39 @@ class RendererMixin:
             out.append((line, base_x + local_x, base_y + ry))
         return fits, out
 
+    def _search_fitting_font_size(
+        self,
+        region: BubbleRegion,
+        text: str,
+        font_path: Optional[str],
+        row_spans: Optional[dict],
+        tmp_draw: ImageDraw.ImageDraw,
+        allow_top_fallback: bool,
+    ) -> Optional[int]:
+        """Binary-search largest font size in [8, 84] that fits under the given placement mode."""
+        lo, hi = 8, 84
+        best = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            font = self._load_font(font_path, mid)
+            emoji_font = self._load_emoji_font(mid)
+            fits, _ = self._layout_text_in_region(
+                region,
+                text,
+                font,
+                emoji_font,
+                tmp_draw,
+                row_spans=row_spans,
+                force_all=False,
+                allow_top_fallback=allow_top_fallback,
+            )
+            if fits:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
     def _auto_font_size(
         self,
         region: BubbleRegion,
@@ -358,27 +493,22 @@ class RendererMixin:
         font_path: Optional[str],
         row_spans: Optional[dict] = None,
     ) -> int:
-        """Binary-search largest font size fitting all words & wrapped lines inside region/polygon."""
-        lo, hi = 8, 56
-        best = lo
+        """Binary-search largest font size fitting all words & wrapped lines inside region/polygon, preferring centered fit."""
         tmp_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
         if row_spans is None:
             row_spans = self._build_bubble_row_spans(region)
 
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            font = self._load_font(font_path, mid)
-            emoji_font = self._load_emoji_font(mid)
-            fits, _ = self._layout_text_in_region(
-                region, text, font, emoji_font, tmp_draw, row_spans=row_spans, force_all=False
-            )
-            if fits:
-                best = mid
-                lo = mid + 1
-            else:
-                hi = mid - 1
-
-        return best
+        best_centered = self._search_fitting_font_size(
+            region, text, font_path, row_spans, tmp_draw, allow_top_fallback=False
+        )
+        best_any = self._search_fitting_font_size(
+            region, text, font_path, row_spans, tmp_draw, allow_top_fallback=True
+        )
+        if best_centered is not None and (
+            best_any is None or (best_centered >= 11 and best_centered >= int(best_any * 0.65))
+        ):
+            return best_centered
+        return best_any if best_any is not None else 8
 
     def _wrap_text(
         self, text: str, font: ImageFont.FreeTypeFont, max_w: int, draw: ImageDraw.ImageDraw

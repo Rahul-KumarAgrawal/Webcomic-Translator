@@ -1,0 +1,8 @@
+# Vision-Language OCR & HuggingFace Transformers models (Qwen3-VL-2B 4-bit, Hayai, Manga-OCR-AR)
+transformers>=4.57.0
+huggingface_hub>=0.25.0
+bitsandbytes>=0.45.0
+accelerate>=0.25.0
+peft>=0.9.0
+datasets>=2.15.0
+sentencepiece>=0.1.99

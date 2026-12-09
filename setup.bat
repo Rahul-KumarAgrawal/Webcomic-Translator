@@ -123,42 +123,30 @@ if errorlevel 1 (
     echo [SETUP] Node.js (npx) found.
 )
 
-REM -- Phase 1: PyTorch --
-echo [SETUP] Installing PyTorch (CUDA 12.6)...
-"%PYTHON%" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+REM -- Phase 1: Modular Base, Core & CUDA ML Layers --
+echo [SETUP] Installing modular Core and PyTorch CUDA 12.6 ML layers (constraints locked)...
+"%PYTHON%" -m pip install -r requirements\core.txt -c requirements\constraints.txt
+"%PYTHON%" -m pip install -r requirements\ml-cuda.txt -c requirements\constraints.txt
 if errorlevel 1 (
-    echo [WARNING] CUDA install failed, trying default...
-    "%PYTHON%" -m pip install torch torchvision
+    echo [WARNING] CUDA wheel install reported an issue, falling back to default PyTorch resolution...
+    "%PYTHON%" -m pip install torch torchvision -c requirements\constraints.txt
 )
 
-REM -- Phase 2: Requirements --
-echo [SETUP] Installing dependencies from requirements.txt...
-"%PYTHON%" -m pip install -r requirements.txt
+REM -- Phase 2: Modular OCR Engines (PP-OCR, VLM, Extra OCR) --
+echo [SETUP] Installing modular OCR layers (PP-OCRv5/PaddleOCR, VLM, Extra)...
+"%PYTHON%" -m pip install -r requirements\ocr-ppocr.txt -c requirements\constraints.txt
+"%PYTHON%" -m pip install -r requirements\ocr-vlm.txt -c requirements\constraints.txt
+"%PYTHON%" -m pip install -r requirements\ocr-extra.txt -c requirements\constraints.txt
 
-REM -- Phase 3: NVIDIA Binaries & ML Components --
-echo [SETUP] Installing NVIDIA runtime binaries...
-"%PYTHON%" -m pip install nvidia-cudnn-cu11==8.9.4.19 nvidia-cublas-cu11 nvidia-cuda-runtime-cu11 nvidia-curand-cu11 nvidia-cusolver-cu11 nvidia-cusparse-cu11 nvidia-cufft-cu11 nvidia-cuda-nvrtc-cu11 2>nul
+REM -- Phase 3: Modular Translators & APIs --
+echo [SETUP] Installing modular Translator & Language Detection layer...
+"%PYTHON%" -m pip install -r requirements\translators.txt -c requirements\constraints.txt
 
-echo [SETUP] Installing MIT/OCR components...
-"%PYTHON%" -m pip install torch-summary einops kornia timm open_clip_torch safetensors ctranslate2 onnxruntime-gpu
-"%PYTHON%" -m pip install manga-ocr
-"%PYTHON%" -m pip install paddlepaddle-gpu==2.6.1 -i https://www.paddlepaddle.org.cn/packages/stable/cu118/ paddleocr==2.8.1
+REM -- Phase 4: Git/VCS Extras & ONNX Runtime Conflict Guard --
+echo [SETUP] Installing Segment-Anything and ensuring onnxruntime-gpu stays active...
+"%PYTHON%" -m pip install --no-deps git+https://github.com/facebookresearch/segment-anything.git 2>nul
 "%PYTHON%" -m pip uninstall -y onnxruntime 2>nul
-"%PYTHON%" -m pip install --force-reinstall --no-deps onnxruntime-gpu
-
-REM -- Phase 4: Utilities & Elite Engines --
-echo [SETUP] Installing image processing and Elite Engines...
-"%PYTHON%" -m pip install pororo-ocr wget rfdetr==1.7.0
-"%PYTHON%" -m pip install scikit-image opencv-python Pillow pillow-avif-plugin ImageHash pyclipper shapely freetype-py git+https://github.com/facebookresearch/segment-anything.git
-"%PYTHON%" -m pip install transformers sentencepiece accelerate openai==1.63.0 tiktoken deepl groq google-genai py3langid==0.2.2 langdetect langcodes easyocr editdistance
-"%PYTHON%" -m pip install segmentation-models-pytorch safetensors
-"%PYTHON%" -m pip install google-genai pydantic>=2.9.0 httpx>=0.28.1
-"%PYTHON%" -m pip install omegaconf pydantic>=2.9.0 marshmallow "protobuf<6.0.0" aiohttp aiofiles aioshutil httpx>=0.28.1 requests websockets nest-asyncio uvicorn fastapi python-multipart
-"%PYTHON%" -m pip install arabic-reshaper python-bidi pyhyphen tqdm colorama rich regex networkx pandas tensorboardX cryptography python-dotenv backports.cached-property cython bitsandbytes huggingface_hub datasets peft>=0.9.0
-
-REM -- Phase 5: Rust Components --
-echo [SETUP] Installing MIT Rust components...
-"%PYTHON%" -m pip install --extra-index-url https://frederik-uni.github.io/manga-image-translator-rust/python/wheels/simple/ rusty-manga-image-translator 2>nul
+"%PYTHON%" -m pip install --force-reinstall --no-deps onnxruntime-gpu -c requirements\constraints.txt
 
 REM -- Phase 6: Database Initialization --
 echo [SETUP] Initializing database...
@@ -192,8 +180,8 @@ if "!NEED_MODELS!"=="1" (
 )
 
 REM -- Final Verification --
-echo [SETUP] Verifying installation...
-"%PYTHON%" -c "import torch; print('PyTorch OK'); import flask; print('Flask OK'); import cv2; print('OpenCV OK')"
+echo [SETUP] Verifying installation via manage_deps doctor...
+"%PYTHON%" scripts\manage_deps.py doctor
 if errorlevel 1 (
     echo [ERROR] Verification failed. Some packages are missing.
 ) else (

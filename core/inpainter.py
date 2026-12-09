@@ -54,11 +54,8 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         self._last_bubble_masks = []
         self._models_dir = MODELS_DIR
 
-    def detect_and_ocr(self, image_path: str) -> Tuple[Image.Image, List[BubbleRegion]]:
-        """
-        Main entry point: loads image, optionally upscales, runs detection,
-        runs OCR, applies post-filters, and returns (image, regions).
-        """
+    def detect_only(self, image_path: str) -> Tuple[Image.Image, List[BubbleRegion]]:
+        """Load image, optionally upscale, run detection + gap-filling + split/merge (no primary OCR)."""
         image = Image.open(image_path).convert("RGB")
         logger.info(f"[DEBUG INPAINTER] Initial image.size = {image.size}")
 
@@ -116,7 +113,6 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         # ── 1c. OCR Gap-Filling (Safety Net) ────────────────────────────────
         if self.cfg.get("enable_gap_filling", False):
             try:
-                import cv2
                 import numpy as np
                 from core.paddleocr_wrapper import run_paddle_gap_filling
 
@@ -151,15 +147,19 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         # ── 1d. Split multi-paragraph blocks & merge same-column fragments before OCR ─
         regions = self._split_tall_regions(image, regions)
         regions = self._merge_nearby_regions(regions, image=image)
+        return image, regions
 
-        # ── 2. OCR ──────────────────────────────────────────────────────────
+    def ocr_and_filter(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
+        """Run configured OCR engine on pre-detected regions and apply SFX/nuisance/text cleanup."""
+        ocr_engine = self.cfg.get("ocr_engine", "default")
         ocr_key = str(ocr_engine).lower()
-        if ocr_key == "paddle":
+        if ocr_key in ("paddle", "ppocr_v5", "ppocrv5", "paddle_v5"):
             paddle_ok = False
+            use_v5 = ocr_key != "paddle"
             try:
                 from core.paddleocr_wrapper import run_paddle_ocr_on_regions
 
-                regions = run_paddle_ocr_on_regions(image, regions, self.cfg)
+                regions = run_paddle_ocr_on_regions(image, regions, self.cfg, use_v5=use_v5)
                 paddle_ok = not regions or any(r.source_text and r.source_text.strip() for r in regions)
                 if not paddle_ok:
                     logger.warning("[PaddleOCR] Extracted no text across detected regions; falling back to EasyOCR.")
@@ -209,6 +209,31 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
             except Exception as e:
                 logger.warning(f"[Baberu OCR] Failed: {e}. Falling back to Manga-OCR.")
                 regions = self._run_manga_ocr_on_regions(image, regions)
+        elif ocr_key in ("qwen3_vl", "qwen25_vl", "qwen2.5-vl", "qwen_vl"):
+            try:
+                regions = self._run_qwen3_vl_ocr(image, regions)
+            except Exception as e:
+                logger.warning(f"[Qwen3-VL OCR] Failed ({e}); falling back to PaddleOCR.")
+                from core.paddleocr_wrapper import run_paddle_ocr_on_regions
+
+                regions = run_paddle_ocr_on_regions(image, regions, self.cfg)
+        elif ocr_key in ("hybrid_qwen3_vl", "hybrid_qwen", "ppocr_qwen3"):
+            try:
+                regions = self._run_hybrid_qwen3_vl_ocr(image, regions)
+            except Exception as e:
+                logger.warning(f"[Hybrid Qwen3-VL OCR] Failed ({e}); using PaddleOCR results.")
+                if not any(r.source_text and r.source_text.strip() for r in regions):
+                    from core.paddleocr_wrapper import run_paddle_ocr_on_regions
+
+                    regions = run_paddle_ocr_on_regions(image, regions, self.cfg)
+
+        return self.filter_and_normalize_regions(image, regions, ocr_key=ocr_key)
+
+    def filter_and_normalize_regions(
+        self, image: Image.Image, regions: List[BubbleRegion], ocr_key: str = ""
+    ) -> List[BubbleRegion]:
+        """Run fallback symbol recovery, merging, SFX/nuisance filters, and OCR text normalization."""
+        ocr_key = ocr_key or str(self.cfg.get("ocr_engine", "default")).lower()
 
         # Drop unmatched bubble-fallback candidates that produced no OCR text before symbol fallback
         regions = [
@@ -245,7 +270,9 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
 
         logger.info(f"[DEBUG INPAINTER] Final image.size = {image.size}, Number of regions = {len(regions)}")
         import re
+        from core.ocr_postprocessor import normalize_latin_ocr_text
 
+        src_lang = self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or ""
         for i, r in enumerate(regions):
             if r.source_text:
                 r.source_text = re.sub(
@@ -258,11 +285,20 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
                     r"\1\2",
                     r.source_text,
                 )
-                r.source_text = re.sub(r"\s+", " ", r.source_text).strip()
+                r.source_text = normalize_latin_ocr_text(r.source_text, source_lang=src_lang)
             logger.debug(
                 f"[DEBUG INPAINTER] Region {i}: bbox=({r.x}, {r.y}, w={r.w}, h={r.h}), max_w={image.size[0]}, max_h={image.size[1]}"
             )
 
+        return regions
+
+    def detect_and_ocr(self, image_path: str) -> Tuple[Image.Image, List[BubbleRegion]]:
+        """
+        Main entry point: loads image, optionally upscales, runs detection,
+        runs OCR, applies post-filters, and returns (image, regions).
+        """
+        image, regions = self.detect_only(image_path)
+        regions = self.ocr_and_filter(image, regions)
         return image, regions
 
     def process_page(self, image_path: str, translated_regions: List[BubbleRegion], output_path: str) -> str:
@@ -275,8 +311,38 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         logger.debug("Page saved: %s", output_path)
         return output_path
 
+    def unload_detectors(self):
+        """Free detection model VRAM before running heavy VLM OCR (e.g. Qwen2.5-VL on 4GB GPUs)."""
+        unloaded = False
+        if hasattr(self, "_koharu_layout_model") and self._koharu_layout_model is not None:
+            logger.info("[Modular] [VRAM] Unloading Koharu Layout HighRes from VRAM...")
+            del self._koharu_layout_model
+            self._koharu_layout_model = None
+            unloaded = True
+        if hasattr(self, "_ogkalu_text_model") and self._ogkalu_text_model is not None:
+            logger.info("[Modular] [VRAM] Unloading Ogkalu Stable Text model from VRAM...")
+            del self._ogkalu_text_model
+            self._ogkalu_text_model = None
+            unloaded = True
+        if hasattr(self, "_ogkalu_bubble_model") and self._ogkalu_bubble_model is not None:
+            logger.info("[Modular] [VRAM] Unloading Ogkalu Stable Bubble model from VRAM...")
+            del self._ogkalu_bubble_model
+            self._ogkalu_bubble_model = None
+            unloaded = True
+        if unloaded and torch.cuda.is_available():
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
+
     def unload_models(self):
         """Free VRAM by unloading lazy-loaded detection/OCR/inpaint models."""
+        if hasattr(self, "_qwen3_vl_model") and self._qwen3_vl_model is not None:
+            logger.info("[Modular] [VRAM] Unloading Qwen3-VL-2B (4-bit) from VRAM...")
+            del self._qwen3_vl_model
+            self._qwen3_vl_model = None
+            if hasattr(self, "_qwen3_vl_processor"):
+                del self._qwen3_vl_processor
+                self._qwen3_vl_processor = None
         if self._mocr_model:
             logger.info("[Modular] [VRAM] Unloading MangaOCR model from VRAM...")
             del self._mocr_model

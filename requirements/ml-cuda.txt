@@ -1,0 +1,16 @@
+# PyTorch CUDA 12.6 runtime + YOLO / RF-DETR detection + inpainting vision layers
+--extra-index-url https://download.pytorch.org/whl/cu126
+
+torch>=2.6.0
+torchvision>=0.21.0
+safetensors>=0.4.5
+timm>=0.9.12
+kornia>=0.7.1
+einops>=0.7.0
+accelerate>=0.25.0
+ultralytics>=8.1.0
+rfdetr==1.7.0
+segmentation-models-pytorch>=0.3.3
+open_clip_torch
+torch-summary
+tensorboardX>=2.6.2.2

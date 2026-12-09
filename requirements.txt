@@ -1,83 +1,26 @@
 # ═══════════════════════════════════════════════════════════════════════════
-#   CBZ Translator — External Requirements
+#   CBZ Translator — Modular External Requirements Entrypoint
 # ═══════════════════════════════════════════════════════════════════════════
 #
-# 1. AI MODELS (Automatically downloaded by setup.bat)
-#    - Placed in ./models/ (detection, ocr, inpainting, font, translation, upscaling, cache)
-#    - Combined size: ~5GB+
+# Dependencies are split by subsystem under ./requirements/:
+#   - requirements/core.txt         Web UI, image/CBZ I/O, font/rendering
+#   - requirements/ml-cuda.txt      PyTorch CUDA 12.6, YOLO, RF-DETR, inpainting
+#   - requirements/ocr-ppocr.txt    PP-OCRv5 (RapidOCR PyTorch GPU) + PaddleOCR 2.8.1
+#   - requirements/ocr-vlm.txt      Qwen3-VL-2B (4-bit), Hayai, Transformers/BNB
+#   - requirements/ocr-extra.txt    EasyOCR, Manga-OCR, Pororo, ONNX Runtime GPU, MIT Rust
+#   - requirements/translators.txt  Groq, Gemini, OpenAI, DeepL, CTranslate2, langdetect
+#   - requirements/constraints.txt  Shared ABI safety pins (NumPy 1.26.4, CUDA libs, etc.)
 #
-# 2. PORTABLE PYTHON (Optional)
-#    - Can be installed into ./runtime/python/ using setup.bat [Choice 2]
+# Manage or upgrade a single module safely without breaking the rest:
+#   .\runtime\python\python.exe scripts\manage_deps.py status
+#   .\runtime\python\python.exe scripts\manage_deps.py doctor
+#   .\runtime\python\python.exe scripts\manage_deps.py upgrade translators
 #
-# ═══════════════════════════════════════════════════════════════════════════
-
-Flask>=3.0.0
-Flask-CORS>=4.0.0
-PyYAML>=6.0.1
-win10toast>=0.9
-plyer>=2.1.0
-deepl>=1.16.0
-langdetect>=1.0.9
-easyocr>=1.7.1
-pillow>=10.0.0
-pillow-avif-plugin
-numpy==1.26.4
-tqdm>=4.66.1
-requests>=2.31.0
-colorama>=0.4.6
-pyclipper>=1.3.0
-shapely>=2.0.2
-freetype-py>=2.4.0
-manga-ocr>=0.1.11
-ultralytics>=8.1.0
-paddlepaddle-gpu>=2.6.1
-paddleocr==2.8.1
-openai>=1.63.0
-transformers>=4.36.0
-sentencepiece>=0.1.99
-accelerate>=0.25.0
-einops>=0.7.0
-kornia>=0.7.1
-timm>=0.9.12
-ctranslate2>=4.0.0
-onnxruntime-gpu>=1.17.0
-segmentation-models-pytorch>=0.3.3
-safetensors>=0.4.5
-pororo-ocr
-wget
-scikit-image>=0.22.0
-opencv-python>=4.8.1
-ImageHash>=4.3.1
-omegaconf>=2.3.0
-pydantic>=2.9.0
-marshmallow>=3.20.1
-protobuf<6.0.0
-aiohttp>=3.9.1
-aiofiles>=23.2.1
-aioshutil>=1.3
-httpx>=0.28.1
-websockets>=12.0
-nest-asyncio>=1.5.8
-uvicorn>=0.24.0
-fastapi>=0.104.1
-groq>=0.1.0
-google-genai>=1.0.0
-python-multipart>=0.0.6
-arabic-reshaper>=3.0.0
-python-bidi>=0.4.2
-pyhyphen>=4.0.3
-rich>=13.7.0
-regex>=2023.10.3
-networkx>=3.2.1
-pandas>=2.1.4
-tensorboardX>=2.6.2.2
-cryptography>=41.0.7
-python-dotenv>=1.0.0
-backports.cached-property>=1.0.2
-cython>=3.0.6
-bitsandbytes>=0.41.3
-huggingface_hub>=0.19.4
-datasets>=2.15.0
-peft>=0.9.0
-onnx>=1.15.0
-rfdetr==1.7.0
+# Full install (pip still resolves all layers together):
+-c requirements/constraints.txt
+-r requirements/core.txt
+-r requirements/ml-cuda.txt
+-r requirements/ocr-ppocr.txt
+-r requirements/ocr-vlm.txt
+-r requirements/ocr-extra.txt
+-r requirements/translators.txt

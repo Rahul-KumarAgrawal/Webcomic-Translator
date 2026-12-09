@@ -1,0 +1,11 @@
+# Additional / Fallback OCR & ONNX / MIT Engines (EasyOCR, Manga-OCR, Pororo, Baberu/Koharu ONNX)
+--extra-index-url https://frederik-uni.github.io/manga-image-translator-rust/python/wheels/simple/
+
+easyocr>=1.7.1
+manga-ocr>=0.1.11
+pororo-ocr
+onnxruntime-gpu>=1.17.0
+onnx>=1.15.0
+wget
+cython>=3.0.6
+rusty-manga-image-translator

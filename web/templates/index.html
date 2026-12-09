@@ -43,7 +43,10 @@
               <option value="manga-ocr" {% if cfg.get('ocr_engine','manga-ocr')=='manga-ocr' %}selected{% endif %}>🌸 Manga-OCR (JPN)</option>
               <option value="manga_ocr_ar" {% if cfg.get('ocr_engine')=='manga_ocr_ar' %}selected{% endif %}>🔬 Manga-OCR AR (JPN - Experimental)</option>
               <option value="pororo" {% if cfg.get('ocr_engine')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (KOR - Manhwa)</option>
-              <option value="paddle" {% if cfg.get('ocr_engine')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR v2.8 (JPN/CHN/KOR/ENG/FR/ES/DE)</option>
+              <option value="paddle" {% if cfg.get('ocr_engine')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR 2.8.1 (Fast GPU)</option>
+              <option value="ppocr_v5" {% if cfg.get('ocr_engine')=='ppocr_v5' %}selected{% endif %}>⚡ PP-OCRv5 (PyTorch GPU — Best Latin/Spanish)</option>
+              <option value="hybrid_qwen3_vl" {% if cfg.get('ocr_engine')=='hybrid_qwen3_vl' %}selected{% endif %}>⚡ Hybrid (PP-OCRv5 + Qwen3-VL-2B 4-bit)</option>
+              <option value="qwen3_vl" {% if cfg.get('ocr_engine')=='qwen3_vl' or cfg.get('ocr_engine')=='qwen25_vl' %}selected{% endif %}>🧠 Qwen3-VL-2B (4-bit Quantized VLM)</option>
               <option value="easyocr" {% if cfg.get('ocr_engine')=='easyocr' %}selected{% endif %}>🌐 EasyOCR (Multilingual)</option>
               <option value="none" {% if cfg.get('ocr_engine')=='none' %}selected{% endif %}>❌ None (Skip OCR)</option>
             </select>

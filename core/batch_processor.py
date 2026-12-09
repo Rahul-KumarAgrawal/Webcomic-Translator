@@ -1070,44 +1070,132 @@ def _process_pages_standard(
     page_data_list = []
 
     # ── Phase 1: OCR All Pages ───────────────────────────────────────────────
-    logger.info("━━━ Phase 1: Extracting text (det=%s, ocr=%s)...", cfg.get("detection_engine", "auto"), cfg.get("ocr_engine", "auto"))
-    for page_idx, img_path in enumerate(images):
-        page_num = page_idx + 1
-        logger.info("  OCR Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
+    ocr_engine_active = str(cfg.get("ocr_engine", "auto")).lower()
+    is_hybrid_vlm = ocr_engine_active in ("hybrid_qwen3_vl", "hybrid_qwen", "ppocr_qwen3")
+    is_pure_vlm = ocr_engine_active in ("qwen3_vl", "qwen25_vl", "qwen2.5-vl", "qwen_vl")
+    use_split_vlm_phase = is_hybrid_vlm or is_pure_vlm
+    logger.info("━━━ Phase 1: Extracting text (det=%s, ocr=%s)...", cfg.get("detection_engine", "auto"), ocr_engine_active)
+
+    if use_split_vlm_phase:
+        # Sub-phase 1a: Detect across all pages first (plus fast PP-OCRv5 in hybrid mode)
+        detected_pages = []
+        for page_idx, img_path in enumerate(images):
+            page_num = page_idx + 1
+            logger.info("  Detect Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
+            try:
+                image, raw_regions = inpainter.detect_only(img_path)
+                if is_hybrid_vlm and raw_regions:
+                    from core.paddleocr_wrapper import run_paddle_ocr_on_regions
+
+                    raw_regions = run_paddle_ocr_on_regions(image, raw_regions, cfg, use_v5=True)
+                detected_pages.append((page_idx, page_num, img_path, image, raw_regions))
+            except Exception as e:
+                logger.error("  Detection Error on page %d: %s", page_num, e)
+                detected_pages.append((page_idx, page_num, img_path, None, []))
+            if progress_callback:
+                progress_callback(page_idx + 1, total_pages * 2, text=f"Detecting Page {page_num}/{total_pages}")
+
+        inpainter.unload_detectors()
         try:
-            image, regions = inpainter.detect_and_ocr(img_path)
-            
-            # Filter non-empty and non-duplicate regions immediately
-            valid_regions_for_page = []
-            for b_idx, region in enumerate(regions):
-                # Only drop empty text if it is also free-floating (no bubble shape detected)
-                if not region.source_text.strip() and region.bubble_id == -1: 
-                    continue
-                    
-                if chunk_meta and _is_duplicate_bubble(region.y, region.source_text, page_idx, chunk_meta, seen_bubbles):
-                    continue
-                
-                region.font_cfg = font_cfg
-                valid_regions_for_page.append(region)
-                
-                if chunk_meta:
-                    global_y = _bubble_to_global_y(region.y, page_idx, chunk_meta)
-                    seen_bubbles.append((global_y, region.source_text))
+            from core.paddleocr_wrapper import unload_paddle_models
+            unload_paddle_models()
+        except ImportError:
+            pass
 
-            page_data_list.append({
-                "page_num": page_num,
-                "img_path": img_path,
-                "regions": regions, # keep all for inpainting
-                "valid_regions": valid_regions_for_page,
-                "image": image
-            })
+        # Sub-phase 1b: Run Qwen3-VL-2B globally on all regions (pure) or only hard/uncertain regions (hybrid)
+        src_lang_hint = cfg.get("source_lang_override") or cfg.get("source_lang") or ""
+        if is_hybrid_vlm:
+            vlm_items = []
+            total_regs = 0
+            hard_regs = 0
+            for _pi, _pn, _ip, im, regs in detected_pages:
+                if im is None or not regs:
+                    continue
+                total_regs += len(regs)
+                hard = [r for r in regs if inpainter.needs_vlm_ocr(im, r, source_lang=src_lang_hint)]
+                if hard:
+                    hard_regs += len(hard)
+                    vlm_items.append((im, hard))
+            logger.info("  [Hybrid OCR] Escalating %d/%d hard regions to Qwen3-VL-2B (keeping %d clean PP-OCRv5 reads).", hard_regs, total_regs, total_regs - hard_regs)
+        else:
+            vlm_items = [(im, regs) for _pi, _pn, _ip, im, regs in detected_pages if im is not None]
+
+        try:
+            if vlm_items:
+                inpainter.run_qwen_vl_batch(vlm_items)
         except Exception as e:
-            logger.error("  OCR Error on page %d: %s", page_num, e)
-            page_data_list.append({"page_num": page_num, "img_path": img_path, "regions": [], "valid_regions": [], "image": None})
+            logger.warning("  [Qwen3-VL] Global batch failed (%s); falling back to per-page OCR.", e)
 
-        if progress_callback:
-            # Scale 0-100% for Phase 1
-            progress_callback(page_idx + 1, total_pages, text=f"Scanning Page {page_num}/{total_pages}")
+        for page_idx, page_num, img_path, image, raw_regions in detected_pages:
+            logger.info("  VLM Filter Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
+            try:
+                if image is None:
+                    raise RuntimeError("Page detection failed")
+                if any(r.source_text and r.source_text.strip() for r in raw_regions) or not raw_regions:
+                    regions = inpainter.filter_and_normalize_regions(image, raw_regions)
+                else:
+                    regions = inpainter.ocr_and_filter(image, raw_regions)
+                valid_regions_for_page = []
+                for region in regions:
+                    if not region.source_text.strip() and region.bubble_id == -1:
+                        continue
+                    if chunk_meta and _is_duplicate_bubble(region.y, region.source_text, page_idx, chunk_meta, seen_bubbles):
+                        continue
+                    region.font_cfg = font_cfg
+                    valid_regions_for_page.append(region)
+                    if chunk_meta:
+                        global_y = _bubble_to_global_y(region.y, page_idx, chunk_meta)
+                        seen_bubbles.append((global_y, region.source_text))
+                page_data_list.append({
+                    "page_num": page_num,
+                    "img_path": img_path,
+                    "regions": regions,
+                    "valid_regions": valid_regions_for_page,
+                    "image": image,
+                })
+            except Exception as e:
+                logger.error("  OCR Error on page %d: %s", page_num, e)
+                page_data_list.append({"page_num": page_num, "img_path": img_path, "regions": [], "valid_regions": [], "image": None})
+            if progress_callback:
+                progress_callback(total_pages + page_idx + 1, total_pages * 2, text=f"Qwen3-VL OCR Page {page_num}/{total_pages}")
+    else:
+        for page_idx, img_path in enumerate(images):
+            page_num = page_idx + 1
+            logger.info("  OCR Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
+            try:
+                image, regions = inpainter.detect_and_ocr(img_path)
+
+                # Filter non-empty and non-duplicate regions immediately
+                valid_regions_for_page = []
+                for b_idx, region in enumerate(regions):
+                    # Only drop empty text if it is also free-floating (no bubble shape detected)
+                    if not region.source_text.strip() and region.bubble_id == -1:
+                        continue
+
+                    if chunk_meta and _is_duplicate_bubble(region.y, region.source_text, page_idx, chunk_meta, seen_bubbles):
+                        continue
+
+                    region.font_cfg = font_cfg
+                    valid_regions_for_page.append(region)
+
+                    if chunk_meta:
+                        global_y = _bubble_to_global_y(region.y, page_idx, chunk_meta)
+                        seen_bubbles.append((global_y, region.source_text))
+
+                page_data_list.append({
+                    "page_num": page_num,
+                    "img_path": img_path,
+                    "regions": regions, # keep all for inpainting
+                    "valid_regions": valid_regions_for_page,
+                    "image": image
+                })
+            except Exception as e:
+                logger.error("  OCR Error on page %d: %s", page_num, e)
+                page_data_list.append({"page_num": page_num, "img_path": img_path, "regions": [], "valid_regions": [], "image": None})
+
+            if progress_callback:
+                # Scale 0-100% for Phase 1
+                progress_callback(page_idx + 1, total_pages, text=f"Scanning Page {page_num}/{total_pages}")
 
     # Unload detection/OCR models to free VRAM for translation/inpainting
     inpainter.unload_models()

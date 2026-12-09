@@ -70,6 +70,7 @@ def main() -> None:
     _download_repo("kha-white/manga-ocr-base", OCR_DIR / "manga-ocr-base", "Manga-OCR Base (JPN)")
     _download_repo("muscgab/manga-ocr-ar-experimental", OCR_DIR / "manga-ocr-ar-experimental", "Manga-OCR AR (JPN Experimental)")
     _download_repo("ogkalu/pororo", OCR_DIR / "pororo", "Pororo OCR (KOR)")
+    _download_repo("unsloth/Qwen3-VL-2B-Instruct-bnb-4bit", OCR_DIR / "qwen3-vl-2b-4bit", "Qwen3-VL-2B-Instruct (4-bit Quantized)")
 
     # 3. Inpainting models (LaMa / PanelCleaner, Ogkalu AOT, Ogkalu Dynamic LaMa)
     print("\n--- [3/4] Inpainting Models ---")
