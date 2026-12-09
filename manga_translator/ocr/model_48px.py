@@ -25,6 +25,7 @@ from ..utils.bubble import is_ignore
 # Roformer with Xpos
 
 class Model48pxOCR(OfflineOCR):
+    _MODEL_SUB_DIR = os.path.join('ocr', 'mit-48px')
     _MODEL_MAPPING = {
         'model': {
             'url': 'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/ocr_ar_48px.ckpt',

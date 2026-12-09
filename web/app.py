@@ -300,7 +300,7 @@ class TranslationQueue:
             source_lang: str = "", target_lang: str = "eng_Latn",
             translation_engine: str = "nllb",
             ocr_engine: str = "auto",
-            detection_engine: str = "ogkalu_stable_dual",
+            detection_engine: str = "ogkalu_rtdetr",
             inpaint_engine: str = "lama",
             use_mit_pipeline: bool = False,
             use_koharu_pipeline: bool = False,
@@ -580,7 +580,7 @@ def upload():
     target_lang = request.form.get("target_lang", "eng_Latn").strip() or "eng_Latn"
     engine      = request.form.get("translation_engine", "").strip() or _load_cfg().get("translation_engine", "nllb")
     ocr_engine  = request.form.get("ocr_engine", "").strip() or _load_cfg().get("ocr_engine", "auto")
-    detection_engine = request.form.get("detection_engine", "").strip() or _load_cfg().get("detection_engine", "ogkalu_stable_dual")
+    detection_engine = request.form.get("detection_engine", "").strip() or _load_cfg().get("detection_engine", "ogkalu_rtdetr")
     inpaint_engine = request.form.get("inpaint_engine", "").strip() or _load_cfg().get("inpaint_engine", "lama")
 
     # Pipeline routing
@@ -1334,7 +1334,7 @@ def settings_save():
     cfg["use_sam_masks"] = request.form.get("use_sam_masks") == "on"
     cfg["source_lang"]   = request.form.get("source_lang", "").strip()
     cfg["target_lang"]   = request.form.get("target_lang", "eng_Latn").strip()
-    cfg["detection_engine"] = request.form.get("detection_engine", "ogkalu_stable_dual").strip()
+    cfg["detection_engine"] = request.form.get("detection_engine", "ogkalu_rtdetr").strip()
     cfg["inpaint_engine"] = request.form.get("inpaint_engine", "lama").strip()
     cfg["auto_detect_engine"] = request.form.get("auto_detect_engine", "gemini").strip()
     cfg["auto_ocr_japanese"] = request.form.get("auto_ocr_japanese", "hayai_ocr").strip()

@@ -40,26 +40,31 @@ def _download_repo(repo_id: str, dest_dir: Path, label: str = "") -> None:
 
 
 def main() -> None:
-    # 1. Detection models (Ogkalu Stable, Koharu Layout HighRes, Ogkalu Combine / MIT CTD)
+    # 1. Detection models (Ogkalu Stable, Ogkalu RT-DETR v2, Koharu Layout HighRes, Ogkalu Combine / MIT CTD)
     print("\n--- [1/4] Detection Models ---")
-    _download_file("ogkalu/comic-text-and-bubble-detector", "detector.onnx", DETECTION_DIR, "Ogkalu Combine ONNX")
+    rtdetr_dir = DETECTION_DIR / "ogkalu-rtdetr"
+    _download_file("ogkalu/comic-text-and-bubble-detector", "detector.onnx", rtdetr_dir, "Ogkalu RT-DETR v2 ONNX")
     _download_file(
-        "ogkalu/comic-text-and-bubble-detector", "detector-v4-s_int8.onnx", DETECTION_DIR, "Ogkalu Combine INT8"
+        "ogkalu/comic-text-and-bubble-detector", "detector-v4-s_int8.onnx", rtdetr_dir, "Ogkalu RT-DETR INT8"
     )
     _download_file(
         "zyddnys/manga-image-translator",
         "comictextdetector.pt.onnx",
-        DETECTION_DIR,
+        DETECTION_DIR / "ogkalu-combine",
         "MIT ComicTextDetector ONNX",
     )
 
-    _download_repo("ogkalu/comic-text-segmenter-yolov8m", DETECTION_DIR / "ogkalu-text-stable", "Ogkalu Stable Text (YOLOv8m)")
-    bubble_dir = DETECTION_DIR / "ogkalu-bubble-stable"
-    _download_repo("kitsumed/yolov8m_seg-speech-bubble", bubble_dir, "Kitsumed Bubble Seg (YOLOv8m)")
-    src_pt = bubble_dir / "model.pt"
-    dst_pt = bubble_dir / "comic-speech-bubble-detector.pt"
-    if src_pt.exists() and not dst_pt.exists():
-        shutil.copy2(src_pt, dst_pt)
+    stable_dir = DETECTION_DIR / "ogkalu-stable"
+    _download_file("ogkalu/comic-text-segmenter-yolov8m", "comic-text-segmenter.pt", stable_dir, "Ogkalu Stable Text (YOLOv8m)")
+    bubble_pt = _download_file(
+        "kitsumed/yolov8m_seg-speech-bubble", "model.pt", stable_dir, "Ogkalu Stable Bubble Seg (YOLOv8m)"
+    )
+    dst_pt = stable_dir / "comic-speech-bubble-detector.pt"
+    if bubble_pt and bubble_pt.exists():
+        if dst_pt.exists():
+            bubble_pt.unlink()
+        else:
+            bubble_pt.rename(dst_pt)
 
     _download_repo("mayocream/koharu-layout-highres", DETECTION_DIR / "koharu-layout-highres", "Koharu Layout HighRes (RF-DETR 2XL)")
 
@@ -72,18 +77,22 @@ def main() -> None:
     _download_repo("ogkalu/pororo", OCR_DIR / "pororo", "Pororo OCR (KOR)")
     _download_repo("unsloth/Qwen3-VL-2B-Instruct-bnb-4bit", OCR_DIR / "qwen3-vl-2b-4bit", "Qwen3-VL-2B-Instruct (4-bit Quantized)")
 
-    # 3. Inpainting models (LaMa / PanelCleaner, Ogkalu AOT, Ogkalu Dynamic LaMa)
+    # 3. Inpainting models (PanelCleaner, Ogkalu AOT, Ogkalu Dynamic LaMa)
     print("\n--- [3/4] Inpainting Models ---")
-    lama_pt = _download_file("fashn-ai/LaMa", "big-lama.pt", INPAINTING_DIR, "LaMa (Fashn-AI)")
-    dst_lama = INPAINTING_DIR / "mayo_panel_cleaner.pt"
-    if lama_pt and lama_pt.exists() and not dst_lama.exists():
-        os.rename(lama_pt, dst_lama)
+    pc_dir = INPAINTING_DIR / "panelcleaner"
+    lama_pt = _download_file("fashn-ai/LaMa", "big-lama.pt", pc_dir, "PanelCleaner LaMa (Fashn-AI)")
+    dst_lama = pc_dir / "mayo_panel_cleaner.pt"
+    if lama_pt and lama_pt.exists():
+        if dst_lama.exists():
+            lama_pt.unlink()
+        else:
+            lama_pt.rename(dst_lama)
 
     _download_repo("ogkalu/aot-inpainting", INPAINTING_DIR / "aot-inpainting", "Ogkalu AOT Inpainting")
     _download_file(
         "ogkalu/lama-manga-onnx-dynamic",
         "lama-manga-dynamic.onnx",
-        INPAINTING_DIR / "ogkalu",
+        INPAINTING_DIR / "ogkalu-lama",
         "Ogkalu Dynamic LaMa ONNX",
     )
 

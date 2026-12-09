@@ -60,6 +60,7 @@ def postprocess_yolo(det, conf_thresh, nms_thresh, resize_ratio, sort_func=None)
 
 
 class ComicTextDetector(OfflineDetector):
+    _MODEL_SUB_DIR = os.path.join('detection', 'ogkalu-combine')
     _MODEL_MAPPING = {
         'model-cuda': {
             'url': 'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt',

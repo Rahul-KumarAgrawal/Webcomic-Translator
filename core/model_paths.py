@@ -147,9 +147,10 @@ def translation_finetuned_dir() -> Path:
 
 
 def sam_checkpoint_path() -> Path:
-    primary = INPAINTING_DIR / "sam_vit_b_01ec64.pth"
+    primary = INPAINTING_DIR / "sam" / "sam_vit_b_01ec64.pth"
     return resolve_first_existing(
         primary,
+        INPAINTING_DIR / "sam_vit_b_01ec64.pth",
         LEGACY_MODEL_DIR / "cache" / "sam_vit_b_01ec64.pth",
         HF_CACHE_DIR / "sam_vit_b_01ec64.pth",
     )

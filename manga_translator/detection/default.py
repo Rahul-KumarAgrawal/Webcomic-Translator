@@ -25,6 +25,7 @@ def det_batch_forward_default(batch: np.ndarray, device: str):
     return db, mask
 
 class DefaultDetector(OfflineDetector):
+    _MODEL_SUB_DIR = os.path.join('detection', 'mit-default')
     _MODEL_MAPPING = {
         'model': {
             'url': 'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/detect-20241225.ckpt',

@@ -68,6 +68,7 @@ except ImportError:
 
 _paddle_ocr_instances = {}
 _ppocr_v5_instances = {}
+_ppocr_det_only = None
 
 # ── PP-OCRv5 ONNX Config ──────────────────────────────────────────────────────
 _PPOCR_V5_REC_MAP = {
@@ -440,6 +441,153 @@ class PPOCRv5OnnxEngine(_PPOCRv5BaseEngine):
         return self.rec_sess.run(None, {self.rec_input_name: tensor})[0]
 
 
+class _PPOCRv5DetOnlyTorch(_PPOCRv5BaseEngine):
+    """Lightweight PyTorch GPU DBNet line detector (no recognition weights loaded)."""
+
+    def __init__(self, det_path: Path):
+        import rapidocr
+        import torch
+        from omegaconf import OmegaConf
+        from rapidocr.inference_engine.pytorch.networks.architectures.base_model import BaseModel
+
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        ac_path = Path(rapidocr.__file__).parent / "inference_engine" / "pytorch" / "networks" / "arch_config.yaml"
+        ac = OmegaConf.load(ac_path)
+        det_cfg = OmegaConf.create(OmegaConf.to_container(ac["ch_PP-OCRv5_det_mobile"]))
+        self.det_model = BaseModel(det_cfg)
+        self.det_model.load_state_dict(torch.load(det_path, map_location="cpu", weights_only=True))
+        self.det_model.to(self.device).eval()
+        self.vocab = []
+
+    def _run_det_tensor(self, x: np.ndarray) -> np.ndarray:
+        import torch
+
+        with torch.inference_mode():
+            t = torch.from_numpy(x).to(self.device, non_blocking=True)
+            out = self.det_model(t)
+            return out.detach().cpu().numpy()
+
+
+class _PPOCRv5DetOnlyOnnx(_PPOCRv5BaseEngine):
+    """Lightweight CPU ONNX DBNet line detector (no recognition weights loaded)."""
+
+    def __init__(self, det_path: Path):
+        import onnxruntime as ort
+
+        sess_opts = ort.SessionOptions()
+        sess_opts.log_severity_level = 3
+        self.det_sess = ort.InferenceSession(str(det_path), sess_opts, providers=["CPUExecutionProvider"])
+        self.det_input_name = self.det_sess.get_inputs()[0].name
+        self.vocab = []
+
+    def _run_det_tensor(self, x: np.ndarray) -> np.ndarray:
+        return self.det_sess.run(None, {self.det_input_name: x})[0]
+
+
+def get_ppocr_det_only() -> Optional[_PPOCRv5BaseEngine]:
+    """Return a cached DBNet line detector, reusing any loaded PP-OCRv5 instance first."""
+    global _ppocr_det_only
+    for inst in _ppocr_v5_instances.values():
+        if inst is not None:
+            return inst
+    if _ppocr_det_only is not None:
+        return _ppocr_det_only
+
+    torch_det = ocr_path("ppocr-v5-torch") / "ch_PP-OCRv5_det_mobile.pth"
+    if torch_det.exists():
+        try:
+            logger.info("[VRAM] Loading PP-OCRv5 DBNet line detector (PyTorch GPU)...")
+            _ppocr_det_only = _PPOCRv5DetOnlyTorch(torch_det)
+            return _ppocr_det_only
+        except Exception as e:
+            logger.warning(f"Failed to load PP-OCRv5 det-only PyTorch ({e}); trying ONNX.")
+
+    onnx_det = ocr_path("ppocr-v5-onnx") / "ch_PP-OCRv5_mobile_det.onnx"
+    if onnx_det.exists():
+        try:
+            logger.info("[CPU] Loading PP-OCRv5 DBNet line detector (ONNX)...")
+            _ppocr_det_only = _PPOCRv5DetOnlyOnnx(onnx_det)
+            return _ppocr_det_only
+        except Exception as e:
+            logger.warning(f"Failed to load PP-OCRv5 det-only ONNX ({e}).")
+    return None
+
+
+def detect_text_lines_dbnet(image: Image.Image, cfg: Optional[dict] = None) -> List[Tuple[int, int, int, int]]:
+    """
+    Detect axis-aligned text line boxes (x1, y1, x2, y2) across *image* using DBNet
+    without running text recognition (tiling tall webtoon strips to preserve small text).
+    """
+    det_engine = get_ppocr_det_only()
+    img_w, img_h = image.size
+    if img_w < 8 or img_h < 8:
+        return []
+
+    if img_h > img_w * 1.8:
+        tile_h = max(640, int(img_w * 1.5))
+        stride = max(400, int(tile_h * 0.75))
+        y_offsets = list(range(0, max(1, img_h - tile_h + 1), stride))
+        if y_offsets[-1] + tile_h < img_h:
+            y_offsets.append(max(0, img_h - tile_h))
+    else:
+        tile_h = img_h
+        y_offsets = [0]
+
+    raw_boxes: List[Tuple[int, int, int, int]] = []
+    paddle_fallback = None
+    if det_engine is None:
+        try:
+            source_lang_hint = (cfg.get("source_lang_override") or cfg.get("source_lang")) if cfg else ""
+            paddle_fallback = get_paddle_ocr(map_lang_to_paddle(source_lang_hint))
+        except Exception:
+            return []
+
+    for y_off in y_offsets:
+        tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
+        tile_bgr = np.array(tile.convert("RGB"))[:, :, ::-1].copy()
+
+        tile_rects: List[Tuple[int, int, int, int]] = []
+        if det_engine is not None:
+            for b in det_engine.detect_boxes(tile_bgr, limit_side_len=1600):
+                x1 = max(0, int(round(float(b[:, 0].min()))))
+                y1 = max(0, int(round(float(b[:, 1].min())))) + y_off
+                x2 = min(img_w, int(round(float(b[:, 0].max()))))
+                y2 = min(img_h, int(round(float(b[:, 1].max())))) + y_off
+                if x2 > x1 and y2 > y1:
+                    tile_rects.append((x1, y1, x2, y2))
+        elif paddle_fallback is not None:
+            dt_boxes, _ = paddle_fallback.text_detector(tile_bgr)
+            if dt_boxes is not None:
+                for b in dt_boxes:
+                    pts = np.asarray(b)
+                    x1 = max(0, int(round(float(pts[:, 0].min()))))
+                    y1 = max(0, int(round(float(pts[:, 1].min())))) + y_off
+                    x2 = min(img_w, int(round(float(pts[:, 0].max()))))
+                    y2 = min(img_h, int(round(float(pts[:, 1].max())))) + y_off
+                    if x2 > x1 and y2 > y1:
+                        tile_rects.append((x1, y1, x2, y2))
+
+        for rect in tile_rects:
+            ra = max(1, (rect[2] - rect[0]) * (rect[3] - rect[1]))
+            dup = False
+            for idx, ex in enumerate(raw_boxes):
+                ix1, iy1 = max(rect[0], ex[0]), max(rect[1], ex[1])
+                ix2, iy2 = min(rect[2], ex[2]), min(rect[3], ex[3])
+                inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                if inter <= 0:
+                    continue
+                ea = max(1, (ex[2] - ex[0]) * (ex[3] - ex[1]))
+                if inter > 0.65 * min(ra, ea):
+                    if ra > ea:
+                        raw_boxes[idx] = rect
+                    dup = True
+                    break
+            if not dup:
+                raw_boxes.append(rect)
+
+    return raw_boxes
+
+
 def get_ppocr_v5(lang: str = "latin") -> Optional[_PPOCRv5BaseEngine]:
     """Lazy-load PP-OCRv5 engine (PyTorch CUDA GPU preferred, ONNX CPU fallback)."""
     global _ppocr_v5_instances
@@ -512,9 +660,14 @@ def get_paddle_ocr(lang: str = "japan"):
 
 def unload_paddle_models():
     """Explicitly delete PaddleOCR and PP-OCRv5 instances to free VRAM."""
-    global _paddle_ocr_instances, _ppocr_v5_instances
-    had_torch_v5 = any(isinstance(v, PPOCRv5TorchEngine) for v in _ppocr_v5_instances.values())
+    global _paddle_ocr_instances, _ppocr_v5_instances, _ppocr_det_only
+    had_torch_v5 = any(isinstance(v, PPOCRv5TorchEngine) for v in _ppocr_v5_instances.values()) or isinstance(
+        _ppocr_det_only, _PPOCRv5DetOnlyTorch
+    )
     unloaded = False
+    if _ppocr_det_only is not None:
+        _ppocr_det_only = None
+        unloaded = True
     if _ppocr_v5_instances:
         logger.info(f"[VRAM] Unloading {len(_ppocr_v5_instances)} PP-OCRv5 instances...")
         _ppocr_v5_instances.clear()

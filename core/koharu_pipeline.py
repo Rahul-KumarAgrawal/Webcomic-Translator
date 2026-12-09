@@ -42,8 +42,8 @@ class KoharuPipeline:
         logger.info("[Koharu] Initialising models from %s...", self.models_dir)
         try:
             from ultralytics import YOLO
-            self.detector_text = YOLO(str(detection_path("comic-text-segmenter.pt")))
-            self.detector_bubble = YOLO(str(detection_path("comic-speech-bubble-detector.pt")))
+            self.detector_text = YOLO(str(detection_path("ogkalu-stable", "comic-text-segmenter.pt")))
+            self.detector_bubble = YOLO(str(detection_path("ogkalu-stable", "comic-speech-bubble-detector.pt")))
             logger.info("[Koharu] YOLO Detectors loaded.")
         except ImportError:
             logger.warning("[Koharu] 'ultralytics' not installed. Text detection will be limited.")

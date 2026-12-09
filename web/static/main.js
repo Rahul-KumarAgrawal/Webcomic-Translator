@@ -316,7 +316,7 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
   const ocrEngineSel = document.getElementById("ocr-engine-select");
   const ocrEngine = ocrEngineSel ? ocrEngineSel.value : "auto";
   const detEngineSel = document.getElementById("detection-engine-select");
-  const detEngine = detEngineSel ? detEngineSel.value : "ogkalu_stable_dual";
+  const detEngine = detEngineSel ? detEngineSel.value : "ogkalu_rtdetr";
 
   // Manhwa chunking
   const chunkToggle = document.getElementById("chunk-enable-toggle");

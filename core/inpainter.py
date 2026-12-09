@@ -103,8 +103,12 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
             regions = self._run_ogkalu_combine_detect(image)
         elif det_key == "koharu_layout":
             regions = self._run_koharu_layout_detect(image)
-        else:
+        elif det_key == "ogkalu_stable_dual":
             regions = self._run_ogkalu_stable_dual_detect(image)
+        else:
+            regions = self._run_ogkalu_rtdetr_detect(image)
+
+        regions = self._resegment_horizontal_prose(image, regions)
 
         in_bubble = sum(1 for r in regions if r.bubble_id != -1)
         free_float = sum(1 for r in regions if r.bubble_id == -1)
@@ -329,6 +333,11 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
             del self._ogkalu_bubble_model
             self._ogkalu_bubble_model = None
             unloaded = True
+        if hasattr(self, "_ogkalu_rtdetr_sess") and self._ogkalu_rtdetr_sess is not None:
+            logger.info("[Modular] [VRAM] Unloading Ogkalu RT-DETR v2 session...")
+            del self._ogkalu_rtdetr_sess
+            self._ogkalu_rtdetr_sess = None
+            unloaded = True
         if unloaded and torch.cuda.is_available():
             import gc
             gc.collect()
@@ -397,6 +406,10 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
             logger.info("[Modular] [VRAM] Unloading Ogkalu Stable Bubble model from VRAM...")
             del self._ogkalu_bubble_model
             self._ogkalu_bubble_model = None
+        if hasattr(self, "_ogkalu_rtdetr_sess") and self._ogkalu_rtdetr_sess is not None:
+            logger.info("[Modular] [VRAM] Unloading Ogkalu RT-DETR v2 session...")
+            del self._ogkalu_rtdetr_sess
+            self._ogkalu_rtdetr_sess = None
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

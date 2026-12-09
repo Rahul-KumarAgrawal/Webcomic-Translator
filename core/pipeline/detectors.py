@@ -2,6 +2,7 @@
 
 import logging
 import re
+from pathlib import Path
 from typing import List
 
 import numpy as np
@@ -21,6 +22,246 @@ class DetectorMixin:
         """Use the Ogkalu Combine ONNX detector (CTD engine)."""
         logger.info("[Modular] Using Ogkalu Combine ONNX detector...")
         return self._run_mit_detect("", image, force_det="ctd")
+
+    @staticmethod
+    def _ensure_onnx_cuda_dlls() -> None:
+        """Ensure pip-installed NVIDIA CUDA/cuDNN DLL folders are visible to ONNX Runtime."""
+        import os
+        import site
+
+        if getattr(DetectorMixin, "_onnx_cuda_dlls_ready", False):
+            return
+        for s_path in site.getsitepackages():
+            nvidia_dir = os.path.join(s_path, "nvidia")
+            if not os.path.exists(nvidia_dir):
+                continue
+            for sub in os.listdir(nvidia_dir):
+                bin_path = os.path.join(nvidia_dir, sub, "bin")
+                if os.path.exists(bin_path):
+                    if hasattr(os, "add_dll_directory"):
+                        try:
+                            os.add_dll_directory(bin_path)
+                        except Exception:
+                            pass
+                    if bin_path not in os.environ.get("PATH", ""):
+                        os.environ["PATH"] = bin_path + os.pathsep + os.environ.get("PATH", "")
+        DetectorMixin._onnx_cuda_dlls_ready = True
+
+    @staticmethod
+    def _extract_rtdetr_bubble_poly(img_np: np.ndarray, bx1: int, by1: int, bx2: int, by2: int):
+        """Extract the uniform speech-bubble interior polygon inside a bubble bounding box."""
+        import cv2
+
+        patch = img_np[by1:by2, bx1:bx2]
+        bh, bw = patch.shape[:2]
+        if bw < 12 or bh < 12:
+            return None
+
+        cy1, cy2 = int(bh * 0.2), max(int(bh * 0.2) + 1, int(bh * 0.8))
+        cx1, cx2 = int(bw * 0.2), max(int(bw * 0.2) + 1, int(bw * 0.8))
+        core = patch[cy1:cy2, cx1:cx2]
+        bg = np.median(core.reshape(-1, 3), axis=0)
+        diff = np.max(np.abs(patch.astype(np.int16) - bg.astype(np.int16)), axis=2)
+
+        mask = (diff <= 32).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+
+        n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        if n_lbl <= 1:
+            return None
+
+        center_lbl = lbls[bh // 2, bw // 2]
+        best_l = int(center_lbl) if center_lbl > 0 else int(1 + np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        if int(stats[best_l, cv2.CC_STAT_AREA]) < 0.25 * bw * bh:
+            return None
+
+        comp = (lbls == best_l).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return None
+        cnt = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(cnt) < 0.25 * bw * bh:
+            return None
+
+        eps = max(1.5, min(bw, bh) * 0.015)
+        approx = cv2.approxPolyDP(cnt, eps, True).reshape(-1, 2)
+        if len(approx) < 3:
+            return None
+        approx[:, 0] += bx1
+        approx[:, 1] += by1
+        return approx
+
+    def _run_ogkalu_rtdetr_detect(self, image: Image.Image) -> List[BubbleRegion]:
+        """Ogkalu Comic Text & Bubble Detector (RT-DETR v2 ONNX: bubble / text_bubble / text_free)."""
+        logger.info("[Modular] Running Ogkalu RT-DETR v2 (Comic Text & Bubble Detector)...")
+        model_path = detection_path("ogkalu-rtdetr", "detector.onnx")
+        if not model_path.exists():
+            alt_path = detection_path("ogkalu-rtdetr", "detector-v4-s_int8.onnx")
+            if alt_path.exists():
+                model_path = alt_path
+            else:
+                try:
+                    from huggingface_hub import hf_hub_download
+
+                    logger.info("[Ogkalu RT-DETR] Downloading detector.onnx from HuggingFace...")
+                    downloaded = hf_hub_download(
+                        repo_id="ogkalu/comic-text-and-bubble-detector",
+                        filename="detector.onnx",
+                        local_dir=str(detection_path("ogkalu-rtdetr")),
+                    )
+                    model_path = Path(downloaded)
+                except Exception as e:
+                    logger.warning("[Ogkalu RT-DETR] Model missing and auto-download failed (%s). Falling back to MIT.", e)
+                    return self._run_mit_detect("", image)
+
+        use_cuda = str(self.device).startswith("cuda") and torch.cuda.is_available()
+        if not hasattr(self, "_ogkalu_rtdetr_sess") or self._ogkalu_rtdetr_sess is None:
+            if use_cuda:
+                self._ensure_onnx_cuda_dlls()
+            import onnxruntime as ort
+
+            so = ort.SessionOptions()
+            so.log_severity_level = 3
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_cuda else ["CPUExecutionProvider"]
+            try:
+                sess = ort.InferenceSession(str(model_path), sess_options=so, providers=providers)
+            except Exception:
+                sess = ort.InferenceSession(str(model_path), sess_options=so, providers=["CPUExecutionProvider"])
+            self._ogkalu_rtdetr_sess = sess
+            logger.info("[Modular] [VRAM] Loaded Ogkalu RT-DETR (%s) providers=%s", model_path.name, sess.get_providers())
+
+        sess = self._ogkalu_rtdetr_sess
+        img_rgb = image if image.mode == "RGB" else image.convert("RGB")
+        img_w, img_h = img_rgb.size
+        img_np = np.asarray(img_rgb)
+
+        user_conf = float(self.cfg.get("detection_confidence", 0.30))
+        text_bubble_thresh = max(0.28, user_conf)
+        text_free_thresh = max(0.35, user_conf)
+        bubble_thresh = max(0.40, user_conf)
+        min_thresh = min(text_bubble_thresh, text_free_thresh, bubble_thresh)
+
+        if img_h > img_w * 1.8:
+            tile_h = max(640, int(img_w * 1.5))
+            stride = max(400, int(tile_h * 0.75))
+            y_offsets = list(range(0, max(1, img_h - tile_h + 1), stride))
+            if y_offsets[-1] + tile_h < img_h:
+                y_offsets.append(max(0, img_h - tile_h))
+        else:
+            tile_h = img_h
+            y_offsets = [0]
+
+        cand_bubbles = []  # (score, (bx1, by1, bx2, by2))
+        cand_texts = []    # (score, cid, (x1, y1, x2, y2))
+        ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+
+        for y_off in y_offsets:
+            tile = img_rgb if (y_off == 0 and tile_h == img_h) else img_rgb.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
+            tw_orig, th_orig = tile.size
+            resized = tile.resize((640, 640), Image.Resampling.BILINEAR)
+            arr = np.asarray(resized, dtype=np.float32) * (1.0 / 255.0)
+            inp = np.ascontiguousarray(np.transpose(arr, (2, 0, 1))[None, ...])
+            orig_sizes = np.array([[tw_orig, th_orig]], dtype=np.int64)
+
+            labels_out, boxes_out, scores_out = sess.run(
+                ["labels", "boxes", "scores"],
+                {"images": inp, "orig_target_sizes": orig_sizes},
+            )
+            for lbl, box, sc in zip(labels_out[0], boxes_out[0], scores_out[0]):
+                score = float(sc)
+                if score < min_thresh:
+                    continue
+                cid = int(lbl)
+                x1 = max(0, min(img_w - 1, int(round(float(box[0])))))
+                y1 = max(0, min(img_h - 1, int(round(float(box[1]) + y_off))))
+                x2 = max(x1 + 1, min(img_w, int(round(float(box[2])))))
+                y2 = max(y1 + 1, min(img_h, int(round(float(box[3]) + y_off))))
+                if (x2 - x1) < 6 or (y2 - y1) < 6:
+                    continue
+
+                if cid == 0 and score >= bubble_thresh:
+                    bw, bh = x2 - x1, y2 - y1
+                    if (bw * bh > 0.22 * img_w * ref_h) or (bw > 0.55 * img_w and bh > 0.38 * ref_h):
+                        continue
+                    cand_bubbles.append((score, (x1, y1, x2, y2)))
+                elif cid == 1 and score >= text_bubble_thresh:
+                    cand_texts.append((score, cid, (x1, y1, x2, y2)))
+                elif cid == 2 and score >= text_free_thresh:
+                    cand_texts.append((score, cid, (x1, y1, x2, y2)))
+
+        # Deduplicate bubbles across overlapping tiles / queries (highest confidence first)
+        cand_bubbles.sort(key=lambda item: item[0], reverse=True)
+        kept_bubble_boxes = []
+        all_bubbles = []
+        bubble_box_fallback = []
+        for _score, bb in cand_bubbles:
+            if any(self._box_iou(bb, eb) > 0.55 for eb in kept_bubble_boxes):
+                continue
+            kept_bubble_boxes.append(bb)
+            poly = self._extract_rtdetr_bubble_poly(img_np, *bb)
+            if poly is not None:
+                all_bubbles.append(poly)
+            bubble_box_fallback.append((len(all_bubbles) - 1 if poly is not None else -1, bb, poly))
+
+        self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
+
+        # Deduplicate text candidates across tiles while preventing giant enclosing wrappers from swallowing 2+ bubbles
+        cand_texts.sort(key=lambda item: (item[0], 1 if item[1] == 1 else 0), reverse=True)
+        kept_texts = []
+        for score, cid, tb in cand_texts:
+            tx1, ty1, tx2, ty2 = tb
+            tb_area = max(1, (tx2 - tx1) * (ty2 - ty1))
+            # Check if tb is a mega-wrapper covering 2+ higher/similar-confidence separate regions
+            covered = sum(
+                1
+                for _s, _c, eb in cand_texts
+                if eb != tb
+                and (eb[2] - eb[0]) * (eb[3] - eb[1]) < 0.75 * tb_area
+                and max(0, min(tx2, eb[2]) - max(tx1, eb[0])) * max(0, min(ty2, eb[3]) - max(ty1, eb[1]))
+                > 0.75 * max(1, (eb[2] - eb[0]) * (eb[3] - eb[1]))
+            )
+            if covered >= 2 and (tx2 - tx1) < 0.35 * img_w:
+                continue
+
+            dup = False
+            for _ks, _kc, eb in kept_texts:
+                iou = self._box_iou(tb, eb)
+                inter = max(0, min(tx2, eb[2]) - max(tx1, eb[0])) * max(0, min(ty2, eb[3]) - max(ty1, eb[1]))
+                eb_area = max(1, (eb[2] - eb[0]) * (eb[3] - eb[1]))
+                if iou > 0.55 or inter > 0.75 * min(tb_area, eb_area):
+                    dup = True
+                    break
+            if not dup:
+                kept_texts.append((score, cid, tb))
+
+        regions: List[BubbleRegion] = []
+        for _score, cid, (x1, y1, x2, y2) in kept_texts:
+            bubble_id, this_mask_pts = self._match_bubble_for_box(x1, y1, x2, y2, all_bubbles)
+            if bubble_id == -1 and cid == 1:
+                cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+                best_area = float("inf")
+                for b_idx, (poly_idx, bb, poly) in enumerate(bubble_box_fallback):
+                    if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3]:
+                        area = max(1, (bb[2] - bb[0]) * (bb[3] - bb[1]))
+                        if area < best_area:
+                            best_area = area
+                            bubble_id = poly_idx if poly_idx != -1 else b_idx
+                            this_mask_pts = poly.astype(int).tolist() if poly is not None else None
+
+            regions.append(
+                BubbleRegion(
+                    x=x1,
+                    y=y1,
+                    w=x2 - x1,
+                    h=y2 - y1,
+                    source_text="",
+                    bubble_id=bubble_id,
+                    mask_pts=this_mask_pts,
+                )
+            )
+
+        return regions
 
     @staticmethod
     def _box_iou(a, b) -> float:
@@ -75,16 +316,14 @@ class DetectorMixin:
         from ultralytics import YOLO
         import cv2
 
-        text_dir = detection_path("ogkalu-text-stable")
-        bubble_dir = detection_path("ogkalu-bubble-stable")
+        stable_dir = detection_path("ogkalu-stable")
+        text_path = stable_dir / "comic-text-segmenter.pt"
+        bubble_path = stable_dir / "comic-speech-bubble-detector.pt"
 
-        text_path = next(text_dir.glob("*.pt"), None) if text_dir.exists() else None
-        bubble_path = next(bubble_dir.glob("*.pt"), None) if bubble_dir.exists() else None
-
-        if not text_path or not bubble_path:
+        if not text_path.exists() or not bubble_path.exists():
             print("\n" + "!" * 60)
             print("⚠️  WARNING: Ogkalu Stable Dual models missing! Falling back to MIT Mayo...")
-            print(f"Checked: {text_dir} and {bubble_dir}")
+            print(f"Checked: {stable_dir}")
             print("Please run: .\\runtime\\python\\python.exe scripts/download_new_models.py")
             print("!" * 60 + "\n")
             return self._run_mit_detect("", image)
@@ -195,6 +434,7 @@ class DetectorMixin:
                 except Exception as e:
                     logger.error(f"[Ogkalu Stable Dual] Bubble inference failed: {e}")
                     bubble_res = []
+                ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
                 if bubble_res:
                     for r in bubble_res:
                         if r.masks:
@@ -209,6 +449,10 @@ class DetectorMixin:
                                     float(shifted[:, 0].max()),
                                     float(shifted[:, 1].max()),
                                 )
+                                bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+                                # Reject impossible page-sized false bubble masks on borderless prose/afterword pages
+                                if (bw * bh > 0.22 * img_w * ref_h) or (bw > 0.55 * img_w and bh > 0.38 * ref_h):
+                                    continue
                                 if not any(self._box_iou(bb, eb) > 0.6 for eb in bubble_bboxes):
                                     all_bubbles.append(shifted)
                                     bubble_bboxes.append(bb)
@@ -293,11 +537,15 @@ class DetectorMixin:
     def _run_koharu_layout_detect(self, image: Image.Image) -> List[BubbleRegion]:
         """
         Koharu Layout HighRes (mayocream/koharu-layout-highres):
-        RF-DETR Seg 2XL at 1920px predicting 4 classes:
+        RF-DETR Seg 2XL predicting 4 classes:
           0=text, 1=onomatopoeia, 2=bubble, 3=panel (Japanese manga trained).
+        Optimized direct GPU inference with aspect-preserving resolution and filtered
+        native-resolution mask contour extraction.
         """
         import json
         import cv2
+        import torch.nn.functional as F
+        from rfdetr.utilities import box_ops
 
         model_dir = detection_path("koharu-layout-highres")
         weights_path = model_dir / "model.safetensors"
@@ -307,6 +555,7 @@ class DetectorMixin:
             logger.warning("[Koharu Layout] model.safetensors missing at %s. Falling back to MIT.", weights_path)
             return self._run_mit_detect("", image)
 
+        is_cuda = str(self.device).startswith("cuda")
         if not hasattr(self, "_koharu_layout_model") or self._koharu_layout_model is None:
             from safetensors.torch import load_file
             from rfdetr import RFDETRSeg2XLarge
@@ -339,13 +588,18 @@ class DetectorMixin:
                     rf.model.model.export()
                 except Exception:
                     pass
-            is_cuda = str(self.device).startswith("cuda")
+            rf.model.model = rf.model.model.to(self.device)
+            rf.model.device = torch.device(self.device)
             if is_cuda:
                 torch.backends.cudnn.benchmark = True
                 rf.model.model = rf.model.model.half()
             rf._has_warned_about_not_being_optimized_for_inference = True
             self._koharu_layout_model = rf
             self._koharu_layout_rec = layout_cfg.get("recommended_thresholds", {})
+
+            norm_dtype = torch.float16 if is_cuda else torch.float32
+            self._koharu_mean = torch.tensor([0.485, 0.456, 0.406], device=self.device, dtype=norm_dtype).view(1, 3, 1, 1)
+            self._koharu_std = torch.tensor([0.229, 0.224, 0.225], device=self.device, dtype=norm_dtype).view(1, 3, 1, 1)
 
         rf = self._koharu_layout_model
         rec = getattr(self, "_koharu_layout_rec", {})
@@ -360,34 +614,33 @@ class DetectorMixin:
         ps = int(getattr(rf.model_config, "patch_size", 12))
         nw = int(getattr(rf.model_config, "num_windows", 2))
         block_size = max(24, ps * nw)
-        max_res = int(getattr(rf.model, "resolution", 1920))
-        # Match native page resolution (clamped to [1152, max_res]) so ~1000px pages aren't
-        # needlessly upscaled 2-3x to 1920x1920 while ultra-hi-res spreads keep full detail.
-        target_res = min(max_res, max(1152, ((max(img_w, img_h) + block_size - 1) // block_size) * block_size))
-        pred_shape = (target_res, target_res)
+        max_side_cap = min(
+            int(getattr(rf.model, "resolution", 1920)),
+            max(720, int(self.cfg.get("koharu_resolution", 1152))),
+        )
+        num_select = int(getattr(rf.model.args, "num_select", 160))
 
-        if str(self.device).startswith("cuda"):
-            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
-                detections = rf.predict(img_rgb, threshold=min_thresh, shape=pred_shape, include_source_image=False)
+        # Tile very tall webtoon strips so width isn't downscaled below readable detail
+        if img_h > img_w * 1.8:
+            tile_h = max(640, int(img_w * 1.5))
+            stride = max(400, int(tile_h * 0.75))
+            y_offsets = list(range(0, max(1, img_h - tile_h + 1), stride))
+            if y_offsets[-1] + tile_h < img_h:
+                y_offsets.append(max(0, img_h - tile_h))
         else:
-            with torch.inference_mode():
-                detections = rf.predict(img_rgb, threshold=min_thresh, shape=pred_shape, include_source_image=False)
-        if detections is None or len(detections) == 0:
-            return []
+            tile_h = img_h
+            y_offsets = [0]
 
-        xyxy = detections.xyxy
-        confs = detections.confidence
-        class_ids = detections.class_id
-        masks = detections.mask
-
-        def _mask2d_to_poly(mask_2d, box):
+        def _mask2d_to_poly(mask_2d, box, tile_w, tile_hh, y_off):
             if mask_2d is None:
                 return None
             mh, mw = mask_2d.shape[:2]
-            rx1 = max(0, int(box[0]) - 2)
-            ry1 = max(0, int(box[1]) - 2)
-            rx2 = min(mw, int(box[2]) + 3)
-            ry2 = min(mh, int(box[3]) + 3)
+            sx = mw / float(max(1, tile_w))
+            sy = mh / float(max(1, tile_hh))
+            rx1 = max(0, int(np.floor(box[0] * sx)) - 1)
+            ry1 = max(0, int(np.floor((box[1] - y_off) * sy)) - 1)
+            rx2 = min(mw, int(np.ceil(box[2] * sx)) + 2)
+            ry2 = min(mh, int(np.ceil((box[3] - y_off) * sy)) + 2)
             if rx2 <= rx1 or ry2 <= ry1:
                 return None
             roi = mask_2d[ry1:ry2, rx1:rx2].astype(np.uint8)
@@ -397,48 +650,10 @@ class DetectorMixin:
             largest = max(contours, key=cv2.contourArea)
             if len(largest) <= 2:
                 return None
-            pts = largest.reshape(-1, 2).astype(int)
-            pts[:, 0] += rx1
-            pts[:, 1] += ry1
-            return pts.tolist()
-
-        bubbles = []
-        for i in range(len(xyxy)):
-            if int(class_ids[i]) == 2 and float(confs[i]) >= bubble_thresh:
-                mask_2d = masks[i] if masks is not None else None
-                bubbles.append((mask_2d, _mask2d_to_poly(mask_2d, xyxy[i]), xyxy[i]))
-        self._last_bubble_masks = [bpts for _, bpts, _ in bubbles if bpts is not None]
-
-        text_candidates = []
-        sfx_candidates = []
-        for i in range(len(xyxy)):
-            cid = int(class_ids[i])
-            if cid not in (0, 1):
-                continue
-            score = float(confs[i])
-            box = xyxy[i]
-            if cid == 0 and score >= text_thresh:
-                t_poly = _mask2d_to_poly(masks[i], box) if masks is not None else None
-                if t_poly is not None:
-                    arr = np.asarray(t_poly)
-                    bw_box = max(1.0, float(box[2] - box[0]))
-                    bh_box = max(1.0, float(box[3] - box[1]))
-                    tw = float(arr[:, 0].max() - arr[:, 0].min())
-                    th = float(arr[:, 1].max() - arr[:, 1].min())
-                    if tw < 0.65 * bw_box or th < 0.75 * bh_box:
-                        t_poly = None
-                text_candidates.append((box, score, 0, t_poly))
-            elif cid == 1 and score >= sfx_thresh:
-                t_poly = _mask2d_to_poly(masks[i], box) if masks is not None else None
-                if t_poly is not None:
-                    arr = np.asarray(t_poly)
-                    bw_box = max(1.0, float(box[2] - box[0]))
-                    bh_box = max(1.0, float(box[3] - box[1]))
-                    tw = float(arr[:, 0].max() - arr[:, 0].min())
-                    th = float(arr[:, 1].max() - arr[:, 1].min())
-                    if tw < 0.65 * bw_box or th < 0.75 * bh_box:
-                        t_poly = None
-                sfx_candidates.append((box, score, 1, t_poly))
+            pts_f = largest.reshape(-1, 2).astype(np.float32)
+            pts_f[:, 0] = np.clip((pts_f[:, 0] + rx1) / sx, 0, img_w - 1)
+            pts_f[:, 1] = np.clip((pts_f[:, 1] + ry1) / sy + y_off, 0, img_h - 1)
+            return np.round(pts_f).astype(int).tolist()
 
         def _iou(a, b):
             ix1 = max(a[0], b[0])
@@ -452,12 +667,101 @@ class DetectorMixin:
             area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
             return inter / (area_a + area_b - inter)
 
+        bubbles = []
+        bubble_bboxes = []
+        text_candidates = []
+        sfx_candidates = []
+        ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+        norm_dtype = torch.float16 if is_cuda else torch.float32
+        mean_t = getattr(self, "_koharu_mean", None)
+        std_t = getattr(self, "_koharu_std", None)
+
+        for y_off in y_offsets:
+            tile = img_rgb if (y_off == 0 and tile_h == img_h) else img_rgb.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
+            tw_orig, th_orig = tile.size
+            scale = max_side_cap / float(max(tw_orig, th_orig))
+            th = min(max_side_cap, max(block_size, ((int(round(th_orig * scale)) + block_size - 1) // block_size) * block_size))
+            tw = min(max_side_cap, max(block_size, ((int(round(tw_orig * scale)) + block_size - 1) // block_size) * block_size))
+
+            arr = np.array(tile, dtype=np.uint8, copy=True)
+            t_in = torch.from_numpy(arr).to(self.device, non_blocking=is_cuda).permute(2, 0, 1).unsqueeze(0).to(norm_dtype) / 255.0
+            if th != th_orig or tw != tw_orig:
+                t_in = F.interpolate(t_in, size=(th, tw), mode="bilinear", align_corners=False)
+            if mean_t is not None and std_t is not None:
+                t_in = (t_in - mean_t) / std_t
+
+            ctx_mgr = torch.autocast("cuda", dtype=torch.float16) if is_cuda else torch.inference_mode()
+            with torch.inference_mode(), ctx_mgr:
+                out = rf.model.model(t_in)
+                if isinstance(out, tuple):
+                    out_bbox, out_logits = out[0], out[1]
+                    out_masks = out[2] if len(out) > 2 else None
+                else:
+                    out_bbox, out_logits = out["pred_boxes"], out["pred_logits"]
+                    out_masks = out.get("pred_masks")
+
+                prob = out_logits.sigmoid()
+                topk_vals, topk_idx = torch.topk(prob.view(1, -1), min(num_select, prob.shape[1] * prob.shape[2]), dim=1)
+                scores_t = topk_vals[0]
+                k_boxes = topk_idx[0] // out_logits.shape[2]
+                labels_t = topk_idx[0] % out_logits.shape[2]
+
+                # Filter low-confidence & unused panel class (3) on GPU before copying masks
+                keep = (scores_t >= min_thresh) & (labels_t != 3)
+                if not keep.any():
+                    continue
+                k_idx = k_boxes[keep]
+                kept_scores = scores_t[keep].float().cpu().numpy()
+                kept_labels = labels_t[keep].cpu().numpy()
+                boxes_t = box_ops.box_cxcywh_to_xyxy(out_bbox[0, k_idx])
+                scale_t = torch.tensor([tw_orig, th_orig, tw_orig, th_orig], device=boxes_t.device, dtype=boxes_t.dtype)
+                xyxy = (boxes_t * scale_t).float().cpu().numpy()
+                masks = (out_masks[0, k_idx] > 0.0).cpu().numpy() if out_masks is not None else None
+
+            for i in range(len(xyxy)):
+                cid = int(kept_labels[i])
+                score = float(kept_scores[i])
+                box = xyxy[i].copy()
+                box[1] += y_off
+                box[3] += y_off
+                mask_2d = masks[i] if masks is not None else None
+
+                if cid == 2 and score >= bubble_thresh:
+                    bw, bh = float(box[2] - box[0]), float(box[3] - box[1])
+                    if (bw * bh > 0.22 * img_w * ref_h) or (bw > 0.55 * img_w and bh > 0.38 * ref_h):
+                        continue
+                    if not any(self._box_iou(box, eb) > 0.6 for eb in bubble_bboxes):
+                        bpts = _mask2d_to_poly(mask_2d, box, tw_orig, th_orig, y_off)
+                        bubbles.append((mask_2d, bpts, box, tw_orig, th_orig, y_off))
+                        bubble_bboxes.append(box)
+                elif cid == 0 and score >= text_thresh:
+                    t_poly = _mask2d_to_poly(mask_2d, box, tw_orig, th_orig, y_off)
+                    if t_poly is not None:
+                        arr_p = np.asarray(t_poly)
+                        bw_box = max(1.0, float(box[2] - box[0]))
+                        bh_box = max(1.0, float(box[3] - box[1]))
+                        if float(arr_p[:, 0].max() - arr_p[:, 0].min()) < 0.65 * bw_box or float(arr_p[:, 1].max() - arr_p[:, 1].min()) < 0.75 * bh_box:
+                            t_poly = None
+                    if not any(_iou(box, tb) > 0.6 for tb, _, _, _ in text_candidates):
+                        text_candidates.append((box, score, 0, t_poly))
+                elif cid == 1 and score >= sfx_thresh:
+                    t_poly = _mask2d_to_poly(mask_2d, box, tw_orig, th_orig, y_off)
+                    if t_poly is not None:
+                        arr_p = np.asarray(t_poly)
+                        bw_box = max(1.0, float(box[2] - box[0]))
+                        bh_box = max(1.0, float(box[3] - box[1]))
+                        if float(arr_p[:, 0].max() - arr_p[:, 0].min()) < 0.65 * bw_box or float(arr_p[:, 1].max() - arr_p[:, 1].min()) < 0.75 * bh_box:
+                            t_poly = None
+                    if not any(_iou(box, sb) > 0.6 for sb, _, _, _ in sfx_candidates):
+                        sfx_candidates.append((box, score, 1, t_poly))
+
+        self._last_bubble_masks = [bpts for _, bpts, _, _, _, _ in bubbles if bpts is not None]
+
         kept = list(text_candidates)
         for sbox, sscore, scid, spoly in sfx_candidates:
             if not any(_iou(sbox, tbox) > 0.6 for tbox, _, _, _ in kept):
                 kept.append((sbox, sscore, scid, spoly))
 
-        img_w, img_h = image.size
         regions = []
         for box, score, cid, t_poly in kept:
             x1 = max(0, int(round(box[0])))
@@ -473,10 +777,13 @@ class DetectorMixin:
             bubble_id = -1
             this_mask_pts = None
             best_b_area = float("inf")
-            for j, (bmask, bpts, bbox) in enumerate(bubbles):
+            for j, (bmask, bpts, bbox, tw_o, th_o, by_off) in enumerate(bubbles):
                 inside = False
-                if bmask is not None and 0 <= cy < bmask.shape[0] and 0 <= cx < bmask.shape[1]:
-                    inside = bool(bmask[cy, cx])
+                if bmask is not None and by_off <= cy < (by_off + th_o):
+                    mh, mw = bmask.shape[:2]
+                    mcx = min(mw - 1, max(0, int(cx * mw / float(max(1, tw_o)))))
+                    mcy = min(mh - 1, max(0, int((cy - by_off) * mh / float(max(1, th_o)))))
+                    inside = bool(bmask[mcy, mcx])
                 elif bbox[0] <= cx <= bbox[2] and bbox[1] <= cy <= bbox[3]:
                     inside = True
                 if inside:
@@ -589,11 +896,254 @@ class DetectorMixin:
         page_w = img_w * 0.5 if img_w > img_h * 1.1 else img_w
         return max(115, int(page_w * 0.12))
 
+    def _resegment_horizontal_prose(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
+        """
+        Detect wide multi-line horizontal prose / afterword / colophon regions via DBNet line boxes
+        and cluster them cleanly by paragraph, replacing clipped YOLO blocks that overlap them.
+        """
+        img_w, img_h = image.size
+        has_wide = any(r.w >= 0.30 * img_w and r.h >= 30 for r in regions)
+        if not has_wide and len(regions) > 2:
+            return regions
+
+        try:
+            import cv2
+            from core.paddleocr_wrapper import detect_text_lines_dbnet
+
+            raw_boxes = detect_text_lines_dbnet(image, cfg=self.cfg)
+        except Exception as exc:
+            logger.debug("[Prose Segment] DBNet scan skipped (%s)", exc)
+            return regions
+
+        if not raw_boxes:
+            return regions
+
+        valid_bubbles = [np.asarray(m) for m in (getattr(self, "_last_bubble_masks", None) or []) if len(m) > 2]
+        gray = np.array(image.convert("L"))
+
+        lines = []
+        for x1, y1, x2, y2 in raw_boxes:
+            w, h = x2 - x1, y2 - y1
+            if w < 4 or h < 6 or h > max(75, int(img_h * 0.065)):
+                continue
+            is_horiz = w >= max(24, h * 1.3)
+            is_bullet = (w <= 42 and h <= 42)
+            if not is_horiz and not is_bullet:
+                continue
+            cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+            if any(cv2.pointPolygonTest(poly.astype(np.float32), (cx, cy), False) >= 0 for poly in valid_bubbles):
+                continue
+            lines.append([x1, y1, x2, y2, is_bullet])
+
+        if not lines:
+            return regions
+
+        # 1. Merge same-row fragments (split line chunks & leading ■/• bullets)
+        lines.sort(key=lambda r: (r[1], r[0]))
+        merged_rows = []
+        used = [False] * len(lines)
+        for i in range(len(lines)):
+            if used[i]:
+                continue
+            used[i] = True
+            row_items = [lines[i]]
+            changed = True
+            while changed:
+                changed = False
+                rx1 = min(it[0] for it in row_items)
+                ry1 = min(it[1] for it in row_items)
+                rx2 = max(it[2] for it in row_items)
+                ry2 = max(it[3] for it in row_items)
+                rw, rh = rx2 - rx1, ry2 - ry1
+                for j in range(len(lines)):
+                    if used[j]:
+                        continue
+                    bx1, by1, bx2, by2, b_bullet = lines[j]
+                    bh = by2 - by1
+                    ov_y = min(ry2, by2) - max(ry1, by1)
+                    min_h = min(rh, bh)
+                    has_bullet = (rw <= 42 and rh <= 42) or b_bullet
+                    max_h_ratio = 4.0 if has_bullet else 2.2
+                    if ov_y < 0.40 * min_h or max(rh, bh) > max_h_ratio * max(1, min_h):
+                        continue
+                    h_gap = max(bx1 - rx2, rx1 - bx2)
+                    if h_gap <= max(24, int(1.25 * min_h)):
+                        if h_gap > 2:
+                            gx1, gx2 = min(rx2, bx2), max(rx1, bx1)
+                            oy1, oy2 = max(ry1, by1), min(ry2, by2)
+                            band = gray[oy1:oy2, gx1:gx2]
+                            ctx = gray[
+                                max(0, oy1 - 4) : min(img_h, oy2 + 4),
+                                max(0, min(rx1, bx1)) : min(img_w, max(rx2, bx2)),
+                            ]
+                            bg_est = float(np.median(ctx)) if ctx.size > 0 else 255.0
+                            if band.size > 0:
+                                is_dark_bg = bg_est < 128
+                                line_frac = (
+                                    float(np.max(np.mean(band > 160, axis=0)))
+                                    if is_dark_bg
+                                    else float(np.max(np.mean(band < 95, axis=0)))
+                                )
+                                if line_frac > 0.75:
+                                    continue
+                        row_items.append(lines[j])
+                        used[j] = True
+                        changed = True
+
+            x1 = min(it[0] for it in row_items)
+            y1 = min(it[1] for it in row_items)
+            x2 = max(it[2] for it in row_items)
+            y2 = max(it[3] for it in row_items)
+            if (x2 - x1) >= max(24, int((y2 - y1) * 1.25)):
+                merged_rows.append([x1, y1, x2, y2])
+
+        if len(merged_rows) < 3:
+            return regions
+        wide_rows = [r for r in merged_rows if (r[2] - r[0]) >= 0.28 * img_w]
+        if len(wide_rows) < 2:
+            return regions
+
+        med_lh = float(np.median([r[3] - r[1] for r in merged_rows]))
+        merged_rows.sort(key=lambda r: (r[1], r[0]))
+
+        small_gaps = []
+        for k in range(len(merged_rows) - 1):
+            a, b = merged_rows[k], merged_rows[k + 1]
+            ov_x = min(a[2], b[2]) - max(a[0], b[0])
+            if ov_x >= 0.3 * min(a[2] - a[0], b[2] - b[0]):
+                vg = b[1] - a[3]
+                if -0.3 * med_lh <= vg <= 0.55 * med_lh:
+                    small_gaps.append(vg)
+        typical_vg = float(np.median(small_gaps)) if small_gaps else 0.15 * med_lh
+        max_para_vg = max(10.0, min(0.60 * med_lh, max(0.38 * med_lh, typical_vg * 2.2 + 5.0)))
+
+        def _has_horiz_border(a, b) -> bool:
+            gy1, gy2 = max(0, min(a[3], b[3])), min(img_h, max(a[1], b[1]))
+            ox1, ox2 = max(a[0], b[0]), min(a[2], b[2])
+            if gy2 - gy1 >= 2 and ox2 - ox1 >= 24:
+                band = gray[gy1:gy2, ox1:ox2]
+                ctx = gray[max(0, a[1]) : min(img_h, b[3]), ox1:ox2]
+                bg_est = float(np.median(ctx)) if ctx.size > 0 else 255.0
+                is_dark_bg = bg_est < 128
+                line_frac = (
+                    float(np.max(np.mean(band > 160, axis=1)))
+                    if is_dark_bg
+                    else float(np.max(np.mean(band < 95, axis=1)))
+                )
+                return line_frac > 0.70
+            return False
+
+        # 2. Cluster horizontal rows into paragraphs / logical blocks
+        paragraphs = []
+        cur_para = [merged_rows[0]]
+        for row in merged_rows[1:]:
+            prev = cur_para[-1]
+            p_x1 = min(r[0] for r in cur_para)
+            p_x2 = max(r[2] for r in cur_para)
+            vg = row[1] - prev[3]
+            ov_x = min(p_x2, row[2]) - max(p_x1, row[0])
+            min_w = min(p_x2 - p_x1, row[2] - row[0])
+            cur_w = row[2] - row[0]
+
+            split = False
+            if vg > max_para_vg or vg < -0.4 * med_lh or _has_horiz_border(prev, row):
+                split = True
+            elif ov_x < 0.25 * min_w and abs(row[0] - p_x1) > 2.5 * med_lh:
+                split = True
+            elif abs(row[0] - cur_para[0][0]) > 1.8 * med_lh and not (
+                len(cur_para) == 1 and row[0] < cur_para[0][0]
+            ):
+                split = True
+            elif len(cur_para) >= 2:
+                base_x1 = cur_para[0][0]
+                if (
+                    (prev[0] - base_x1) >= 0.45 * med_lh
+                    and (prev[0] - row[0]) >= 0.40 * med_lh
+                    and row[0] <= base_x1 + 0.30 * med_lh
+                ):
+                    split = True
+
+            if not split and len(cur_para) >= 2 and (row[0] - p_x1) >= 0.50 * med_lh and prev[2] < p_x2 - 2.0 * med_lh:
+                if cur_w >= 0.45 * (p_x2 - p_x1):
+                    split = True
+
+            if split:
+                paragraphs.append(cur_para)
+                cur_para = [row]
+            else:
+                cur_para.append(row)
+        if cur_para:
+            paragraphs.append(cur_para)
+
+        prose_bands = [
+            p
+            for p in paragraphs
+            if (max(r[2] for r in p) - min(r[0] for r in p)) >= 0.28 * img_w
+            and (len(p) >= 2 or (max(r[2] for r in p) - min(r[0] for r in p)) >= 0.45 * img_w)
+        ]
+        if not prose_bands:
+            return regions
+
+        band_y1 = min(min(r[1] for r in p) for p in prose_bands) - int(4 * med_lh)
+        band_y2 = max(max(r[3] for r in p) for p in prose_bands) + int(4 * med_lh)
+
+        prose_regions: List[BubbleRegion] = []
+        for p in paragraphs:
+            py1 = min(r[1] for r in p)
+            py2 = max(r[3] for r in p)
+            px1 = min(r[0] for r in p)
+            px2 = max(r[2] for r in p)
+            pw = px2 - px1
+            if py2 >= band_y1 and py1 <= band_y2 and (pw >= 0.08 * img_w or len(p) >= 2):
+                pr = BubbleRegion(
+                    x=px1,
+                    y=py1,
+                    w=pw,
+                    h=py2 - py1,
+                    source_text="",
+                    bubble_id=-1,
+                    mask_pts=None,
+                )
+                pr._is_prose_block = True
+                pr._no_v_merge = True
+                pr._prose_lines = [(int(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in p]
+                prose_regions.append(pr)
+
+        if not prose_regions:
+            return regions
+
+        # Keep existing regions that do NOT overlap the cleanly segmented prose blocks
+        kept_existing: List[BubbleRegion] = []
+        for r in regions:
+            if r.bubble_id != -1:
+                kept_existing.append(r)
+                continue
+            r_area = max(1, r.w * r.h)
+            overlaps_prose = False
+            for pr in prose_regions:
+                ix1 = max(r.x, pr.x)
+                iy1 = max(r.y, pr.y)
+                ix2 = min(r.x + r.w, pr.x + pr.w)
+                iy2 = min(r.y + r.h, pr.y + pr.h)
+                inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                if inter > 0.12 * min(r_area, max(1, pr.w * pr.h)):
+                    overlaps_prose = True
+                    break
+            if not overlaps_prose:
+                kept_existing.append(r)
+
+        logger.info(
+            "[Prose Segment] Detected %d horizontal prose blocks (replaced %d clipped regions).",
+            len(prose_regions),
+            len(regions) - len(kept_existing),
+        )
+        return kept_existing + prose_regions
+
     def _split_tall_regions(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
         """Split wide multi-paragraph blocks or tall split-panel/multi-bubble stacks across clean horizontal gaps."""
         result = []
         for region in regions:
-            if region.h < 120 or region.w < 40:
+            if getattr(region, "_is_prose_block", False) or region.h < 120 or region.w < 40:
                 result.append(region)
                 continue
 
@@ -725,6 +1275,15 @@ class DetectorMixin:
                 sub_gray = core_gray[sub_y : sub_y + sub_h, :]
                 if float(np.percentile(sub_gray, 5)) > 180 and float(np.std(sub_gray)) < 12:
                     continue
+                # Trim leading/trailing blank rows so the paragraph gap is preserved between slices
+                ink_rows = np.flatnonzero((np.std(sub_gray, axis=1) >= 12.0) | (np.mean(sub_gray, axis=1) <= 190.0))
+                if len(ink_rows) > 0:
+                    pad_trim = 3
+                    t0 = max(0, int(ink_rows[0]) - pad_trim)
+                    t1 = min(sub_h, int(ink_rows[-1]) + 1 + pad_trim)
+                    if (t1 - t0) >= min_slice_h:
+                        sub_y = sub_y + t0
+                        sub_h = t1 - t0
                 valid_slices.append((sub_y, sub_h))
 
             if len(valid_slices) <= 1:
@@ -748,6 +1307,7 @@ class DetectorMixin:
                     bubble_id=region.bubble_id,
                     mask_pts=region.mask_pts,
                 )
+                sub_reg._no_v_merge = True
                 if getattr(region, "_gap_fill_text", ""):
                     sub_reg._gap_fill_text = ""
                 result.append(sub_reg)
@@ -852,7 +1412,7 @@ class DetectorMixin:
             return regions
 
         det_key = str(self.cfg.get("detection_engine", "default")).lower()
-        is_block_detector = det_key in ("ogkalu_stable_dual", "koharu_layout", "default")
+        is_block_detector = det_key in ("ogkalu_stable_dual", "koharu_layout", "ogkalu_rtdetr", "default")
 
         src_lang = (self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or "").lower()
         is_cjk = any(k in src_lang for k in ("jp", "japan", "ko", "kor", "zh", "ch")) or src_lang == ""
@@ -933,6 +1493,9 @@ class DetectorMixin:
             return ink_frac < 0.025
 
         def _should_merge_pair(a: BubbleRegion, b: BubbleRegion, bid: int) -> bool:
+            if getattr(a, "_is_prose_block", False) or getattr(b, "_is_prose_block", False):
+                return False
+
             ax1, ax2 = a.x, a.x + a.w
             ay1, ay2 = a.y, a.y + a.h
             bx1, bx2 = b.x, b.x + b.w
@@ -993,10 +1556,14 @@ class DetectorMixin:
                     same_col = overlap_x > 0.6 * min_w and max(a.w, b.w) <= 1.6 * max(1, min_w)
                     if not same_col:
                         return False
+                    if getattr(a, "_no_v_merge", False) or getattr(b, "_no_v_merge", False):
+                        return False
                     if pair_is_vertical and a.h >= 60 and b.h >= 60:
                         if sym_v_gap > 2 or _has_horiz_border_and_gutter(a, b):
                             return False
                         return True
+                    if sym_v_gap >= 4 and _has_horiz_border_and_gutter(a, b):
+                        return False
                     return sym_v_gap < 8
 
                 # Same segmented bubble (bid >= 0):
@@ -1206,6 +1773,10 @@ class DetectorMixin:
                 continue
 
             if r.bubble_id != -1:
+                filtered.append(r)
+                continue
+
+            if getattr(r, "_is_prose_block", False):
                 filtered.append(r)
                 continue
 

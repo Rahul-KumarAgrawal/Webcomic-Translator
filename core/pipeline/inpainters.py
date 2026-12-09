@@ -307,7 +307,7 @@ class InpaintMixin:
         self, image: Image.Image, regions: List[BubbleRegion], use_segmentation: bool = False
     ) -> Image.Image:
         """Elite Ogkalu Dynamic LaMa ONNX Inpainting Engine (patch-cropped for speed & VRAM)."""
-        model_path = inpaint_path("ogkalu", "lama-manga-dynamic.onnx")
+        model_path = inpaint_path("ogkalu-lama", "lama-manga-dynamic.onnx")
         if not model_path.exists():
             logger.warning("[Ogkalu Inpaint] Model not found at %s. Falling back to Solid Fill.", model_path)
             print("\n" + "!" * 60)

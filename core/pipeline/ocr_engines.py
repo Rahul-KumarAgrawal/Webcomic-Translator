@@ -170,6 +170,56 @@ class OCRMixin:
         fill_color = tuple(int(c) for c in np.median(edge_pixels, axis=0))
         return ImageOps.expand(crop_pil, border=border, fill=fill_color)
 
+    def _build_line_aware_crops(
+        self, image: Image.Image, regions: List[BubbleRegion], expand_px: int = 4, border: int = 10
+    ) -> tuple:
+        """
+        Build OCR crops for *regions*, expanding multi-line horizontal prose blocks into
+        per-line crops so single-bubble manga OCR models never truncate or collapse.
+        Returns (crops, region_slices) where region_slices maps each region index to (start, end).
+        """
+        crops = []
+        region_slices = []
+        for region in regions:
+            prose_lines = getattr(region, "_prose_lines", None)
+            start = len(crops)
+            if prose_lines:
+                for lx1, ly1, lx2, ly2 in prose_lines:
+                    line_reg = BubbleRegion(
+                        x=lx1, y=ly1, w=max(1, lx2 - lx1), h=max(1, ly2 - ly1), source_text=""
+                    )
+                    crops.append(self._prepare_ocr_crop(image, line_reg, expand_px=expand_px, border=border))
+            else:
+                crops.append(self._prepare_ocr_crop(image, region, expand_px=expand_px, border=border))
+            region_slices.append((start, len(crops)))
+        return crops, region_slices
+
+    @staticmethod
+    def _join_prose_lines(lines: List[str]) -> str:
+        """Join OCR'd horizontal lines into natural prose without fusing Latin words or bullets."""
+        cleaned = [ln.strip() for ln in lines if ln and ln.strip()]
+        if not cleaned:
+            return ""
+        if len(cleaned) == 1:
+            return cleaned[0]
+        out = cleaned[0]
+        for nxt in cleaned[1:]:
+            prev_ch = out[-1]
+            nxt_ch = nxt[0]
+            is_cjk_prev = ("\u3040" <= prev_ch <= "\u30ff") or ("\u4e00" <= prev_ch <= "\u9fff") or (
+                "\u3000" <= prev_ch <= "\u303f"
+            ) or prev_ch in "！？：；・〜ー"
+            is_cjk_nxt = ("\u3040" <= nxt_ch <= "\u30ff") or ("\u4e00" <= nxt_ch <= "\u9fff") or (
+                "\u3000" <= nxt_ch <= "\u303f"
+            ) or nxt_ch in "！？：；・〜ー"
+            is_bullet_break = nxt_ch in "■●◆▪※<" or prev_ch == ">"
+            is_short_heading = len(cleaned[0]) <= 10 and out == cleaned[0] and prev_ch not in "、。,.!?！？…」』"
+            if is_bullet_break or is_short_heading or not (is_cjk_prev and is_cjk_nxt):
+                out += " " + nxt
+            else:
+                out += nxt
+        return out
+
     def _run_manga_ocr_on_regions(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
         """High-quality Japanese OCR via manga-ocr."""
         if not self._mocr_model:
@@ -180,10 +230,11 @@ class OCRMixin:
             self._mocr_model = MangaOcr(str(model_path) if model_path.exists() else None)
             logger.info("[Modular] MangaOCR loaded.")
 
-        for region in regions:
+        crops, slices = self._build_line_aware_crops(image, regions, expand_px=4, border=16)
+        for region, (s_i, e_i) in zip(regions, slices):
             try:
-                crop = self._prepare_ocr_crop(image, region, expand_px=4, border=16)
-                region.source_text = self._mocr_model(crop)
+                line_texts = [self._mocr_model(c) for c in crops[s_i:e_i]]
+                region.source_text = self._join_prose_lines(line_texts)
                 region.confidence = 0.85 if region.source_text and region.source_text.strip() else 0.0
             except Exception as e:
                 logger.warning(f"[MangaOCR] Failed: {e}")
@@ -208,10 +259,10 @@ class OCRMixin:
             logger.info("[Modular] [VRAM] Loading Manga-OCR AR (experimental, JPN)...")
             self._manga_ocr_ar = mod.MangaOCR(path=model_dir, device=self.device, fast=False)
 
-        crops = [self._prepare_ocr_crop(image, region, expand_px=4, border=10) for region in regions]
+        crops, slices = self._build_line_aware_crops(image, regions, expand_px=4, border=10)
         texts = self._manga_ocr_ar(crops, batch_size=min(32, max(1, len(crops))))
-        for region, text in zip(regions, texts):
-            region.source_text = (text or "").strip()
+        for region, (s_i, e_i) in zip(regions, slices):
+            region.source_text = self._join_prose_lines(texts[s_i:e_i])
             region.confidence = 0.90 if region.source_text else 0.0
         return regions
 
@@ -240,25 +291,31 @@ class OCRMixin:
         import re
         import unicodedata
 
-        crops = [self._prepare_ocr_crop(image, region, expand_px=4, border=10) for region in regions]
+        crops, slices = self._build_line_aware_crops(image, regions, expand_px=4, border=10)
         use_cuda_graph = str(self.device).startswith("cuda")
+        max_tokens = 256 if any(max(r.w, r.h) > 350 and not getattr(r, "_prose_lines", None) for r in regions) else 128
         texts = self._hayai_model.ocr(
             crops,
             self._hayai_processor,
             max_patches="auto",
             batch_size=min(32, max(1, len(crops))),
             escalate=False,
-            max_new_tokens=128,
+            max_new_tokens=max_tokens,
             use_cuda_graph=use_cuda_graph,
         )
         if isinstance(texts, str):
             texts = [texts]
 
-        for region, raw_text in zip(regions, texts):
+        norm_texts = []
+        for raw_text in texts:
             txt = unicodedata.normalize("NFKC", str(raw_text or ""))
             txt = re.sub(r"[\r\n\t]+", " ", txt).strip()
-            region.source_text = txt
-            region.confidence = 0.92 if txt else 0.0
+            norm_texts.append(txt)
+
+        for region, (s_i, e_i) in zip(regions, slices):
+            joined = self._join_prose_lines(norm_texts[s_i:e_i])
+            region.source_text = joined
+            region.confidence = 0.92 if joined else 0.0
         return regions
 
     def _run_baberu_ocr(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
@@ -290,11 +347,11 @@ class OCRMixin:
             logger.info("[Modular] Loading Baberu OCR v1.2 ONNX (JPN/CHN/ENG)...")
             self._baberu_ocr = mod.BaberuOnnxOCR(onnx_dir, tokenizer_dir, vision="vision_fp16.onnx")
 
-        for region in regions:
-            crop = self._prepare_ocr_crop(image, region, expand_px=4, border=10)
-            txt = (self._baberu_ocr(crop) or "").strip()
-            region.source_text = txt
-            region.confidence = 0.90 if txt else 0.0
+        crops, slices = self._build_line_aware_crops(image, regions, expand_px=4, border=10)
+        for region, (s_i, e_i) in zip(regions, slices):
+            line_texts = [(self._baberu_ocr(c) or "").strip() for c in crops[s_i:e_i]]
+            region.source_text = self._join_prose_lines(line_texts)
+            region.confidence = 0.90 if region.source_text else 0.0
         return regions
 
     @staticmethod

@@ -16,6 +16,7 @@ from ..utils import TextBlock, Quadrilateral, AvgMeter, chunks
 from ..utils.bubble import is_ignore
 
 class Model48pxCTCOCR(OfflineOCR):
+    _MODEL_SUB_DIR = os.path.join('ocr', 'mit-48px')
     _MODEL_MAPPING = {
         'model': {
             'url': 'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/ocr-ctc.zip',

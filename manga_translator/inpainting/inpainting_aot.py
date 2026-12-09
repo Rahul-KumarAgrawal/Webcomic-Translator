@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from .inpainting_lama_mpe import LamaMPEInpainter
 
 class AotInpainter(LamaMPEInpainter):
+    _MODEL_SUB_DIR = os.path.join('inpainting', 'aot-inpainting')
     _MODEL_MAPPING = {
         'model': {
             'url': 'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/inpainting.ckpt',

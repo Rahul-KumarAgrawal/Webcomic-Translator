@@ -17,8 +17,8 @@ if not logger.handlers:
 from core.model_paths import detection_path, inpaint_path
 
 # Relative paths to models in the workspace (resolved via core.model_paths)
-ONNX_MODEL_PATH = str(detection_path("comictextdetector.pt.onnx"))
-LAMA_MODEL_PATH = str(inpaint_path("anime-manga-big-lama.pt"))
+ONNX_MODEL_PATH = str(detection_path("ogkalu-rtdetr", "detector.onnx"))
+LAMA_MODEL_PATH = str(inpaint_path("panelcleaner", "mayo_panel_cleaner.pt"))
 if not os.path.exists(LAMA_MODEL_PATH):
     LAMA_MODEL_PATH = str(inpaint_path("aot-inpainting", "aot_traced.pt"))
 
@@ -36,13 +36,11 @@ class PanelCleanerPipeline:
         # Inpainting Model (LaMa or AOT)
         if _LAMA_MODEL is None:
             possible_inp = [
-                str(inpaint_path("mayo_panel_cleaner.pt")),
+                str(inpaint_path("panelcleaner", "mayo_panel_cleaner.pt")),
+                str(inpaint_path("panelcleaner", "mayo_panel_cleaner_v1.pt")),
                 LAMA_MODEL_PATH,
-                str(inpaint_path("lama-manga", "lama_manga.pt")),
-                str(inpaint_path("lama_manga", "lama_manga.pt")),
+                str(inpaint_path("lama-manga", "lama-manga.safetensors")),
                 str(inpaint_path("aot-inpainting", "aot_traced.pt")),
-                str(inpaint_path("anime-manga-big-lama.pt")),
-                str(inpaint_path("big-lama.pt")),
             ]
             actual_inp = next((p for p in possible_inp if os.path.exists(p)), None)
             
@@ -70,8 +68,8 @@ class PanelCleanerPipeline:
             sess_options.log_severity_level = 3
             possible_det = [
                 ONNX_MODEL_PATH,
-                str(detection_path("detector.onnx")),
-                str(detection_path("detector-v4-s_int8.onnx")),
+                str(detection_path("ogkalu-rtdetr", "detector-v4-s_int8.onnx")),
+                str(detection_path("ogkalu-combine", "comictextdetector.pt.onnx")),
             ]
             actual_det = next((p for p in possible_det if os.path.exists(p)), None)
             if not actual_det:

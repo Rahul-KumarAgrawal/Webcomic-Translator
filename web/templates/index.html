@@ -54,7 +54,8 @@
           <div class="form-group">
             <label for="detection-engine-select">Detection Engine</label>
             <select id="detection-engine-select">
-              <option value="ogkalu_stable_dual" {% if cfg.get('detection_engine', 'ogkalu_stable_dual')=='ogkalu_stable_dual' %}selected{% endif %}>🥇 Ogkalu Stable (Recommended All-Round - Text + Bubble)</option>
+              <option value="ogkalu_rtdetr" {% if cfg.get('detection_engine', 'ogkalu_rtdetr')=='ogkalu_rtdetr' %}selected{% endif %}>⚡ Ogkalu RT-DETR v2 (Default - Fast Comic Text &amp; Bubble)</option>
+              <option value="ogkalu_stable_dual" {% if cfg.get('detection_engine')=='ogkalu_stable_dual' %}selected{% endif %}>🥇 Ogkalu Stable (YOLOv8 Dual - Text + Bubble)</option>
               <option value="koharu_layout" {% if cfg.get('detection_engine')=='koharu_layout' %}selected{% endif %}>🗾 Koharu Layout HighRes (Best JPN Manga - RF-DETR 2XL)</option>
               <option value="ogkalu_combine" {% if cfg.get('detection_engine')=='ogkalu_combine' %}selected{% endif %}>🧩 Ogkalu Combined (CTD Text + Bubble)</option>
             </select>

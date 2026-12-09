@@ -23,9 +23,9 @@ ensure_unified_dirs()
 
 models_to_download = [
     # (target_dir, type, repo_id, filename/None)
-    (DETECTION_DIR, "file", "ogkalu/comic-text-and-bubble-detector", "detector.onnx"),
-    (DETECTION_DIR, "file", "ogkalu/comic-text-segmenter-yolov8m", "comic-text-segmenter.pt"),
-    (DETECTION_DIR, "file", "ogkalu/comic-speech-bubble-detector-yolov8m", "comic-speech-bubble-detector.pt"),
+    (DETECTION_DIR / "ogkalu-rtdetr", "file", "ogkalu/comic-text-and-bubble-detector", "detector.onnx"),
+    (DETECTION_DIR / "ogkalu-stable", "file", "ogkalu/comic-text-segmenter-yolov8m", "comic-text-segmenter.pt"),
+    (DETECTION_DIR / "ogkalu-stable", "file", "ogkalu/comic-speech-bubble-detector-yolov8m", "comic-speech-bubble-detector.pt"),
     (OCR_DIR, "repo", "PaddlePaddle/PaddleOCR-VL-1.5", None),
     (OCR_DIR, "repo", "kha-white/manga-ocr-base", None),
     (INPAINTING_DIR, "repo", "ogkalu/aot-inpainting", None),
