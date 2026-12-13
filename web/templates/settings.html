@@ -78,9 +78,12 @@
                                     <option value="google" {% if cfg.get('auto_detect_engine')=='google' %}selected{%
                                         endif %}>
                                         🌐 Google Cloud Vision</option>
-                                    <option value="local" {% if cfg.get('auto_detect_engine')=='local' %}selected{%
+                                    <option value="local_qwen3_vl" {% if cfg.get('auto_detect_engine')=='local_qwen3_vl' %}selected{%
                                         endif %}>
-                                        🏠 Local (EasyOCR + langdetect)</option>
+                                        🏠 Local Qwen3-VL-2B (Offline, Best Accuracy)</option>
+                                    <option value="local_paddle" {% if cfg.get('auto_detect_engine') in ('local_paddle', 'local') %}selected{%
+                                        endif %}>
+                                        🏠 Local PaddleOCR PP-OCRv5 (Fast &amp; Intelligent)</option>
                                 </select>
                             </div>
                         </div>

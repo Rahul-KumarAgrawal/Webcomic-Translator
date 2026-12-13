@@ -200,39 +200,33 @@ def _normalize_detected_iso(value: str) -> Optional[str]:
         return base
     return None
 
-def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None) -> Tuple[Optional[str], float]:
-    """
-    Identifies the language of the comic.
-    Uses a waterfall strategy checking pages 4 through 8 until text is found.
-    """
-    candidate_indices = [3, 4, 5, 6, 7] # Pages 4-8
-    sample_pages = [images[i] for i in candidate_indices if i < len(images)]
-    if not sample_pages:
-        sample_pages = images[:min(3, len(images))]
-
-    logger.info("  Auto-detect: sampling candidate pages %s...", 
-                [images.index(p)+1 for p in sample_pages])
-
-    # ── Choice 0: New Detector Plugins (Groq/Llama 4 Scout, etc.) ───────────────────────────
+def _run_detector_manager_engine(
+    engine_name: str,
+    sample_pages: list,
+    images: list,
+    logger: logging.Logger,
+    cfg: dict = None,
+) -> Tuple[Optional[str], float]:
+    """Run a DetectorManager plugin across candidate sample pages and unload it afterwards."""
     try:
         from autodetect.manager import DetectorManager
         manager = DetectorManager()
-        engine_name = cfg.get("auto_detect_engine", "gemini") if cfg else "gemini"
-        
-        if engine_name in manager.engines:
-            active_engine = manager.engines[engine_name]
-            model_name = getattr(active_engine, "model", "unknown")
-            logger.info("  Auto-detect: using engine '%s' with model '%s'...", active_engine.name, model_name)
-            
-            key = cfg.get(f"{engine_name}_api_key")
-            if not key and engine_name.startswith("groq"):
-                key = cfg.get("groq_api_key")
-            if key:
-                os.environ[f"{engine_name.upper()}_API_KEY"] = key
-                if engine_name.startswith("groq"):
-                    os.environ["GROQ_API_KEY"] = key
+        if engine_name not in manager.engines:
+            return None, 0.0
 
-            # Waterfall loop: try each sample page until one has text
+        active_engine = manager.engines[engine_name]
+        model_name = getattr(active_engine, "model", "unknown")
+        logger.info("  Auto-detect: using engine '%s' with model '%s'...", active_engine.name, model_name)
+
+        key = cfg.get(f"{engine_name}_api_key") if cfg else None
+        if not key and engine_name.startswith("groq") and cfg:
+            key = cfg.get("groq_api_key")
+        if key:
+            os.environ[f"{engine_name.upper()}_API_KEY"] = key
+            if engine_name.startswith("groq"):
+                os.environ["GROQ_API_KEY"] = key
+
+        try:
             for test_img_path in sample_pages:
                 logger.info("  Auto-detect: checking Page %d...", images.index(test_img_path) + 1)
                 from PIL import Image
@@ -254,14 +248,19 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
                 if result.get("error"):
                     err_msg = str(result.get("error"))
                     logger.warning("  Auto-detect: engine '%s' failed on Page %d: %s", active_engine.name, images.index(test_img_path) + 1, err_msg)
-                    if any(tok in err_msg for tok in ("NameResolutionError", "Failed to resolve", "ConnectionError", "Max retries exceeded", "Missing API Key", "401", "403")):
+                    if any(tok in err_msg for tok in (
+                        "429", "Too Many Requests",
+                        "NameResolutionError", "Failed to resolve", "ConnectionError",
+                        "Max retries exceeded", "Missing API Key", "401", "403",
+                    )):
                         break
                     continue
+
                 if result.get("hasText") and result.get("languages"):
                     top_lang = result["languages"][0]
                     lang_name = str(top_lang.get("name", "")).lower()
                     detected_iso = _normalize_detected_iso(top_lang.get("iso_code") or top_lang.get("code") or top_lang.get("language_code"))
-                    
+
                     # Fall back to model-provided language name when no ISO code is returned.
                     name_to_iso = {
                         "japanese": "ja", "chinese": "zh-cn", "chinese (simplified)": "zh-cn",
@@ -272,13 +271,17 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
                     }
                     if not detected_iso:
                         detected_iso = _normalize_detected_iso(name_to_iso.get(lang_name) or lang_name)
-                    
+
                     script = top_lang.get("script", "").lower()
                     if lang_name == "chinese":
-                        if "traditional" in script or "hant" in script: detected_iso = "zh-tw"
-                        elif "simplified" in script or "hans" in script: detected_iso = "zh-cn"
-                    elif "traditional" in lang_name: detected_iso = "zh-tw"
-                    elif "simplified" in lang_name: detected_iso = "zh-cn"
+                        if "traditional" in script or "hant" in script:
+                            detected_iso = "zh-tw"
+                        elif "simplified" in script or "hans" in script:
+                            detected_iso = "zh-cn"
+                    elif "traditional" in lang_name:
+                        detected_iso = "zh-tw"
+                    elif "simplified" in lang_name:
+                        detected_iso = "zh-cn"
 
                     if detected_iso:
                         conf_map = {"high": 1.0, "medium": 0.8, "low": 0.5}
@@ -293,12 +296,39 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
                         return detected_iso, prob
                 else:
                     logger.info("  Auto-detect: no text found on Page %d, trying next...", images.index(test_img_path) + 1)
-
+        finally:
+            if hasattr(active_engine, "unload"):
+                try:
+                    active_engine.unload()
+                except Exception:
+                    pass
     except Exception as e:
-        logger.warning("  New DetectorManager failed: %s. Falling back to legacy engines.", e)
+        logger.warning("  DetectorManager engine '%s' failed: %s.", engine_name, e)
+    return None, 0.0
+
+
+def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None) -> Tuple[Optional[str], float]:
+    """
+    Identifies the language of the comic.
+    Uses a waterfall strategy checking pages 4 through 8 until text is found.
+    """
+    candidate_indices = [3, 4, 5, 6, 7] # Pages 4-8
+    sample_pages = [images[i] for i in candidate_indices if i < len(images)]
+    if not sample_pages:
+        sample_pages = images[:min(3, len(images))]
+
+    logger.info("  Auto-detect: sampling candidate pages %s...", 
+                [images.index(p)+1 for p in sample_pages])
+
+    raw_engine = cfg.get("auto_detect_engine", "gemini") if cfg else "gemini"
+    engine = "local_paddle" if raw_engine == "local" else raw_engine
+
+    # ── Choice 0: Detector Plugins (Groq, Local Qwen3-VL, Local PaddleOCR, etc.) ──
+    detected_iso, prob = _run_detector_manager_engine(engine, sample_pages, images, logger, cfg)
+    if detected_iso:
+        return detected_iso, prob
 
     # ── Choice 1: Gemini Multimodal (Legacy) ───────────────────────────
-    engine = cfg.get("auto_detect_engine", "gemini") if cfg else "gemini"
     if engine == "gemini":
         google_key = cfg.get("google_api_key") if cfg else None
         if google_key:
@@ -333,305 +363,22 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
         else:
             logger.warning("  Auto-detect: Google Cloud Vision selected but no JSON key found in config/.")
 
-    # ── Choice 3: Fallback / Manual Selection: Local EasyOCR ─────────────────
-    if engine == "local" or True: # Fallback to local if others fail
-        if engine != "local":
-            logger.info("  Auto-detect: falling back to local OCR...")
-        
-        try:
-            import easyocr
-        except ImportError:
-            logger.error("easyocr not installed. Cannot auto-detect language.")
-            return None, 0.0
+    # ── Choice 2.5: Local Qwen3-VL Fallback (when cloud engines fail/rate-limit) ─
+    if engine not in ("local_qwen3_vl", "local_paddle"):
+        logger.info("  Auto-detect: falling back to local Qwen3-VL-2B...")
+        detected_iso, prob = _run_detector_manager_engine("local_qwen3_vl", sample_pages, images, logger, cfg)
+        if detected_iso:
+            return detected_iso, prob
 
-        from core.model_paths import easyocr_dir as _get_easyocr_dir
-        easyocr_dir = str(_get_easyocr_dir())
-        os.makedirs(easyocr_dir, exist_ok=True)
-        has_local_weights = any(Path(easyocr_dir).glob("*.pth"))
-        _kwargs = dict(
-            gpu=True,
-            model_storage_directory=easyocr_dir,
-            verbose=False,
-            download_enabled=not has_local_weights,
-        )
+    # ── Choice 3: Lightweight Offline Fallback: Intelligent PaddleOCR PP-OCRv5 ──
+    if engine != "local_paddle":
+        logger.info("  Auto-detect: falling back to local PaddleOCR (PP-OCRv5)...")
+        detected_iso, prob = _run_detector_manager_engine("local_paddle", sample_pages, images, logger, cfg)
+        if detected_iso:
+            return detected_iso, prob
 
-        def _count_scripts(text: str) -> Tuple[int, int, int]:
-            """Return (kana_count, hangul_count, han_count) for script-based fallback scoring."""
-            kana_count = 0
-            hangul_count = 0
-            han_count = 0
-
-            for ch in text:
-                cp = ord(ch)
-                # Hiragana + Katakana + Katakana Phonetic Extensions + Halfwidth Katakana
-                if (
-                    0x3040 <= cp <= 0x309F
-                    or 0x30A0 <= cp <= 0x30FF
-                    or 0x31F0 <= cp <= 0x31FF
-                    or 0xFF66 <= cp <= 0xFF9D
-                ):
-                    kana_count += 1
-                # Hangul Jamo + Hangul Syllables
-                elif (0x1100 <= cp <= 0x11FF) or (0xAC00 <= cp <= 0xD7AF):
-                    hangul_count += 1
-                # CJK Unified Ideographs (Han)
-                elif 0x4E00 <= cp <= 0x9FFF:
-                    han_count += 1
-
-            return kana_count, hangul_count, han_count
-
-        # Hint sets for Simplified vs Traditional Chinese disambiguation.
-        simplified_hint_chars = set("这为么国发后里学车门东风会点开关体实战业进气边话乐书画云龙岛广台电万与汉马")
-        traditional_hint_chars = set("這為麼國發後裡學車門東風會點開關體實戰業進氣邊話樂書畫雲龍島廣臺電萬與漢馬")
-
-        def _count_zh_variant_hints(text: str) -> Tuple[int, int]:
-            simplified_hits = sum(1 for ch in text if ch in simplified_hint_chars)
-            traditional_hits = sum(1 for ch in text if ch in traditional_hint_chars)
-            return simplified_hits, traditional_hits
-
-        # Language groups ordered by likelihood for manga/manhwa/manhua.
-        LANG_GROUPS = [
-            (['ja', 'en'], "Japanese + English", "ja"),
-            (['ko', 'en'], "Korean + English", "ko"),
-            (['ch_sim', 'en'], "Chinese (Simplified) + English", "zh-cn"),
-            (['ch_tra', 'en'], "Chinese (Traditional) + English", "zh-tw"),
-        ]
-
-        best_overall_lang = None
-        best_overall_prob = 0.0
-        group_scores = {}
-
-        for lang_list, group_name, group_code in LANG_GROUPS:
-            logger.info("  Auto-detect: trying %s ...", group_name)
-            try:
-                reader = easyocr.Reader(lang_list, **_kwargs)
-            except Exception as e:
-                logger.warning("  Skipping group %s: %s", group_name, e)
-                continue
-
-            # Run OCR on sample pages with this reader
-            group_text = ""
-            gpu_failed = False
-            for img_path in sample_pages:
-                try:
-                    import numpy as np
-                    from PIL import Image
-                    with Image.open(img_path) as im:
-                        img_input = np.array(im.convert("RGB"))
-                    results = reader.readtext(img_input, detail=0)
-                    group_text += "\n" + "\n".join(results)
-                except Exception as ocr_err:
-                    logger.warning("  Auto-detect local OCR error on %s (%s): %s", os.path.basename(img_path), group_name, ocr_err)
-                    gpu_failed = True
-
-            # Free GPU reader before trying CPU fallback or loading next group
-            del reader
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
-
-            # If GPU EasyOCR failed with an exception and produced no text, retry on CPU
-            if gpu_failed and not group_text.strip():
-                try:
-                    cpu_kwargs = {**_kwargs, "gpu": False}
-                    cpu_reader = easyocr.Reader(lang_list, **cpu_kwargs)
-                    for img_path in sample_pages:
-                        try:
-                            import numpy as np
-                            from PIL import Image
-                            with Image.open(img_path) as im:
-                                img_input = np.array(im.convert("RGB"))
-                            results = cpu_reader.readtext(img_input, detail=0)
-                            group_text += "\n" + "\n".join(results)
-                        except Exception as cpu_err:
-                            logger.warning("  Auto-detect CPU fallback failed on %s: %s", os.path.basename(img_path), cpu_err)
-                    del cpu_reader
-                except Exception as cpu_init_err:
-                    logger.warning("  Auto-detect CPU fallback init failed (%s): %s", group_name, cpu_init_err)
-
-            # Check this group's text independently using script-aware scoring.
-            if len(group_text.strip()) > 5:
-                kana_count, hangul_count, han_count = _count_scripts(group_text)
-                total_cjk = kana_count + hangul_count + han_count
-                simplified_hits, traditional_hits = _count_zh_variant_hints(group_text)
-
-                group_prob = 0.0
-
-                if group_code == "ja":
-                    if kana_count >= 2:
-                        group_prob = min(0.98, 0.70 + (kana_count / max(1, total_cjk)))
-                    elif kana_count == 1 and han_count > 0:
-                        group_prob = 0.65
-                    else:
-                        group_prob = 0.20 if han_count > 0 else 0.0
-                elif group_code == "ko":
-                    # Be conservative: Korean false positives can appear when OCR hallucinates Hangul.
-                    if hangul_count >= 30:
-                        group_prob = min(0.98, 0.72 + (hangul_count / max(1, total_cjk)))
-                    elif hangul_count >= 12:
-                        group_prob = min(0.90, 0.64 + (hangul_count / max(1, total_cjk)) * 0.20)
-                    elif hangul_count >= 2:
-                        group_prob = 0.62
-                    elif hangul_count == 1:
-                        group_prob = 0.55
-                    else:
-                        group_prob = 0.02 if total_cjk > 0 else 0.0
-                else:  # zh-cn / zh-tw
-                    if han_count >= 2:
-                        # Keep Han-only confidence conservative; variant hints can boost later.
-                        group_prob = min(0.82, 0.48 + (han_count / max(1, total_cjk)) * 0.34)
-                    elif han_count == 1:
-                        group_prob = 0.45
-                    else:
-                        group_prob = 0.02 if total_cjk > 0 else 0.0
-
-                    # Penalize Chinese group confidence when kana/hangul clearly appears.
-                    if kana_count > 0 or hangul_count > 0:
-                        group_prob *= 0.50
-
-                    hint_total = simplified_hits + traditional_hits
-                    if hint_total > 0:
-                        if group_code == "zh-cn":
-                            variant_match = simplified_hits / hint_total
-                        else:  # zh-tw
-                            variant_match = traditional_hits / hint_total
-
-                        # Boost by variant consistency, but avoid unrealistically high certainty.
-                        group_prob = min(0.93, group_prob * (0.80 + 0.40 * variant_match))
-                    else:
-                        # If no differentiating hints, keep a slight default preference for zh-cn.
-                        group_prob *= 0.90 if group_code == "zh-cn" else 0.82
-
-                logger.info(
-                    "  Auto-detect result for %s: %s (%.1f%%) [kana=%d, hangul=%d, han=%d, simp=%d, trad=%d]",
-                    group_name,
-                    group_code,
-                    group_prob * 100,
-                    kana_count,
-                    hangul_count,
-                    han_count,
-                    simplified_hits,
-                    traditional_hits,
-                )
-
-                group_scores[group_code] = {
-                    "prob": group_prob,
-                    "kana": kana_count,
-                    "hangul": hangul_count,
-                    "han": han_count,
-                    "simp": simplified_hits,
-                    "trad": traditional_hits,
-                    "total_cjk": total_cjk,
-                }
-
-                if group_prob > best_overall_prob:
-                    best_overall_prob = group_prob
-                    best_overall_lang = group_code
-
-                if best_overall_prob >= 0.95:
-                    break
-
-        # Resolve known JP/KO ambiguity caused by model hallucinations.
-        ja_score = group_scores.get("ja")
-        ko_score = group_scores.get("ko")
-        if ja_score and ko_score and ja_score["prob"] >= 0.85 and ko_score["prob"] >= 0.85:
-            # Korean should dominate when hangul evidence is much stronger than kana evidence.
-            if ko_score["hangul"] >= 8 and ko_score["hangul"] >= ja_score["kana"] * 3:
-                logger.warning(
-                    "  Auto-detect conflict (ja=%.1f%%, ko=%.1f%%). Choosing ko due to dominant hangul evidence.",
-                    ja_score["prob"] * 100,
-                    ko_score["prob"] * 100,
-                )
-                best_overall_lang = "ko"
-                best_overall_prob = max(best_overall_prob, ko_score["prob"])
-            # Japanese text usually appears as kana+han mixed; prioritize this pattern when kana is meaningful.
-            elif ja_score["kana"] >= 3 and ja_score["han"] >= 1 and ja_score["kana"] * 2 >= ko_score["hangul"]:
-                logger.warning(
-                    "  Auto-detect conflict (ja=%.1f%%, ko=%.1f%%). Choosing ja due to kana+han pattern.",
-                    ja_score["prob"] * 100,
-                    ko_score["prob"] * 100,
-                )
-                best_overall_lang = "ja"
-                best_overall_prob = max(best_overall_prob, ja_score["prob"])
-            # If scripts are mixed/noisy, trust larger probability only when margin is clear.
-            elif abs(ja_score["prob"] - ko_score["prob"]) >= 0.08:
-                logger.warning(
-                    "  Auto-detect conflict (ja=%.1f%%, ko=%.1f%%). Using larger score due to clear probability margin.",
-                    ja_score["prob"] * 100,
-                    ko_score["prob"] * 100,
-                )
-                if ko_score["prob"] > ja_score["prob"]:
-                    best_overall_lang = "ko"
-                    best_overall_prob = max(best_overall_prob, ko_score["prob"])
-                else:
-                    best_overall_lang = "ja"
-                    best_overall_prob = max(best_overall_prob, ja_score["prob"])
-
-        # Resolve zh-CN vs zh-TW ambiguity when both are plausible.
-        zh_cn_score = group_scores.get("zh-cn")
-        zh_tw_score = group_scores.get("zh-tw")
-        if zh_cn_score and zh_tw_score and zh_cn_score["prob"] >= 0.50 and zh_tw_score["prob"] >= 0.50:
-            cn_diff = zh_cn_score["simp"] - zh_cn_score["trad"]
-            tw_diff = zh_tw_score["trad"] - zh_tw_score["simp"]
-
-            if cn_diff > tw_diff and cn_diff > 0:
-                logger.warning(
-                    "  Auto-detect conflict (zh-cn=%.1f%%, zh-tw=%.1f%%). Choosing zh-cn due to simplified hints.",
-                    zh_cn_score["prob"] * 100,
-                    zh_tw_score["prob"] * 100,
-                )
-                best_overall_lang = "zh-cn"
-                best_overall_prob = max(best_overall_prob, zh_cn_score["prob"])
-
-        # Prevent Han-only Chinese OCR from overriding clear Japanese kana evidence.
-        if best_overall_lang in ("zh-cn", "zh-tw") and ja_score:
-            ja_total = ja_score["kana"] + ja_score["han"]
-            kana_ratio = ja_score["kana"] / max(1, ja_total)
-            if (
-                ja_score["kana"] >= 3
-                and ja_score["prob"] >= 0.80
-                and kana_ratio >= 0.12
-                and (best_overall_prob - ja_score["prob"]) <= 0.15
-            ):
-                logger.warning(
-                    "  Auto-detect conflict (ja=%.1f%%, %s=%.1f%%). Choosing ja due to clear kana evidence.",
-                    ja_score["prob"] * 100,
-                    best_overall_lang,
-                    best_overall_prob * 100,
-                )
-                best_overall_lang = "ja"
-                best_overall_prob = max(best_overall_prob, ja_score["prob"])
-            elif tw_diff > cn_diff and tw_diff > 0:
-                logger.warning(
-                    "  Auto-detect conflict (zh-cn=%.1f%%, zh-tw=%.1f%%). Choosing zh-tw due to traditional hints.",
-                    zh_cn_score["prob"] * 100,
-                    zh_tw_score["prob"] * 100,
-                )
-                best_overall_lang = "zh-tw"
-                best_overall_prob = max(best_overall_prob, zh_tw_score["prob"])
-            else:
-                logger.warning(
-                    "  Auto-detect conflict (zh-cn=%.1f%%, zh-tw=%.1f%%). Ambiguous Han text; defaulting to zh-cn.",
-                    zh_cn_score["prob"] * 100,
-                    zh_tw_score["prob"] * 100,
-                )
-                best_overall_lang = "zh-cn"
-                best_overall_prob = max(best_overall_prob, zh_cn_score["prob"])
-
-    if best_overall_prob >= 0.90:
-        return best_overall_lang, best_overall_prob
-
-    # Fallback: take the best guess if it's somewhat confident
-    if best_overall_lang and best_overall_prob > 0.50:
-        logger.info("  Auto-detect fallback guess: %s (%.1f%%)",
-                    best_overall_lang, best_overall_prob * 100)
-        return best_overall_lang, best_overall_prob
-
-    logger.warning("  Could not detect language confidently (max confidence %.1f%%).", best_overall_prob * 100)
-    return None, best_overall_prob
+    logger.warning("  Could not detect language confidently across sampled pages.")
+    return None, 0.0
 
 
 # ── Main batch logic ───────────────────────────────────────────────────────────

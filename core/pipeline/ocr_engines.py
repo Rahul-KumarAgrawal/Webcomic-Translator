@@ -12,6 +12,93 @@ from core.pipeline.types import BubbleRegion
 logger = logging.getLogger("core.inpainter")
 
 
+def load_qwen3_vl_model(device: str = "cuda", min_pixels: int = 16 * 32 * 32, max_pixels: int = 384 * 32 * 32):
+    """Load local Qwen3-VL-2B-Instruct (4-bit BNB NF4) and its AutoProcessor."""
+    import torch
+    import torch.nn as nn
+    from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
+
+    model_dir = ocr_path("qwen3-vl-2b-4bit")
+    if not (model_dir / "model.safetensors").exists():
+        logger.info("[Qwen3-VL] Local 4-bit weights missing at %s; downloading...", model_dir)
+        from huggingface_hub import snapshot_download
+
+        model_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_download(repo_id="unsloth/Qwen3-VL-2B-Instruct-bnb-4bit", local_dir=str(model_dir))
+
+    logger.info("[Modular] [VRAM] Loading Qwen3-VL-2B-Instruct (4-bit NF4)...")
+    processor = AutoProcessor.from_pretrained(
+        str(model_dir),
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+        local_files_only=True,
+    )
+    if hasattr(processor, "tokenizer"):
+        processor.tokenizer.padding_side = "left"
+
+    # In transformers 5.x + Qwen3VL, `visual` sits under `model.visual`, so
+    # checkpoint `llm_int8_skip_modules` ("visual") must also include "model.visual"
+    # to prevent transformers from wrapping bfloat16 vision layers into Linear4bit (uint8).
+    model_cfg = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
+    qc = getattr(model_cfg, "quantization_config", None)
+    if isinstance(qc, dict):
+        skips = list(qc.get("llm_int8_skip_modules") or [])
+        for extra in (
+            "model.visual",
+            "model.visual.merger",
+            "model.visual.deepstack_merger_list",
+            "model.multi_modal_projector",
+        ):
+            if extra not in skips:
+                skips.append(extra)
+        qc["llm_int8_skip_modules"] = skips
+
+    load_kwargs = {
+        "config": model_cfg,
+        "attn_implementation": "sdpa",
+        "low_cpu_mem_usage": True,
+        "local_files_only": True,
+    }
+    if str(device).startswith("cuda"):
+        load_kwargs["device_map"] = "auto"
+
+    model = Qwen3VLForConditionalGeneration.from_pretrained(
+        str(model_dir), **load_kwargs
+    ).eval()
+
+    # Unwrap any unquantized 2D float weights that transformers 5.x wraps as Linear4bit
+    for _pname, parent in list(model.named_modules()):
+        for child_name, mod in list(parent.named_children()):
+            if type(mod).__name__ == "Linear4bit" and getattr(mod, "weight", None) is not None:
+                w = mod.weight
+                if w.ndim == 2 and w.shape[1] != 1 and w.is_floating_point():
+                    lin = nn.Linear(
+                        w.shape[1], w.shape[0], bias=(mod.bias is not None), device=w.device, dtype=w.dtype
+                    )
+                    with torch.no_grad():
+                        lin.weight.copy_(w)
+                        if mod.bias is not None:
+                            lin.bias.copy_(mod.bias)
+                    setattr(parent, child_name, lin)
+
+    logger.info("[Modular] Qwen3-VL-2B (4-bit) loaded.")
+    return model, processor
+
+
+def unload_qwen3_vl_model(model=None, processor=None) -> None:
+    """Release Qwen3-VL-2B references and flush CUDA cache."""
+    import gc
+    import torch
+
+    if model is not None:
+        del model
+    if processor is not None:
+        del processor
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 class OCRMixin:
     """OCR engine dispatch targets and symbol-recovery fallback for Inpainter."""
 
@@ -477,75 +564,12 @@ class OCRMixin:
         import re
         import torch
 
-        model_dir = ocr_path("qwen3-vl-2b-4bit")
-        if not (model_dir / "model.safetensors").exists():
-            logger.info("[Qwen3-VL] Local 4-bit weights missing at %s; downloading...", model_dir)
-            from huggingface_hub import snapshot_download
-
-            model_dir.mkdir(parents=True, exist_ok=True)
-            snapshot_download(repo_id="unsloth/Qwen3-VL-2B-Instruct-bnb-4bit", local_dir=str(model_dir))
-
         if not hasattr(self, "_qwen3_vl_model") or self._qwen3_vl_model is None:
-            from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
-
-            logger.info("[Modular] [VRAM] Loading Qwen3-VL-2B-Instruct (4-bit NF4)...")
-            self._qwen3_vl_processor = AutoProcessor.from_pretrained(
-                str(model_dir),
+            self._qwen3_vl_model, self._qwen3_vl_processor = load_qwen3_vl_model(
+                device=str(self.device),
                 min_pixels=16 * 32 * 32,
                 max_pixels=384 * 32 * 32,
-                local_files_only=True,
             )
-            if hasattr(self._qwen3_vl_processor, "tokenizer"):
-                self._qwen3_vl_processor.tokenizer.padding_side = "left"
-
-            # In transformers 5.x + Qwen3VL, `visual` sits under `model.visual`, so
-            # checkpoint `llm_int8_skip_modules` ("visual") must also include "model.visual"
-            # to prevent transformers from wrapping bfloat16 vision layers into Linear4bit (uint8).
-            model_cfg = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
-            qc = getattr(model_cfg, "quantization_config", None)
-            if isinstance(qc, dict):
-                skips = list(qc.get("llm_int8_skip_modules") or [])
-                for extra in (
-                    "model.visual",
-                    "model.visual.merger",
-                    "model.visual.deepstack_merger_list",
-                    "model.multi_modal_projector",
-                ):
-                    if extra not in skips:
-                        skips.append(extra)
-                qc["llm_int8_skip_modules"] = skips
-
-            load_kwargs = {
-                "config": model_cfg,
-                "attn_implementation": "sdpa",
-                "low_cpu_mem_usage": True,
-                "local_files_only": True,
-            }
-            if str(self.device).startswith("cuda"):
-                load_kwargs["device_map"] = "auto"
-
-            self._qwen3_vl_model = Qwen3VLForConditionalGeneration.from_pretrained(
-                str(model_dir), **load_kwargs
-            ).eval()
-
-            # Unwrap any unquantized 2D float weights that transformers 5.x wraps as Linear4bit
-            import torch.nn as nn
-
-            for _pname, parent in list(self._qwen3_vl_model.named_modules()):
-                for child_name, mod in list(parent.named_children()):
-                    if type(mod).__name__ == "Linear4bit" and getattr(mod, "weight", None) is not None:
-                        w = mod.weight
-                        if w.ndim == 2 and w.shape[1] != 1 and w.is_floating_point():
-                            lin = nn.Linear(
-                                w.shape[1], w.shape[0], bias=(mod.bias is not None), device=w.device, dtype=w.dtype
-                            )
-                            with torch.no_grad():
-                                lin.weight.copy_(w)
-                                if mod.bias is not None:
-                                    lin.bias.copy_(mod.bias)
-                            setattr(parent, child_name, lin)
-
-            logger.info("[Modular] Qwen3-VL-2B (4-bit) loaded.")
 
         src_lang = (self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or "").lower()
         lang_tag = ""

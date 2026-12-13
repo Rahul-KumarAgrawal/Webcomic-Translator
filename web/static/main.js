@@ -1507,7 +1507,7 @@ async function initSettingsLoader() {
     setInput("output_folder", cfg.output_folder);
     setSelect("gpu_device", cfg.gpu_device);
     setSelect("ocr_engine", cfg.ocr_engine);
-    setSelect("auto_detect_engine", cfg.auto_detect_engine);
+    setSelect("auto_detect_engine", cfg.auto_detect_engine === "local" ? "local_paddle" : cfg.auto_detect_engine);
     setSelect("detection_engine", cfg.detection_engine);
     setSelect("inpaint_engine", cfg.inpaint_engine);
     setSelect("source_lang", cfg.source_lang);
