@@ -524,6 +524,73 @@ function updateReviewProgressUI() {
   }
 }
 
+// ── Page jumper (Review UI) ──────────────────────────────────────────────────
+function initPageJumper() {
+  const bar = document.getElementById("review-jump-bar");
+  const inputEl = document.getElementById("jump-page-input");
+  const goBtn = document.getElementById("jump-page-go");
+  if (!bar || !inputEl) return;
+
+  const headers = Array.from(document.querySelectorAll(".page-group-header[data-page]"));
+  if (!headers.length) {
+    bar.style.display = "none";
+    return;
+  }
+
+  const pages = headers.map(h => parseInt(h.dataset.page, 10)).filter(n => !Number.isNaN(n));
+  const headerByPage = new Map();
+  headers.forEach(h => headerByPage.set(parseInt(h.dataset.page, 10), h));
+
+  inputEl.min = String(pages[0]);
+  inputEl.max = String(pages[pages.length - 1]);
+  inputEl.title = `Pages ${pages[0]}–${pages[pages.length - 1]}`;
+
+  function jumpToPage(rawTarget) {
+    const requested = parseInt(rawTarget, 10);
+    if (Number.isNaN(requested)) return;
+
+    let targetPage = requested;
+    if (!headerByPage.has(targetPage)) {
+      // Find closest page that has bubbles
+      targetPage = pages.reduce((best, p) =>
+        Math.abs(p - requested) < Math.abs(best - requested) ? p : best, pages[0]
+      );
+      showToast(`Page ${requested} has no bubbles — jumped to nearest Page ${targetPage}`, "info");
+    }
+
+    const header = headerByPage.get(targetPage);
+    if (!header) return;
+
+    const stickyCard = document.getElementById("review-progress-card");
+    const stickyOffset = stickyCard ? stickyCard.getBoundingClientRect().height + 14 : 20;
+    const topY = header.getBoundingClientRect().top + window.scrollY - stickyOffset;
+    window.scrollTo({ top: Math.max(0, topY), behavior: "smooth" });
+
+    header.classList.remove("page-jump-highlight");
+    void header.offsetWidth;
+    header.classList.add("page-jump-highlight");
+
+    inputEl.value = String(targetPage);
+  }
+
+  if (goBtn) {
+    goBtn.addEventListener("click", () => jumpToPage(inputEl.value));
+  }
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      jumpToPage(inputEl.value);
+    }
+  });
+
+  // Support ?page=N or #page-N on initial load
+  const params = new URLSearchParams(window.location.search);
+  const queryPage = params.get("page");
+  const hashMatch = window.location.hash.match(/^#page-(\d+)$/);
+  if (queryPage) jumpToPage(queryPage);
+  else if (hashMatch) jumpToPage(hashMatch[1]);
+}
+
 // ── Bubble review ─────────────────────────────────────────────────────────────
 function initBubbleReview() {
   document.querySelectorAll(".btn-approve").forEach(btn => {
@@ -1619,6 +1686,7 @@ async function initRemoteReviewLoader() {
         document.querySelector(".main-content").innerHTML = newMain.innerHTML;
         // Re-bind listeners for newly injected DOM
         initReviewProgress();
+        initPageJumper();
         initBubbleReview();
         initRerender();
         initBulkLLMTranslator();
@@ -1669,6 +1737,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initMITToggle();
   initDeleteOutput();
   initReviewProgress();
+  initPageJumper();
   initBubbleReview();
   initFontUpload();
   initRerender();

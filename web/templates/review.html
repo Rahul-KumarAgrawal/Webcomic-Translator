@@ -61,8 +61,8 @@
             background: var(--bg-surface);
             border: 1px solid var(--border);
             border-radius: var(--radius-lg);
-            padding: 14px 22px;
-            margin-bottom: 20px;
+            padding: 10px 18px;
+            margin-bottom: 16px;
             box-shadow: 0 6px 28px hsl(222, 30%, 4%, 0.7);
             backdrop-filter: blur(10px);
             transition: all 0.3s ease;
@@ -72,7 +72,7 @@
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 8px;
+            margin-bottom: 6px;
         }
 
         .review-progress-card .review-progress-label {
@@ -116,7 +116,7 @@
         .review-progress-track {
             background: var(--bg-elevated);
             border-radius: 99px;
-            height: 10px;
+            height: 7px;
             overflow: hidden;
             position: relative;
         }
@@ -193,6 +193,59 @@
             margin-left: 6px;
         }
 
+        /* ── Page Jump Toolbar ──────────────────────────── */
+        .review-jump-bar {
+            display: flex;
+            align-items: center;
+            justify-content: flex-start;
+            gap: 8px;
+            margin-top: 8px;
+            padding-top: 8px;
+            border-top: 1px solid var(--border);
+        }
+
+        .review-jump-group {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: nowrap;
+        }
+
+        .review-jump-label {
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: var(--text-secondary);
+            white-space: nowrap;
+        }
+
+        input.review-jump-input {
+            background: var(--bg-elevated);
+            color: var(--text-primary);
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            padding: 4px 8px;
+            font-size: 0.8rem;
+            width: 84px;
+            flex-shrink: 0;
+        }
+
+        input.review-jump-input:focus {
+            outline: none;
+            border-color: var(--accent);
+        }
+
+        @keyframes pageFlash {
+            0% { background: rgba(99, 102, 241, 0.28); }
+            100% { background: transparent; }
+        }
+
+        .page-group-header.page-jump-highlight {
+            animation: pageFlash 1.4s ease-out;
+            border-radius: var(--radius-sm);
+            padding-left: 8px;
+            padding-right: 8px;
+        }
+
         @media (max-width: 900px) {
             .bubble-card {
                 grid-template-columns: 1fr;
@@ -250,6 +303,15 @@
                 <div class="review-progress-track">
                     <div class="review-progress-fill" id="rp-fill" style="width:0%"></div>
                 </div>
+                <div class="review-jump-bar" id="review-jump-bar">
+                    <div class="review-jump-group">
+                        <span class="review-jump-label">🔎 Jump to Page</span>
+                        <input type="number" class="review-jump-input" id="jump-page-input" min="1"
+                            placeholder="Page #" aria-label="Page number">
+                        <button type="button" class="btn btn-primary btn-sm" id="jump-page-go"
+                            style="padding: 4px 12px; font-size: 0.78rem;">Go</button>
+                    </div>
+                </div>
             </div>
 
             <div class="alert alert-info" style="margin-bottom:20px">
@@ -295,7 +357,7 @@
                 %}
                 {% set card_class = 'low-conf' if conf < threshold else '' %} {% set page_num=b.page_num|default(0)|int
                     %} {# Page group header whenever page number changes #} {% if page_num !=ns.last_page %} {% set
-                    ns.last_page=page_num %} <div class="page-group-header"
+                    ns.last_page=page_num %} <div class="page-group-header" id="page-header-{{ page_num }}" data-page="{{ page_num }}"
                     style="display: flex; justify-content: space-between; align-items: center;">
                     <span>📄 Page {{ page_num }}</span>
                     <div style="display: flex; gap: 8px;">
