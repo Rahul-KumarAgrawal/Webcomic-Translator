@@ -16,12 +16,14 @@ locations (./Pipeline Koharu/, ./model/) if present, so nothing breaks.
 """
 
 import os
+import tempfile
 from pathlib import Path
 
 _ROOT = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 ROOT_DIR = _ROOT
 MODELS_DIR = _ROOT / "models"
+TEMP_DIR = _ROOT / "temp"
 
 DETECTION_DIR = MODELS_DIR / "detection"
 OCR_DIR = MODELS_DIR / "ocr"
@@ -57,6 +59,7 @@ def ensure_unified_dirs() -> None:
         TORCH_CACHE_DIR,
         PADDLE_CACHE_DIR,
         EASYOCR_DIR,
+        TEMP_DIR,
     ):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -157,8 +160,14 @@ def sam_checkpoint_path() -> Path:
 
 
 def configure_cache_env() -> None:
-    """Point MIT, HuggingFace, Torch, and Paddle env vars at ./models/."""
+    """Point MIT, HuggingFace, Torch, Paddle, and Python temp env vars at ./models/ and ./temp/."""
     ensure_unified_dirs()
+    temp_str = str(TEMP_DIR)
+    os.environ["TEMP"] = temp_str
+    os.environ["TMP"] = temp_str
+    os.environ["TMPDIR"] = temp_str
+    tempfile.tempdir = temp_str
+
     os.environ.setdefault("MIT_MODELS_DIR", str(MODELS_DIR))
     os.environ.setdefault("HF_HOME", str(HF_CACHE_DIR))
     os.environ.setdefault("HUGGINGFACE_HUB_CACHE", str(HF_CACHE_DIR))

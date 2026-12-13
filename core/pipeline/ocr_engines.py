@@ -266,34 +266,34 @@ class OCRMixin:
             region.confidence = 0.90 if region.source_text else 0.0
         return regions
 
-    def _run_hayai_ocr(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
-        """Hayai OCR v2.7 Supernova (JPN / CHN / KOR / ENG)."""
-        if not regions:
-            return regions
-
+    def _ensure_hayai_loaded(self) -> None:
+        """Lazy-load Hayai OCR v2.7 Supernova model and processor."""
+        if hasattr(self, "_hayai_model") and self._hayai_model is not None:
+            return
         model_dir = ocr_path("hayai-ocr-v2.7-supernova")
         if not (model_dir / "model.safetensors").exists():
             raise FileNotFoundError(f"hayai-ocr-v2.7-supernova missing at {model_dir}")
 
-        if not hasattr(self, "_hayai_model") or self._hayai_model is None:
-            from transformers import AutoModel, AutoProcessor
+        from transformers import AutoModel, AutoProcessor
 
-            logger.info("[Modular] [VRAM] Loading Hayai OCR v2.7 Supernova (JPN/CHN/KOR/ENG)...")
-            self._hayai_model = (
-                AutoModel.from_pretrained(str(model_dir), trust_remote_code=True, local_files_only=True)
-                .to(self.device)
-                .eval()
-            )
-            self._hayai_processor = AutoProcessor.from_pretrained(
-                str(model_dir), trust_remote_code=True, local_files_only=True
-            )
+        logger.info("[Modular] [VRAM] Loading Hayai OCR v2.7 Supernova (JPN/CHN/KOR/ENG)...")
+        self._hayai_model = (
+            AutoModel.from_pretrained(str(model_dir), trust_remote_code=True, local_files_only=True)
+            .to(self.device)
+            .eval()
+        )
+        self._hayai_processor = AutoProcessor.from_pretrained(
+            str(model_dir), trust_remote_code=True, local_files_only=True
+        )
 
+    def _run_hayai_batch_crops(self, crops: List[Image.Image], max_tokens: int) -> List[str]:
+        """Run Hayai OCR on a list of pre-built crops and return normalized strings."""
+        if not crops:
+            return []
         import re
         import unicodedata
 
-        crops, slices = self._build_line_aware_crops(image, regions, expand_px=4, border=10)
         use_cuda_graph = str(self.device).startswith("cuda")
-        max_tokens = 256 if any(max(r.w, r.h) > 350 and not getattr(r, "_prose_lines", None) for r in regions) else 128
         texts = self._hayai_model.ocr(
             crops,
             self._hayai_processor,
@@ -305,18 +305,61 @@ class OCRMixin:
         )
         if isinstance(texts, str):
             texts = [texts]
+        return [
+            re.sub(r"[\r\n\t]+", " ", unicodedata.normalize("NFKC", str(raw or ""))).strip()
+            for raw in texts
+        ]
 
-        norm_texts = []
-        for raw_text in texts:
-            txt = unicodedata.normalize("NFKC", str(raw_text or ""))
-            txt = re.sub(r"[\r\n\t]+", " ", txt).strip()
-            norm_texts.append(txt)
+    def _run_hayai_ocr(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
+        """Hayai OCR v2.7 Supernova (JPN / CHN / KOR / ENG)."""
+        if not regions:
+            return regions
+        self._ensure_hayai_loaded()
+        crops, slices = self._build_line_aware_crops(image, regions, expand_px=4, border=10)
+        max_tokens = 256 if any(max(r.w, r.h) > 350 and not getattr(r, "_prose_lines", None) for r in regions) else 128
+        norm_texts = self._run_hayai_batch_crops(crops, max_tokens=max_tokens)
 
         for region, (s_i, e_i) in zip(regions, slices):
             joined = self._join_prose_lines(norm_texts[s_i:e_i])
             region.source_text = joined
             region.confidence = 0.92 if joined else 0.0
         return regions
+
+    def run_hayai_ocr_batch(self, items: list) -> None:
+        """
+        Run Hayai OCR v2.7 globally across [(image, regions), ...] in large GPU batches.
+        Groups short regions (max_new_tokens=128) separately from huge regions (256).
+        """
+        if not items:
+            return
+        self._ensure_hayai_loaded()
+
+        # Collect crops grouped by max_tokens bucket: 128 vs 256
+        buckets = {128: [], 256: []}  # token_limit -> [(region, crops_list)]
+        for image, regions in items:
+            if image is None or not regions:
+                continue
+            crops, slices = self._build_line_aware_crops(image, regions, expand_px=4, border=10)
+            for region, (s_i, e_i) in zip(regions, slices):
+                reg_crops = crops[s_i:e_i]
+                tok = 256 if (max(region.w, region.h) > 350 and not getattr(region, "_prose_lines", None)) else 128
+                buckets[tok].append((region, reg_crops))
+
+        for tok_limit, entries in buckets.items():
+            if not entries:
+                continue
+            flat_crops = []
+            entry_slices = []
+            for region, reg_crops in entries:
+                s_i = len(flat_crops)
+                flat_crops.extend(reg_crops)
+                entry_slices.append((region, s_i, len(flat_crops)))
+
+            norm_texts = self._run_hayai_batch_crops(flat_crops, max_tokens=tok_limit)
+            for region, s_i, e_i in entry_slices:
+                joined = self._join_prose_lines(norm_texts[s_i:e_i])
+                region.source_text = joined
+                region.confidence = 0.92 if joined else 0.0
 
     def _run_baberu_ocr(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
         """Baberu OCR v1.2 (genshiai-daichi/baberu-ocr — JPN / CHN / ENG, ONNX)."""

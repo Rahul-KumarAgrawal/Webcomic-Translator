@@ -511,6 +511,35 @@ class InpaintMixin:
                 bg_arr = np.array(bg_color, dtype=np.float32).reshape(1, 1, 3)
                 blended = patch_np.astype(np.float32) * (1.0 - alpha) + bg_arr * alpha
                 img_np[by1:by2, bx1:bx2] = np.clip(blended, 0, 255).astype(np.uint8)
+
+                # Safety net: if mask_pts missed part of region.bbox (e.g., partial/clipped
+                # bubble contour), also clean any uncovered interior of region.bbox so raw
+                # source text is never left visible behind translated text.
+                rx1 = max(0, region.x)
+                ry1 = max(0, region.y)
+                rx2 = min(img_w, region.x + region.w)
+                ry2 = min(img_h, region.y + region.h)
+                if rx2 > rx1 and ry2 > ry1:
+                    covered_box = np.zeros((ry2 - ry1, rx2 - rx1), dtype=np.uint8)
+                    ix1, iy1 = max(rx1, bx1), max(ry1, by1)
+                    ix2, iy2 = min(rx2, bx2), min(ry2, by2)
+                    if ix2 > ix1 and iy2 > iy1:
+                        covered_box[iy1 - ry1 : iy2 - ry1, ix1 - rx1 : ix2 - rx1] = (
+                            fill_mask[iy1 - by1 : iy2 - by1, ix1 - bx1 : ix2 - bx1] > 0
+                        ).astype(np.uint8) * 255
+                    uncovered = covered_box == 0
+                    if int(np.sum(uncovered)) > max(16, int(0.08 * (rx2 - rx1) * (ry2 - ry1))):
+                        r_patch = img_np[ry1:ry2, rx1:rx2]
+                        r_dist = np.max(
+                            np.abs(r_patch.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
+                            axis=2,
+                        )
+                        # Clean contrasting text strokes (and their 2px neighborhood) inside uncovered text box
+                        stroke_mask = (uncovered & (r_dist > 35)).astype(np.uint8) * 255
+                        if np.any(stroke_mask):
+                            stroke_mask = cv2.dilate(stroke_mask, np.ones((5, 5), np.uint8))
+                            stroke_mask[~uncovered] = 0
+                            r_patch[stroke_mask > 0] = bg_color
                 return
 
         # If no bubble polygon is attached (free-floating or unsegmented angled bubble),

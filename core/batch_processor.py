@@ -28,6 +28,9 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+from core.model_paths import configure_cache_env
+configure_cache_env()
+
 from core.cbz_handler import extract_cbz, repack_cbz
 from core.inpainter import Inpainter
 from core.notifier import notify_batch_done, notify_finetune_done
@@ -673,6 +676,7 @@ def process_cbz(
 
     logger.info("━━━ Processing: %s ━━━", cbz_name)
     tmp_dir = None
+    output_tmp = None
 
     # ── Branch: MIT full pipeline vs. existing pipeline ────────────────────────
     use_mit = cfg.get("use_mit_pipeline", False)
@@ -820,9 +824,135 @@ def process_cbz(
     finally:
         if tmp_dir:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+        if output_tmp:
+            shutil.rmtree(output_tmp, ignore_errors=True)
 
 
 # ── Chunk reassembly (trim overlap for clean output) ────────────────────────
+
+def _find_safe_seam(h_A: int, actual_overlap: int, bubbles_A: list, bubbles_B: list) -> int:
+    """Find a vertical cut position inside *actual_overlap* that avoids cutting any bubble."""
+    if actual_overlap <= 0:
+        return 0
+
+    def _region_y_bounds(region, use_mask: bool) -> tuple:
+        if use_mask:
+            pts = getattr(region, "mask_pts", None)
+            if pts is not None and len(pts) >= 3:
+                ys = [p[1] for p in pts]
+                return int(min(ys)), int(max(ys))
+        return int(region.y), int(region.y + region.h)
+
+    def _best_gap(use_mask: bool, paddings: tuple):
+        for padding in paddings:
+            intervals = []
+
+            for region in bubbles_A:
+                ry1, ry2 = _region_y_bounds(region, use_mask)
+                y_start = ry1 - (h_A - actual_overlap) - padding
+                y_end = ry2 - (h_A - actual_overlap) + padding
+                if y_end > 0 and y_start < actual_overlap:
+                    intervals.append([max(0, y_start), min(actual_overlap, y_end)])
+
+            for region in bubbles_B:
+                ry1, ry2 = _region_y_bounds(region, use_mask)
+                y_start = ry1 - padding
+                y_end = ry2 + padding
+                if y_end > 0 and y_start < actual_overlap:
+                    intervals.append([max(0, y_start), min(actual_overlap, y_end)])
+
+            if not intervals:
+                return actual_overlap // 2
+
+            intervals.sort(key=lambda x: x[0])
+            merged = []
+            for iv in intervals:
+                if not merged or iv[0] > merged[-1][1]:
+                    merged.append(iv)
+                else:
+                    merged[-1][1] = max(merged[-1][1], iv[1])
+
+            gaps = []
+            if merged[0][0] > 0:
+                gaps.append((0, merged[0][0]))
+            for i in range(len(merged) - 1):
+                gaps.append((merged[i][1], merged[i + 1][0]))
+            if merged[-1][1] < actual_overlap:
+                gaps.append((merged[-1][1], actual_overlap))
+
+            if gaps:
+                best_gap = max(gaps, key=lambda g: g[1] - g[0])
+                return (best_gap[0] + best_gap[1]) // 2
+        return None
+
+    # 1. Prefer cutting cleanly outside full bubble polygons (avoids slicing bubble borders & English text)
+    seam = _best_gap(use_mask=True, paddings=(30, 15, 0))
+    if seam is not None:
+        return seam
+
+    # 2. If bubble outlines overlap in Y, fall back to cutting cleanly between text boxes
+    seam = _best_gap(use_mask=False, paddings=(50, 30, 15, 0))
+    if seam is not None:
+        return seam
+
+    return actual_overlap // 2
+
+
+def _compute_chunk_seams(chunk_meta: dict, bubbles_by_chunk: dict) -> list:
+    """Return per-boundary seam offsets (reusing cached seams if already computed)."""
+    chunks_info = chunk_meta.get("chunks", [])
+    num_chunks = len(chunks_info)
+    overlap = chunk_meta.get("chunk_overlap", 0)
+    if num_chunks <= 1 or overlap <= 0:
+        return []
+
+    cached = chunk_meta.get("seams")
+    if isinstance(cached, list) and len(cached) == num_chunks - 1:
+        return cached
+
+    seams = []
+    for idx in range(num_chunks - 1):
+        cinfo_A = chunks_info[idx]
+        cinfo_B = chunks_info[idx + 1]
+        h_A = cinfo_A["y_end"] - cinfo_A["y_start"]
+        actual_overlap = cinfo_A["y_end"] - cinfo_B["y_start"]
+        if actual_overlap <= 0:
+            seams.append(0)
+            continue
+        seams.append(_find_safe_seam(
+            h_A, actual_overlap,
+            bubbles_by_chunk.get(idx, []),
+            bubbles_by_chunk.get(idx + 1, []),
+        ))
+    return seams
+
+
+def _chunk_kept_y_range(idx: int, chunk_meta: dict, seams: list) -> tuple:
+    """Return (keep_top, keep_bottom) in chunk-local y coords after seam trimming."""
+    chunks_info = chunk_meta.get("chunks", [])
+    num_chunks = len(chunks_info)
+    cinfo = chunks_info[idx]
+    h = cinfo["y_end"] - cinfo["y_start"]
+    keep_top = 0
+    keep_bottom = h
+
+    if idx > 0:
+        actual_overlap = chunks_info[idx - 1]["y_end"] - cinfo["y_start"]
+        if actual_overlap > 0:
+            keep_top = seams[idx - 1]
+    if idx < num_chunks - 1:
+        actual_overlap = cinfo["y_end"] - chunks_info[idx + 1]["y_start"]
+        if actual_overlap > 0:
+            keep_bottom = h - (actual_overlap - seams[idx])
+    return keep_top, keep_bottom
+
+
+def _region_in_kept_range(region, idx: int, num_chunks: int, keep_top: int, keep_bottom: int) -> bool:
+    cy = region.y + region.h * 0.5
+    if idx == num_chunks - 1:
+        return keep_top <= cy <= keep_bottom
+    return keep_top <= cy < keep_bottom
+
 
 def _reassemble_chunks(output_dir: str, chunk_meta: dict, logger: logging.Logger, all_bubble_results: list = None):
     """
@@ -830,8 +960,8 @@ def _reassemble_chunks(output_dir: str, chunk_meta: dict, logger: logging.Logger
     final output has no duplicated content.
 
     Strategy: for each pair of adjacent chunks, split the overlap zone at
-    its midpoint. The earlier chunk keeps its top portion (up to the mid-
-    point), and the later chunk keeps its bottom portion (from the midpoint
+    a bubble-free safe seam. The earlier chunk keeps its top portion (up to
+    the seam), and the later chunk keeps its bottom portion (from the seam
     down). This gives the cleanest seam because each bubble is fully
     contained in the chunk where it appeared most completely.
     """
@@ -844,58 +974,6 @@ def _reassemble_chunks(output_dir: str, chunk_meta: dict, logger: logging.Logger
     if num_chunks <= 1 or overlap <= 0:
         return
 
-    # Helper: Pre-calculate safe seams for each overlap zone
-    def _find_safe_seam(h_A: int, actual_overlap: int, bubbles_A: list, bubbles_B: list) -> int:
-        if actual_overlap <= 0:
-            return 0
-            
-        # Try decreasing padding until we find a gap. 
-        # Large padding (50) ensures we never cut through overflowing English text.
-        for padding in [50, 30, 15, 0]:
-            intervals = []
-            
-            for region in bubbles_A:
-                y_start = region.y - (h_A - actual_overlap) - padding
-                y_end = (region.y + region.h) - (h_A - actual_overlap) + padding
-                if y_end > 0 and y_start < actual_overlap:
-                    intervals.append([max(0, y_start), min(actual_overlap, y_end)])
-                    
-            for region in bubbles_B:
-                y_start = region.y - padding
-                y_end = (region.y + region.h) + padding
-                if y_end > 0 and y_start < actual_overlap:
-                    intervals.append([max(0, y_start), min(actual_overlap, y_end)])
-                    
-            if not intervals:
-                return actual_overlap // 2
-                
-            intervals.sort(key=lambda x: x[0])
-            merged = []
-            for iv in intervals:
-                if not merged:
-                    merged.append(iv)
-                else:
-                    last = merged[-1]
-                    if iv[0] <= last[1]:
-                        last[1] = max(last[1], iv[1])
-                    else:
-                        merged.append(iv)
-                        
-            gaps = []
-            if merged[0][0] > 0:
-                gaps.append((0, merged[0][0]))
-            for i in range(len(merged) - 1):
-                gaps.append((merged[i][1], merged[i+1][0]))
-            if merged[-1][1] < actual_overlap:
-                gaps.append((merged[-1][1], actual_overlap))
-                
-            if gaps:
-                best_gap = max(gaps, key=lambda g: g[1] - g[0])
-                return (best_gap[0] + best_gap[1]) // 2
-                
-        # If no gaps found even with 0 padding, fallback to exact midpoint
-        return actual_overlap // 2
-
     # Map bubbles to chunks
     bubbles_by_chunk = {i: [] for i in range(num_chunks)}
     if all_bubble_results:
@@ -904,72 +982,68 @@ def _reassemble_chunks(output_dir: str, chunk_meta: dict, logger: logging.Logger
             if 0 <= idx < num_chunks:
                 bubbles_by_chunk[idx].append(region)
 
-    seams = []
-    for idx in range(num_chunks - 1):
-        cinfo_A = chunks_info[idx]
-        cinfo_B = chunks_info[idx + 1]
-        
-        h_A = cinfo_A["y_end"] - cinfo_A["y_start"]
-        actual_overlap = cinfo_A["y_end"] - cinfo_B["y_start"]
-        
-        if actual_overlap <= 0:
-            seams.append(0)
-            continue
-            
-        bubbles_A = bubbles_by_chunk[idx]
-        bubbles_B = bubbles_by_chunk[idx + 1]
-        seam = _find_safe_seam(h_A, actual_overlap, bubbles_A, bubbles_B)
-        seams.append(seam)
+    seams = _compute_chunk_seams(chunk_meta, bubbles_by_chunk)
+    chunk_meta["seams"] = seams
+
+    if all_bubble_results is not None:
+        all_bubble_results[:] = [
+            item for item in all_bubble_results
+            if not (0 <= (item[2] - 1) < num_chunks)
+            or _region_in_kept_range(
+                item[1], item[2] - 1, num_chunks,
+                *_chunk_kept_y_range(item[2] - 1, chunk_meta, seams),
+            )
+        ]
 
     logger.info("Reassembling %d chunks using dynamic seam carving...", num_chunks)
 
-    reassembled_paths = []
+    import concurrent.futures
 
-    for idx, cinfo in enumerate(chunks_info):
+    def _trim_one_chunk(idx: int, cinfo: dict):
         chunk_file = cinfo["file"]
-        # Translated output uses the same filename pattern in output_dir
         out_name = f"page_{idx + 1:04d}.png"
         out_path = os.path.join(output_dir, out_name)
 
         if not os.path.exists(out_path):
-            # Try chunk naming pattern
             out_name = chunk_file
             out_path = os.path.join(output_dir, out_name)
         if not os.path.exists(out_path):
             logger.warning("  Reassemble: cannot find output for chunk %d, skipping", idx)
-            continue
+            return
 
         try:
             with Image.open(out_path) as img:
                 w, h = img.size
 
-                # Determine crop boundaries based on actual global coordinates
                 crop_top = 0
                 crop_bottom = h
 
                 if idx > 0:
-                    # Trim top half of the overlap with the previous chunk
                     prev_cinfo = chunks_info[idx - 1]
                     actual_overlap = prev_cinfo["y_end"] - cinfo["y_start"]
                     if actual_overlap > 0:
                         crop_top = seams[idx - 1]
 
                 if idx < num_chunks - 1:
-                    # Trim bottom half of the overlap with the next chunk
                     next_cinfo = chunks_info[idx + 1]
                     actual_overlap = cinfo["y_end"] - next_cinfo["y_start"]
                     if actual_overlap > 0:
                         crop_bottom = h - (actual_overlap - seams[idx])
 
-                if crop_top == 0 and crop_bottom == h:
-                    continue
+                if (crop_top == 0 and crop_bottom == h) or crop_bottom <= crop_top:
+                    return
 
                 cropped = img.crop((0, crop_top, w, crop_bottom))
-                cropped.save(out_path, format="PNG")
-                logger.debug("  Chunk %d: trimmed y[%d:%d] → %dpx",
-                             idx, crop_top, crop_bottom, crop_bottom - crop_top)
+
+            cropped.save(out_path, format="PNG", compress_level=1)
+            logger.debug("  Chunk %d: trimmed y[%d:%d] → %dpx",
+                         idx, crop_top, crop_bottom, crop_bottom - crop_top)
         except Exception as e:
             logger.warning("  Reassemble error on chunk %d: %s", idx, e)
+
+    max_workers = min(12, os.cpu_count() or 4, max(1, num_chunks))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        list(pool.map(lambda pair: _trim_one_chunk(pair[0], pair[1]), enumerate(chunks_info)))
 
     logger.info("Chunk reassembly complete — overlap trimmed from output.")
 
@@ -1073,129 +1147,161 @@ def _process_pages_standard(
     ocr_engine_active = str(cfg.get("ocr_engine", "auto")).lower()
     is_hybrid_vlm = ocr_engine_active in ("hybrid_qwen3_vl", "hybrid_qwen", "ppocr_qwen3")
     is_pure_vlm = ocr_engine_active in ("qwen3_vl", "qwen25_vl", "qwen2.5-vl", "qwen_vl")
-    use_split_vlm_phase = is_hybrid_vlm or is_pure_vlm
+    is_batch_hayai = (ocr_engine_active == "hayai_ocr") and len(images) > 1
+    use_split_phase = is_hybrid_vlm or is_pure_vlm or is_batch_hayai
     logger.info("━━━ Phase 1: Extracting text (det=%s, ocr=%s)...", cfg.get("detection_engine", "auto"), ocr_engine_active)
 
-    if use_split_vlm_phase:
-        # Sub-phase 1a: Detect across all pages first (plus fast PP-OCRv5 in hybrid mode)
-        detected_pages = []
-        for page_idx, img_path in enumerate(images):
-            page_num = page_idx + 1
-            logger.info("  Detect Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
+    def _open_rgb(path: str):
+        with Image.open(path) as im:
+            return im.convert("RGB")
+
+    import concurrent.futures
+    prefetch_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    prefetch_futs = {}
+    prefetch_ahead = 3
+    for pf_i in range(min(prefetch_ahead, len(images))):
+        prefetch_futs[pf_i] = prefetch_pool.submit(_open_rgb, images[pf_i])
+
+    def _get_prefetched(idx: int):
+        nxt = idx + prefetch_ahead
+        if nxt < len(images) and nxt not in prefetch_futs:
+            prefetch_futs[nxt] = prefetch_pool.submit(_open_rgb, images[nxt])
+        fut = prefetch_futs.pop(idx, None)
+        return fut.result() if fut is not None else _open_rgb(images[idx])
+
+    try:
+        if use_split_phase:
+            # Sub-phase 1a: Detect across all pages first (plus fast PP-OCRv5 in hybrid mode)
+            detected_pages = []
+            for page_idx, img_path in enumerate(images):
+                page_num = page_idx + 1
+                logger.info("  Detect Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
+                try:
+                    pre_img = _get_prefetched(page_idx)
+                    image, raw_regions = inpainter.detect_only(img_path, image=pre_img)
+                    if is_hybrid_vlm and raw_regions:
+                        from core.paddleocr_wrapper import run_paddle_ocr_on_regions
+
+                        raw_regions = run_paddle_ocr_on_regions(image, raw_regions, cfg, use_v5=True)
+                    detected_pages.append((page_idx, page_num, img_path, image, raw_regions))
+                except Exception as e:
+                    logger.error("  Detection Error on page %d: %s", page_num, e)
+                    detected_pages.append((page_idx, page_num, img_path, None, []))
+                if progress_callback:
+                    progress_callback(page_idx + 1, total_pages * 2, text=f"Detecting Page {page_num}/{total_pages}")
+
+            inpainter.unload_detectors()
             try:
-                image, raw_regions = inpainter.detect_only(img_path)
-                if is_hybrid_vlm and raw_regions:
-                    from core.paddleocr_wrapper import run_paddle_ocr_on_regions
+                from core.paddleocr_wrapper import unload_paddle_models
+                unload_paddle_models()
+            except ImportError:
+                pass
 
-                    raw_regions = run_paddle_ocr_on_regions(image, raw_regions, cfg, use_v5=True)
-                detected_pages.append((page_idx, page_num, img_path, image, raw_regions))
-            except Exception as e:
-                logger.error("  Detection Error on page %d: %s", page_num, e)
-                detected_pages.append((page_idx, page_num, img_path, None, []))
-            if progress_callback:
-                progress_callback(page_idx + 1, total_pages * 2, text=f"Detecting Page {page_num}/{total_pages}")
-
-        inpainter.unload_detectors()
-        try:
-            from core.paddleocr_wrapper import unload_paddle_models
-            unload_paddle_models()
-        except ImportError:
-            pass
-
-        # Sub-phase 1b: Run Qwen3-VL-2B globally on all regions (pure) or only hard/uncertain regions (hybrid)
-        src_lang_hint = cfg.get("source_lang_override") or cfg.get("source_lang") or ""
-        if is_hybrid_vlm:
-            vlm_items = []
-            total_regs = 0
-            hard_regs = 0
-            for _pi, _pn, _ip, im, regs in detected_pages:
-                if im is None or not regs:
-                    continue
-                total_regs += len(regs)
-                hard = [r for r in regs if inpainter.needs_vlm_ocr(im, r, source_lang=src_lang_hint)]
-                if hard:
-                    hard_regs += len(hard)
-                    vlm_items.append((im, hard))
-            logger.info("  [Hybrid OCR] Escalating %d/%d hard regions to Qwen3-VL-2B (keeping %d clean PP-OCRv5 reads).", hard_regs, total_regs, total_regs - hard_regs)
-        else:
-            vlm_items = [(im, regs) for _pi, _pn, _ip, im, regs in detected_pages if im is not None]
-
-        try:
-            if vlm_items:
-                inpainter.run_qwen_vl_batch(vlm_items)
-        except Exception as e:
-            logger.warning("  [Qwen3-VL] Global batch failed (%s); falling back to per-page OCR.", e)
-
-        for page_idx, page_num, img_path, image, raw_regions in detected_pages:
-            logger.info("  VLM Filter Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
-            try:
-                if image is None:
-                    raise RuntimeError("Page detection failed")
-                if any(r.source_text and r.source_text.strip() for r in raw_regions) or not raw_regions:
-                    regions = inpainter.filter_and_normalize_regions(image, raw_regions)
+            # Sub-phase 1b: Run global batched OCR across all pages
+            if is_batch_hayai:
+                hayai_items = [(im, regs) for _pi, _pn, _ip, im, regs in detected_pages if im is not None and regs]
+                try:
+                    if hayai_items:
+                        if progress_callback:
+                            progress_callback(total_pages, total_pages * 2, text=f"Running Hayai OCR batch ({len(hayai_items)} pages)...")
+                        inpainter.run_hayai_ocr_batch(hayai_items)
+                except Exception as e:
+                    logger.warning("  [Hayai OCR] Global batch failed (%s); falling back to per-page OCR.", e)
+            else:
+                src_lang_hint = cfg.get("source_lang_override") or cfg.get("source_lang") or ""
+                if is_hybrid_vlm:
+                    vlm_items = []
+                    total_regs = 0
+                    hard_regs = 0
+                    for _pi, _pn, _ip, im, regs in detected_pages:
+                        if im is None or not regs:
+                            continue
+                        total_regs += len(regs)
+                        hard = [r for r in regs if inpainter.needs_vlm_ocr(im, r, source_lang=src_lang_hint)]
+                        if hard:
+                            hard_regs += len(hard)
+                            vlm_items.append((im, hard))
+                    logger.info("  [Hybrid OCR] Escalating %d/%d hard regions to Qwen3-VL-2B (keeping %d clean PP-OCRv5 reads).", hard_regs, total_regs, total_regs - hard_regs)
                 else:
-                    regions = inpainter.ocr_and_filter(image, raw_regions)
-                valid_regions_for_page = []
-                for region in regions:
-                    if not region.source_text.strip() and region.bubble_id == -1:
-                        continue
-                    if chunk_meta and _is_duplicate_bubble(region.y, region.source_text, page_idx, chunk_meta, seen_bubbles):
-                        continue
-                    region.font_cfg = font_cfg
-                    valid_regions_for_page.append(region)
-                    if chunk_meta:
-                        global_y = _bubble_to_global_y(region.y, page_idx, chunk_meta)
-                        seen_bubbles.append((global_y, region.source_text))
-                page_data_list.append({
-                    "page_num": page_num,
-                    "img_path": img_path,
-                    "regions": regions,
-                    "valid_regions": valid_regions_for_page,
-                    "image": image,
-                })
-            except Exception as e:
-                logger.error("  OCR Error on page %d: %s", page_num, e)
-                page_data_list.append({"page_num": page_num, "img_path": img_path, "regions": [], "valid_regions": [], "image": None})
-            if progress_callback:
-                progress_callback(total_pages + page_idx + 1, total_pages * 2, text=f"Qwen3-VL OCR Page {page_num}/{total_pages}")
-    else:
-        for page_idx, img_path in enumerate(images):
-            page_num = page_idx + 1
-            logger.info("  OCR Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
-            try:
-                image, regions = inpainter.detect_and_ocr(img_path)
+                    vlm_items = [(im, regs) for _pi, _pn, _ip, im, regs in detected_pages if im is not None]
 
-                # Filter non-empty and non-duplicate regions immediately
-                valid_regions_for_page = []
-                for b_idx, region in enumerate(regions):
-                    # Only drop empty text if it is also free-floating (no bubble shape detected)
-                    if not region.source_text.strip() and region.bubble_id == -1:
-                        continue
+                try:
+                    if vlm_items:
+                        inpainter.run_qwen_vl_batch(vlm_items)
+                except Exception as e:
+                    logger.warning("  [Qwen3-VL] Global batch failed (%s); falling back to per-page OCR.", e)
 
-                    if chunk_meta and _is_duplicate_bubble(region.y, region.source_text, page_idx, chunk_meta, seen_bubbles):
-                        continue
+            ocr_label = "Hayai OCR" if is_batch_hayai else "Qwen3-VL OCR"
+            for page_idx, page_num, img_path, image, raw_regions in detected_pages:
+                logger.info("  %s Filter Page %d/%d: %s", ocr_label, page_num, total_pages, Path(img_path).name)
+                try:
+                    if image is None:
+                        raise RuntimeError("Page detection failed")
+                    if any(r.source_text and r.source_text.strip() for r in raw_regions) or not raw_regions:
+                        regions = inpainter.filter_and_normalize_regions(image, raw_regions)
+                    else:
+                        regions = inpainter.ocr_and_filter(image, raw_regions)
+                    valid_regions_for_page = []
+                    for region in regions:
+                        if not region.source_text.strip() and region.bubble_id == -1:
+                            continue
+                        if chunk_meta and _is_duplicate_bubble(region.y, region.source_text, page_idx, chunk_meta, seen_bubbles):
+                            continue
+                        region.font_cfg = font_cfg
+                        valid_regions_for_page.append(region)
+                        if chunk_meta:
+                            global_y = _bubble_to_global_y(region.y, page_idx, chunk_meta)
+                            seen_bubbles.append((global_y, region.source_text))
+                    page_data_list.append({
+                        "page_num": page_num,
+                        "img_path": img_path,
+                        "regions": regions,
+                        "valid_regions": valid_regions_for_page,
+                        "image": image,
+                    })
+                except Exception as e:
+                    logger.error("  OCR Error on page %d: %s", page_num, e)
+                    page_data_list.append({"page_num": page_num, "img_path": img_path, "regions": [], "valid_regions": [], "image": None})
+                if progress_callback:
+                    progress_callback(total_pages + page_idx + 1, total_pages * 2, text=f"{ocr_label} Page {page_num}/{total_pages}")
+        else:
+            for page_idx, img_path in enumerate(images):
+                page_num = page_idx + 1
+                logger.info("  OCR Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
+                try:
+                    pre_img = _get_prefetched(page_idx)
+                    image, regions = inpainter.detect_and_ocr(img_path, image=pre_img)
 
-                    region.font_cfg = font_cfg
-                    valid_regions_for_page.append(region)
+                    valid_regions_for_page = []
+                    for b_idx, region in enumerate(regions):
+                        if not region.source_text.strip() and region.bubble_id == -1:
+                            continue
 
-                    if chunk_meta:
-                        global_y = _bubble_to_global_y(region.y, page_idx, chunk_meta)
-                        seen_bubbles.append((global_y, region.source_text))
+                        if chunk_meta and _is_duplicate_bubble(region.y, region.source_text, page_idx, chunk_meta, seen_bubbles):
+                            continue
 
-                page_data_list.append({
-                    "page_num": page_num,
-                    "img_path": img_path,
-                    "regions": regions, # keep all for inpainting
-                    "valid_regions": valid_regions_for_page,
-                    "image": image
-                })
-            except Exception as e:
-                logger.error("  OCR Error on page %d: %s", page_num, e)
-                page_data_list.append({"page_num": page_num, "img_path": img_path, "regions": [], "valid_regions": [], "image": None})
+                        region.font_cfg = font_cfg
+                        valid_regions_for_page.append(region)
 
-            if progress_callback:
-                # Scale 0-100% for Phase 1
-                progress_callback(page_idx + 1, total_pages, text=f"Scanning Page {page_num}/{total_pages}")
+                        if chunk_meta:
+                            global_y = _bubble_to_global_y(region.y, page_idx, chunk_meta)
+                            seen_bubbles.append((global_y, region.source_text))
+
+                    page_data_list.append({
+                        "page_num": page_num,
+                        "img_path": img_path,
+                        "regions": regions,
+                        "valid_regions": valid_regions_for_page,
+                        "image": image
+                    })
+                except Exception as e:
+                    logger.error("  OCR Error on page %d: %s", page_num, e)
+                    page_data_list.append({"page_num": page_num, "img_path": img_path, "regions": [], "valid_regions": [], "image": None})
+
+                if progress_callback:
+                    progress_callback(page_idx + 1, total_pages, text=f"Scanning Page {page_num}/{total_pages}")
+    finally:
+        prefetch_pool.shutdown(wait=False)
 
     # Unload detection/OCR models to free VRAM for translation/inpainting
     inpainter.unload_models()
@@ -1206,6 +1312,27 @@ def _process_pages_standard(
         unload_paddle_models()
     except ImportError:
         pass
+
+    # ── Seam-based Chunk Deduplication (before Phase 2/3 & session save) ─────
+    if chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0 and len(page_data_list) > 1:
+        num_chunks = len(chunk_meta.get("chunks", []))
+        if num_chunks == len(page_data_list):
+            bubbles_by_chunk = {i: p["valid_regions"] for i, p in enumerate(page_data_list)}
+            seams = _compute_chunk_seams(chunk_meta, bubbles_by_chunk)
+            chunk_meta["seams"] = seams
+            pruned_count = 0
+            for idx, p_data in enumerate(page_data_list):
+                keep_top, keep_bottom = _chunk_kept_y_range(idx, chunk_meta, seams)
+                kept = [
+                    r for r in p_data["valid_regions"]
+                    if _region_in_kept_range(r, idx, num_chunks, keep_top, keep_bottom)
+                ]
+                for r in kept:
+                    r._seam_y_range = (keep_top, keep_bottom)
+                pruned_count += len(p_data["valid_regions"]) - len(kept)
+                p_data["valid_regions"] = kept
+            if pruned_count:
+                logger.info("  Seam dedup: pruned %d overlap-duplicate bubble(s) outside kept seams.", pruned_count)
 
     # ── Phase 2: Chapter-Wide Batch Translation ──────────────────────────────
     if cfg.get("translation_engine") == "manual":

@@ -4,6 +4,10 @@ chcp 65001 >nul
 set PYTHONUTF8=1
 
 cd /d "%~dp0"
+if not exist "%~dp0temp" mkdir "%~dp0temp"
+set "TEMP=%~dp0temp"
+set "TMP=%~dp0temp"
+set "TMPDIR=%~dp0temp"
 
 set "PYTHON="
 

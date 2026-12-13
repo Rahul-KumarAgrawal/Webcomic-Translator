@@ -11,6 +11,10 @@ REM Suppress all "not on PATH" warnings globally
 set PIP_NO_WARN_SCRIPT_LOCATION=1
 
 cd /d "%~dp0"
+if not exist "%~dp0temp" mkdir "%~dp0temp"
+set "TEMP=%~dp0temp"
+set "TMP=%~dp0temp"
+set "TMPDIR=%~dp0temp"
 
 echo.
 echo  +--------------------------------------------------+

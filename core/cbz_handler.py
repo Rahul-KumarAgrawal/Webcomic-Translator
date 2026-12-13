@@ -4,14 +4,22 @@ Extract images from a CBZ file into a temp directory, and repack a
 directory of images back into a clean CBZ (no extra metadata).
 """
 
+import concurrent.futures
+import io
 import logging
 import os
 import shutil
 import tempfile
+import threading
 import zipfile
+from collections import deque
 from pathlib import Path
-from typing import List, Tuple
+from typing import Callable, List, Tuple
 import pillow_avif
+
+from core.model_paths import configure_cache_env
+
+configure_cache_env()
 
 logger = logging.getLogger(__name__)
 
@@ -49,9 +57,29 @@ def extract_cbz(cbz_path: str, webtoon_strip_height: int = 0,
 
     try:
         with zipfile.ZipFile(cbz_path, "r") as zf:
-            for member in zf.namelist():
-                if _is_image(member):
-                    zf.extract(member, tmp_dir)
+            image_members = sorted(
+                (m for m in zf.namelist() if not m.endswith("/") and _is_image(m)),
+                key=_natural_sort_key,
+            )
+            if not image_members:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise ValueError(f"No images found inside CBZ: {cbz_path}")
+
+            # Priority 1: Overlapping chunk mode — stream directly from CBZ without
+            # extracting every raw page to disk first.
+            if chunk_height > 0:
+                logger.info(
+                    "Stitch-and-chunk mode: chunk_height=%d, overlap=%d",
+                    chunk_height, chunk_overlap,
+                )
+                images = _stitch_and_chunk_from_zip(
+                    tmp_dir, cbz_path, image_members, chunk_height, chunk_overlap
+                )
+                logger.info("Extracted %d images (after any merging)", len(images))
+                return tmp_dir, images
+
+            for member in image_members:
+                zf.extract(member, tmp_dir)
     except zipfile.BadZipFile as exc:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise ValueError(f"Not a valid CBZ/ZIP file: {cbz_path}") from exc
@@ -68,20 +96,65 @@ def extract_cbz(cbz_path: str, webtoon_strip_height: int = 0,
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise ValueError(f"No images found inside CBZ: {cbz_path}")
 
-    # Priority 1: Overlapping chunk mode
-    if chunk_height > 0:
-        logger.info(
-            "Stitch-and-chunk mode: chunk_height=%d, overlap=%d",
-            chunk_height, chunk_overlap,
-        )
-        images = _stitch_and_chunk(tmp_dir, images, chunk_height, chunk_overlap)
     # Priority 2: Legacy webtoon merge (no overlap)
-    elif webtoon_strip_height > 0:
+    if webtoon_strip_height > 0:
         logger.info(f"Merging webtoon slices vertically up to {webtoon_strip_height}px...")
         images = _merge_vertical_strips(tmp_dir, images, webtoon_strip_height)
 
     logger.info("Extracted %d images (after any merging)", len(images))
     return tmp_dir, images
+
+
+def _stitch_and_chunk_from_zip(
+    tmp_dir: str,
+    cbz_path: Path,
+    image_members: List[str],
+    chunk_height: int,
+    chunk_overlap: int,
+) -> List[str]:
+    """Stream-decode pages directly from *cbz_path* and slice into overlapping chunks."""
+    tl = threading.local()
+    opened_zips: List[zipfile.ZipFile] = []
+    zip_lock = threading.Lock()
+
+    def _get_zf() -> zipfile.ZipFile:
+        zf = getattr(tl, "zf", None)
+        if zf is None:
+            zf = zipfile.ZipFile(cbz_path, "r")
+            tl.zf = zf
+            with zip_lock:
+                opened_zips.append(zf)
+        return zf
+
+    def _open_member(member: str):
+        from PIL import Image
+        data = _get_zf().read(member)
+        return Image.open(io.BytesIO(data))
+
+    def _fallback_extract(members: List[str]) -> List[str]:
+        zf = _get_zf()
+        for m in members:
+            zf.extract(m, tmp_dir)
+        return sorted(
+            (str(Path(tmp_dir) / f) for f in _walk_images(tmp_dir)),
+            key=_natural_sort_key,
+        )
+
+    try:
+        return _run_stitch_and_chunk(
+            tmp_dir=tmp_dir,
+            sources=image_members,
+            open_image_fn=_open_member,
+            chunk_height=chunk_height,
+            chunk_overlap=chunk_overlap,
+            on_no_chunking_fn=_fallback_extract,
+        )
+    finally:
+        for zf in opened_zips:
+            try:
+                zf.close()
+            except Exception:
+                pass
 
 
 def _stitch_and_chunk(
@@ -96,131 +169,208 @@ def _stitch_and_chunk(
     Writes ``chunk_metadata.json`` in *tmp_dir* with global y-offsets for
     each chunk so downstream deduplication can compare bubble positions
     across chunk boundaries.
-
-    Uses a two-pass streaming approach to avoid loading the entire stitched
-    image into memory:
-      Pass 1 – measure all page dimensions.
-      Pass 2 – for each output chunk, open only the pages that contribute
-               pixels and paste the relevant rows.
     """
-    import json
     from PIL import Image
 
     if not image_paths:
         return image_paths
 
-    # Clamp overlap to be less than chunk height
+    chunk_paths = _run_stitch_and_chunk(
+        tmp_dir=tmp_dir,
+        sources=image_paths,
+        open_image_fn=lambda p: Image.open(p),
+        chunk_height=chunk_height,
+        chunk_overlap=chunk_overlap,
+        on_no_chunking_fn=lambda srcs: srcs,
+    )
+
+    if chunk_paths != image_paths:
+        for p in image_paths:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    return chunk_paths
+
+
+def _run_stitch_and_chunk(
+    tmp_dir: str,
+    sources: List[str],
+    open_image_fn: Callable[[str], "Image.Image"],
+    chunk_height: int,
+    chunk_overlap: int,
+    on_no_chunking_fn: Callable[[List[str]], List[str]],
+) -> List[str]:
+    """
+    Core parallel stitch-and-chunk implementation.
+
+    Pass 1: Measure all page dimensions in parallel.
+    Pass 2: Decode & resize each contributing page at most once with a bounded
+            prefetch window, composite chunks in C (Pillow), and PNG-encode
+            chunks (compress_level=1) across a worker thread pool.
+    """
+    import json
+    from PIL import Image
+
+    if not sources:
+        return sources
+
     chunk_overlap = max(0, min(chunk_overlap, chunk_height - 100))
-    stride = chunk_height - chunk_overlap  # pixels advanced per chunk
+    stride = chunk_height - chunk_overlap
+    cpu_count = os.cpu_count() or 4
+    io_workers = min(12, cpu_count, max(1, len(sources)))
 
-    # ── Pass 1: measure ────────────────────────────────────────────────────
-    page_dims = []  # list of (width, height, path)
-    max_width = 0
-
-    for p in image_paths:
+    # ── Pass 1: measure dimensions in parallel ─────────────────────────────
+    def _probe_dims(src: str):
         try:
-            with Image.open(p) as img:
+            with open_image_fn(src) as img:
                 w, h = img.size
-                page_dims.append((w, h, p))
-                max_width = max(max_width, w)
+                return (w, h, src)
         except Exception as e:
-            logger.warning("Cannot read %s for dimensions: %s", p, e)
+            logger.warning("Cannot read %s for dimensions: %s", src, e)
+            return None
 
+    with concurrent.futures.ThreadPoolExecutor(max_workers=io_workers) as pool:
+        probed = list(pool.map(_probe_dims, sources))
+
+    page_dims = [item for item in probed if item is not None]
     if not page_dims:
-        return image_paths
+        return on_no_chunking_fn(sources)
 
-    # Recalculate heights based on max_width scaling
+    max_width = max(w for w, _, _ in page_dims)
     total_height = 0
-    page_y_offsets = []  # (y_start, y_end, width, path)
-    
-    for w, h, p in page_dims:
+    page_y_offsets = []  # (page_idx, y_start, y_end, orig_w, src)
+
+    for page_idx, (w, h, src) in enumerate(page_dims):
         if w != max_width and w > 0:
-            scale = max_width / w
-            scaled_h = int(h * scale)
+            scaled_h = int(h * (max_width / w))
         else:
             scaled_h = h
-            
-        page_y_offsets.append((total_height, total_height + scaled_h, w, p))
+        page_y_offsets.append((page_idx, total_height, total_height + scaled_h, w, src))
         total_height += scaled_h
 
-    # If total height is shorter than one chunk, just return as-is
     if total_height <= chunk_height:
         logger.info("Total height %dpx ≤ chunk_height %dpx — no chunking needed.",
-                     total_height, chunk_height)
-        return image_paths
+                    total_height, chunk_height)
+        return on_no_chunking_fn([src for _, _, src in page_dims])
 
-    # ── Pass 2: slice chunks ──────────────────────────────────────────────
-    chunk_paths = []
-    chunk_meta = []  # for deduplication
+    # ── Precompute chunk boundaries and two-pointer overlap mapping ─────────
+    chunk_specs = []  # (chunk_idx, chunk_y, chunk_y_end, actual_height, overlapping_pages)
+    ref_counts = [0] * len(page_y_offsets)
     chunk_idx = 0
     chunk_y = 0
+    page_cursor = 0
+    num_pages = len(page_y_offsets)
 
     while chunk_y < total_height:
         chunk_y_end = min(chunk_y + chunk_height, total_height)
         actual_height = chunk_y_end - chunk_y
 
-        # Create canvas for this chunk
-        canvas = Image.new("RGB", (max_width, actual_height), (0, 0, 0))
+        while page_cursor < num_pages and page_y_offsets[page_cursor][2] <= chunk_y:
+            page_cursor += 1
 
-        # Find pages that overlap with [chunk_y, chunk_y_end)
-        for page_y_start, page_y_end, page_w, page_path in page_y_offsets:
-            # Check for overlap
-            overlap_start = max(chunk_y, page_y_start)
-            overlap_end = min(chunk_y_end, page_y_end)
+        overlapping = []
+        scan = page_cursor
+        while scan < num_pages and page_y_offsets[scan][1] < chunk_y_end:
+            p_info = page_y_offsets[scan]
+            if max(chunk_y, p_info[1]) < min(chunk_y_end, p_info[2]):
+                overlapping.append(p_info)
+                ref_counts[p_info[0]] += 1
+            scan += 1
 
-            if overlap_start >= overlap_end:
-                continue  # no overlap
-
-            try:
-                with Image.open(page_path) as page_img:
-                    # Resize to max_width if needed
-                    if page_img.width != max_width:
-                        scale = max_width / page_img.width
-                        new_h = int(page_img.height * scale)
-                        page_img = page_img.resize(
-                            (max_width, new_h), Image.Resampling.LANCZOS
-                        )
-
-                    # Crop the relevant rows from this page
-                    crop_top = overlap_start - page_y_start
-                    crop_bottom = overlap_end - page_y_start
-                    strip = page_img.crop((0, crop_top, max_width, crop_bottom))
-
-                    # Paste into canvas at correct position
-                    paste_y = overlap_start - chunk_y
-                    canvas.paste(strip, (0, paste_y))
-            except Exception as e:
-                logger.warning("Error pasting page %s into chunk %d: %s",
-                               page_path, chunk_idx, e)
-
-        # Save chunk
-        chunk_name = f"chunk_{chunk_idx:04d}.png"
-        chunk_path = os.path.join(tmp_dir, chunk_name)
-        canvas.save(chunk_path, format="PNG")
-        chunk_paths.append(chunk_path)
-
-        chunk_meta.append({
-            "chunk_index": chunk_idx,
-            "y_start": chunk_y,
-            "y_end": chunk_y_end,
-            "height": actual_height,
-            "width": max_width,
-            "file": chunk_name,
-        })
-
-        logger.debug("  Chunk %d: y=%d→%d (%dpx)",
-                      chunk_idx, chunk_y, chunk_y_end, actual_height)
+        chunk_specs.append((chunk_idx, chunk_y, chunk_y_end, actual_height, overlapping))
 
         chunk_idx += 1
         chunk_y += stride
-
-        # If remaining height is completely covered by the previous chunk's overlap, stop!
         if chunk_y + chunk_overlap >= total_height:
             break
 
-    canvas = None  # free memory
+    # ── Pass 2: bounded-prefetch decode/resize + parallel PNG encode ───────
+    decode_workers = min(8, cpu_count, max(1, num_pages))
+    save_workers = min(12, cpu_count, max(1, len(chunk_specs)))
+    prefetch_window = decode_workers * 3
+    max_in_flight_saves = save_workers * 2
 
-    # Write metadata for deduplication
+    def _decode_and_resize(src: str):
+        with open_image_fn(src) as page_img:
+            if page_img.mode != "RGB":
+                page_img = page_img.convert("RGB")
+            else:
+                page_img.load()
+            if page_img.width != max_width and page_img.width > 0:
+                new_h = int(page_img.height * (max_width / page_img.width))
+                page_img = page_img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+            return page_img
+
+    def _save_chunk_png(canvas_img, path: str):
+        canvas_img.save(path, format="PNG", compress_level=1)
+
+    chunk_paths = []
+    chunk_meta = []
+    decode_futures = {}
+    next_decode_idx = 0
+    in_flight_saves = deque()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=decode_workers) as decode_pool, \
+         concurrent.futures.ThreadPoolExecutor(max_workers=save_workers) as save_pool:
+
+        def _schedule_decodes(target_idx: int):
+            nonlocal next_decode_idx
+            limit = min(num_pages, target_idx + prefetch_window)
+            while next_decode_idx < limit:
+                if ref_counts[next_decode_idx] > 0:
+                    src = page_y_offsets[next_decode_idx][4]
+                    decode_futures[next_decode_idx] = decode_pool.submit(_decode_and_resize, src)
+                next_decode_idx += 1
+
+        for c_idx, c_y, c_y_end, actual_height, overlapping in chunk_specs:
+            if overlapping:
+                _schedule_decodes(overlapping[-1][0] + 1)
+
+            canvas = Image.new("RGB", (max_width, actual_height), (0, 0, 0))
+
+            for page_idx, page_y_start, page_y_end, _, src in overlapping:
+                try:
+                    page_img = decode_futures[page_idx].result()
+                    overlap_start = max(c_y, page_y_start)
+                    overlap_end = min(c_y_end, page_y_end)
+                    crop_top = overlap_start - page_y_start
+                    crop_bottom = min(overlap_end - page_y_start, page_img.height)
+                    if crop_top < crop_bottom:
+                        paste_y = overlap_start - c_y
+                        if crop_top == 0 and crop_bottom == page_img.height and page_img.width == max_width:
+                            canvas.paste(page_img, (0, paste_y))
+                        else:
+                            strip = page_img.crop((0, crop_top, max_width, crop_bottom))
+                            canvas.paste(strip, (0, paste_y))
+                except Exception as e:
+                    logger.warning("Error pasting page %s into chunk %d: %s", src, c_idx, e)
+                finally:
+                    ref_counts[page_idx] -= 1
+                    if ref_counts[page_idx] <= 0:
+                        decode_futures.pop(page_idx, None)
+
+            chunk_name = f"chunk_{c_idx:04d}.png"
+            chunk_path = os.path.join(tmp_dir, chunk_name)
+            chunk_paths.append(chunk_path)
+            chunk_meta.append({
+                "chunk_index": c_idx,
+                "y_start": c_y,
+                "y_end": c_y_end,
+                "height": actual_height,
+                "width": max_width,
+                "file": chunk_name,
+            })
+
+            while len(in_flight_saves) >= max_in_flight_saves:
+                in_flight_saves.popleft().result()
+            in_flight_saves.append(save_pool.submit(_save_chunk_png, canvas, chunk_path))
+            canvas = None
+
+        while in_flight_saves:
+            in_flight_saves.popleft().result()
+
     meta_path = os.path.join(tmp_dir, "chunk_metadata.json")
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump({
@@ -231,13 +381,6 @@ def _stitch_and_chunk(
             "num_chunks": len(chunk_meta),
             "chunks": chunk_meta,
         }, f, indent=2)
-
-    # Clean up original extracted pages (no longer needed)
-    for _, _, _, p in page_y_offsets:
-        try:
-            os.remove(p)
-        except OSError:
-            pass
 
     logger.info(
         "Stitched %d pages (%dpx tall) → %d overlapping chunks",
@@ -285,7 +428,7 @@ def _merge_vertical_strips(tmp_dir: str, image_paths: List[str], max_height: int
                     os.remove(ipath)
                 
                 new_path = os.path.join(tmp_dir, f"merged_page_{out_idx:04d}.png")
-                merged.save(new_path)
+                merged.save(new_path, format="PNG", compress_level=1)
                 merged_paths.append(new_path)
             except Exception as e:
                 logger.error("Failed to merge batch: %s", e)

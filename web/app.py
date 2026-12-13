@@ -41,6 +41,9 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+from core.model_paths import configure_cache_env
+configure_cache_env()
+
 # ── DLL Fix: Deep NVIDIA & Dependency Discovery ─────────────────────────────
 # Fixes 'cudnn64_8.dll not found' (Error 126) by linking all required binaries.
 def _link_dlls():
@@ -197,13 +200,29 @@ if not logger.handlers:
     # Also disable werkzeug propagation to prevent duplicate request logs
     logging.getLogger("werkzeug").propagate = False
 
+_heavy_init_done = threading.Event()
+
+
 def _delayed_init_logging():
     """Initializes the heavy translation logging system without blocking the web server startup."""
     try:
         from manga_translator.utils.log import init_logging
         init_logging()
         logging.getLogger("web.app").info("Heavy translation engine logging ready.")
-    except Exception: pass
+    except Exception:
+        pass
+    finally:
+        _heavy_init_done.set()
+
+
+def _wait_for_heavy_init(job_id=None):
+    """Block until background manga_translator/transformers initialization completes."""
+    if not _heavy_init_done.is_set():
+        logger.info("Waiting for background engine initialization before starting job...")
+        if job_id:
+            _tq.update(job_id, progress_text="Initializing engines...")
+        _heavy_init_done.wait()
+
 
 threading.Thread(target=_delayed_init_logging, daemon=True).start()
 
@@ -433,6 +452,11 @@ def _process_queue_worker():
 
         job = pending[0]
         try:
+            _wait_for_heavy_init(job["id"])
+            with _tq._lock:
+                if job["id"] in _cancelled_ids:
+                    _cancelled_ids.discard(job["id"])
+                    continue
             _run_job(job)
         except Exception as exc:
             logger.error("Job error: %s", exc, exc_info=True)
@@ -1063,7 +1087,10 @@ def rerender_cbz(cbz_name: str):
     )
 
     def _do_rerender(jid):
+        tmp_dir = None
+        output_tmp = None
         try:
+            _wait_for_heavy_init(jid)
             from core.inpainter import Inpainter, BubbleRegion
             from core.cbz_handler import extract_cbz, repack_cbz
 
@@ -1087,11 +1114,29 @@ def rerender_cbz(cbz_name: str):
             cached_bg_pages = sorted(Path(bg_cache_dir).glob("page_*.png")) if os.path.isdir(bg_cache_dir) else []
             has_cache = len(cached_bg_pages) > 0
 
-            # Extract original CBZ (or fall back to bg_cache if input CBZ was moved/removed)
+            # Group bubbles by page_num early so we know if original pixels are needed
+            session_bubbles = session.get("bubbles", [])
+            bubbles_by_page = {}
+            for b in session_bubbles:
+                pg = b.get("page_num", 0)
+                bubbles_by_page.setdefault(pg, []).append(b)
+            needs_orig = any(b.get("skip_inpaint") for b in session_bubbles)
+
+            # Skip re-extracting/re-stitching the original CBZ whenever bg_cache
+            # already holds all pages/chunks and no bubble needs restore-from-original.
             cbz_path = os.path.join(_ROOT, "input", cbz_name)
             import tempfile
             chunk_meta = session.get("chunk_meta")
-            if os.path.exists(cbz_path):
+            cache_matches_chunks = (
+                has_cache
+                and (not chunk_meta or len(cached_bg_pages) == int(chunk_meta.get("num_chunks", 0)))
+            )
+
+            if cache_matches_chunks and not needs_orig:
+                logger.info("Re-render: using bg_cache directly (%d pages, skipping CBZ stitch/extract).", len(cached_bg_pages))
+                tmp_dir = None
+                images = [str(p) for p in cached_bg_pages]
+            elif os.path.exists(cbz_path):
                 if chunk_meta:
                     webtoon_strip_height = 0
                     chunk_height = int(chunk_meta.get("chunk_height", 0))
@@ -1121,28 +1166,61 @@ def rerender_cbz(cbz_name: str):
             
             _tq.update(jid, status="processing", progress=0, total=len(images), progress_text="Rendering pages...")
 
-            # Group bubbles by page_num
-            bubbles_by_page = {}
-            for b in session.get("bubbles", []):
-                pg = b.get("page_num", 0)
-                bubbles_by_page.setdefault(pg, []).append(b)
-
             if has_cache:
                 logger.info("Re-render: found instant bg_cache for %s", cbz_name)
 
+            # Reload chunk_meta from tmp_dir if extraction produced a fresh one
+            chunk_meta_path = os.path.join(tmp_dir, "chunk_metadata.json") if tmp_dir else None
+            if chunk_meta_path and os.path.exists(chunk_meta_path):
+                with open(chunk_meta_path, "r", encoding="utf-8") as _f:
+                    chunk_meta = json.load(_f)
+
+            # Precompute per-chunk crop bounds so _render_cached_page can trim
+            # overlaps in memory before saving (avoids a second PNG decode/encode pass).
+            trim_bounds = {}
+            if has_cache and chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0:
+                chunks_info = chunk_meta.get("chunks", [])
+                if len(chunks_info) == len(images) and len(chunks_info) > 1:
+                    from types import SimpleNamespace
+                    from core.batch_processor import _compute_chunk_seams, _chunk_kept_y_range
+                    bubbles_by_chunk = {
+                        i: [SimpleNamespace(x=b.get("x", 0), y=b.get("y", 0), w=b.get("w", 0), h=b.get("h", 0))
+                            for b in bubbles_by_page.get(i + 1, [])]
+                        for i in range(len(chunks_info))
+                    }
+                    seams = _compute_chunk_seams(chunk_meta, bubbles_by_chunk)
+                    for i, cinfo in enumerate(chunks_info):
+                        kt, kb = _chunk_kept_y_range(i, chunk_meta, seams)
+                        trim_bounds[i] = (kt, kb, cinfo["y_end"] - cinfo["y_start"])
+
             all_regions = []
+            inline_trimmed = bool(trim_bounds)
+            trim_fallback_needed = False
 
             use_yuzumarker = cfg.get("font_detection_engine") == "yuzumarker"
             if use_yuzumarker:
                 print("\n[AI] Using Yuzumarker Font Detection for rendering.")
 
             def _render_cached_page(args):
+                nonlocal trim_fallback_needed
                 page_idx, img_path = args
                 page_num = page_idx + 1
                 page_bubbles = bubbles_by_page.get(page_num, [])
                 page_regions = []
+                bounds = trim_bounds.get(page_idx)
+
                 if not page_bubbles:
                     out_page = os.path.join(output_tmp, Path(img_path).name)
+                    if bounds:
+                        from PIL import Image
+                        kt, kb, expected_h = bounds
+                        with Image.open(img_path) as im:
+                            if im.height == expected_h and (kt > 0 or kb < expected_h) and kb > kt:
+                                cropped = im.crop((0, kt, im.width, kb))
+                                cropped.save(out_page, format="PNG", compress_level=1)
+                                return page_num, page_regions
+                            elif im.height != expected_h:
+                                trim_fallback_needed = True
                     shutil.copy2(img_path, out_page)
                     return page_num, page_regions
 
@@ -1152,6 +1230,8 @@ def rerender_cbz(cbz_name: str):
                 if not os.path.exists(cached_bg_path):
                     logger.warning(f"Cache miss for page {page_num:04d}, copying original")
                     shutil.copy2(img_path, out_page)
+                    if bounds:
+                        trim_fallback_needed = True
                     return page_num, page_regions
 
                 inpainted_image = Image.open(cached_bg_path).convert("RGB")
@@ -1173,6 +1253,10 @@ def rerender_cbz(cbz_name: str):
                         mask_pts=sb_mask,
                         text_mask_pts=sb_text_mask,
                     )
+                    if bounds:
+                        kt, kb, expected_h = bounds
+                        if inpainted_image.height == expected_h:
+                            br._seam_y_range = (kt, kb)
                     if sb.get("skip_inpaint"):
                         if w > 0 and h > 0 and tmp_dir is not None and os.path.exists(img_path):
                             if orig_img is None:
@@ -1183,12 +1267,19 @@ def rerender_cbz(cbz_name: str):
                     page_regions.append((None, br, page_num, ""))
 
                 final = inpainter.render_text(inpainted_image, regions)
+                if bounds:
+                    kt, kb, expected_h = bounds
+                    if final.height == expected_h and kb > kt:
+                        if kt > 0 or kb < final.height:
+                            final = final.crop((0, kt, final.width, kb))
+                    else:
+                        trim_fallback_needed = True
                 final.save(out_page, format="PNG", compress_level=1)
                 return page_num, page_regions
 
             if has_cache and not use_yuzumarker:
                 import concurrent.futures
-                max_workers = min(8, os.cpu_count() or 4, max(1, len(images)))
+                max_workers = min(12, os.cpu_count() or 4, max(1, len(images)))
                 done_count = 0
                 per_page_results = {}
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -1273,12 +1364,8 @@ def rerender_cbz(cbz_name: str):
             os.makedirs(output_dir, exist_ok=True)
             output_cbz = os.path.join(output_dir, cbz_name)
 
-            # Reassemble overlapping chunks if chunking was used
-            chunk_meta_path = os.path.join(tmp_dir, "chunk_metadata.json") if tmp_dir else None
-            if chunk_meta_path and os.path.exists(chunk_meta_path):
-                with open(chunk_meta_path, "r", encoding="utf-8") as _f:
-                    chunk_meta = json.load(_f)
-
+            # Reassemble overlapping chunks if chunking was used (and not already trimmed inline)
+            if chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0 and (not inline_trimmed or trim_fallback_needed):
                 from core.batch_processor import _reassemble_chunks
                 logger.info("Re-render: Trimming overlaps for %d chunks...", chunk_meta.get("num_chunks", 0))
                 _tq.update(jid, progress_text="Trimming overlaps...")
@@ -1290,18 +1377,16 @@ def rerender_cbz(cbz_name: str):
             _tq.update(jid, progress_text="Repacking CBZ...")
             repack_cbz(output_tmp, output_cbz)
 
-            # Cleanup
-            if tmp_dir:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            shutil.rmtree(output_tmp, ignore_errors=True)
-
-            # (Removed Cleanup Review Data block so users can re-review after rerendering)
-
             _tq.update(jid, status="done")
             logger.info("Re-render complete: %s", output_cbz)
         except Exception as exc:
             _tq.update(jid, status="error", error=str(exc))
             logger.error("Re-render error: %s", exc, exc_info=True)
+        finally:
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            if output_tmp:
+                shutil.rmtree(output_tmp, ignore_errors=True)
 
     threading.Thread(target=_do_rerender, args=(job_id,), daemon=True).start()
     return jsonify({"ok": True, "message": "Re-render started in background."})

@@ -57,35 +57,61 @@ class DetectorMixin:
         if bw < 12 or bh < 12:
             return None
 
-        cy1, cy2 = int(bh * 0.2), max(int(bh * 0.2) + 1, int(bh * 0.8))
-        cx1, cx2 = int(bw * 0.2), max(int(bw * 0.2) + 1, int(bw * 0.8))
+        cy1, cy2 = int(bh * 0.25), max(int(bh * 0.25) + 1, int(bh * 0.75))
+        cx1, cx2 = int(bw * 0.25), max(int(bw * 0.25) + 1, int(bw * 0.75))
         core = patch[cy1:cy2, cx1:cx2]
         bg = np.median(core.reshape(-1, 3), axis=0)
         diff = np.max(np.abs(patch.astype(np.int16) - bg.astype(np.int16)), axis=2)
 
-        mask = (diff <= 32).astype(np.uint8) * 255
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        # Avoid MORPH_CLOSE before connected components: closing bridges across thin
+        # 2-3px bubble outlines (white-on-white, black-on-black, or colored) and
+        # merges the interior with the surrounding background.
+        # Try standard diff<=24 first, then tighter (14) for faint outlines, then looser (38) for shaded/gradient fills.
+        best_cnt = None
+        for diff_thresh in (24, 14, 38):
+            base_mask = (diff <= diff_thresh).astype(np.uint8) * 255
+            for k in (3, 5, 7):
+                mask_er = cv2.erode(base_mask, np.ones((k, k), np.uint8))
+                n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(mask_er, connectivity=4)
+                if n_lbl <= 1:
+                    continue
 
-        n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        if n_lbl <= 1:
-            return None
+                core_lbls = lbls[cy1:cy2, cx1:cx2]
+                pos = core_lbls[core_lbls > 0]
+                if len(pos) == 0:
+                    continue
+                vals, counts = np.unique(pos, return_counts=True)
+                best_l = int(vals[np.argmax(counts)])
+                if int(stats[best_l, cv2.CC_STAT_AREA]) < 0.18 * bw * bh:
+                    continue
 
-        center_lbl = lbls[bh // 2, bw // 2]
-        best_l = int(center_lbl) if center_lbl > 0 else int(1 + np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        if int(stats[best_l, cv2.CC_STAT_AREA]) < 0.25 * bw * bh:
-            return None
+                corners = sum(
+                    1
+                    for sy, sx in ((0, 0), (0, bw - 1), (bh - 1, 0), (bh - 1, bw - 1))
+                    if lbls[sy, sx] == best_l
+                )
+                if corners >= 2:
+                    continue
 
-        comp = (lbls == best_l).astype(np.uint8) * 255
-        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            return None
-        cnt = max(contours, key=cv2.contourArea)
-        if cv2.contourArea(cnt) < 0.25 * bw * bh:
+                comp = (lbls == best_l).astype(np.uint8) * 255
+                if k > 1:
+                    comp = cv2.dilate(comp, np.ones((max(3, k - 2), max(3, k - 2)), np.uint8))
+                contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if not contours:
+                    continue
+                cnt = max(contours, key=cv2.contourArea)
+                area = cv2.contourArea(cnt)
+                if 0.22 * bw * bh <= area <= 0.86 * bw * bh:
+                    best_cnt = cnt
+                    break
+            if best_cnt is not None:
+                break
+
+        if best_cnt is None:
             return None
 
         eps = max(1.5, min(bw, bh) * 0.015)
-        approx = cv2.approxPolyDP(cnt, eps, True).reshape(-1, 2)
+        approx = cv2.approxPolyDP(best_cnt, eps, True).reshape(-1, 2)
         if len(approx) < 3:
             return None
         approx[:, 0] += bx1
@@ -156,23 +182,45 @@ class DetectorMixin:
         cand_texts = []    # (score, cid, (x1, y1, x2, y2))
         ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
 
+        import cv2
+        tile_inputs = []
+        tile_sizes = []
         for y_off in y_offsets:
-            tile = img_rgb if (y_off == 0 and tile_h == img_h) else img_rgb.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
-            tw_orig, th_orig = tile.size
-            resized = tile.resize((640, 640), Image.Resampling.BILINEAR)
-            arr = np.asarray(resized, dtype=np.float32) * (1.0 / 255.0)
-            inp = np.ascontiguousarray(np.transpose(arr, (2, 0, 1))[None, ...])
-            orig_sizes = np.array([[tw_orig, th_orig]], dtype=np.int64)
+            y_end = min(img_h, y_off + tile_h)
+            tile_np = img_np if (y_off == 0 and tile_h == img_h) else img_np[y_off:y_end]
+            th_orig, tw_orig = tile_np.shape[:2]
+            resized_np = cv2.resize(tile_np, (640, 640), interpolation=cv2.INTER_LINEAR)
+            arr = resized_np.astype(np.float32) * (1.0 / 255.0)
+            tile_inputs.append(np.transpose(arr, (2, 0, 1)))
+            tile_sizes.append([tw_orig, th_orig])
 
+        batched_inp = np.ascontiguousarray(np.stack(tile_inputs, axis=0))
+        batched_sizes = np.asarray(tile_sizes, dtype=np.int64)
+        try:
             labels_out, boxes_out, scores_out = sess.run(
                 ["labels", "boxes", "scores"],
-                {"images": inp, "orig_target_sizes": orig_sizes},
+                {"images": batched_inp, "orig_target_sizes": batched_sizes},
             )
-            for lbl, box, sc in zip(labels_out[0], boxes_out[0], scores_out[0]):
-                score = float(sc)
-                if score < min_thresh:
-                    continue
-                cid = int(lbl)
+            tile_results = list(zip(y_offsets, labels_out, boxes_out, scores_out))
+        except Exception:
+            tile_results = []
+            for idx_t, y_off in enumerate(y_offsets):
+                l_o, b_o, s_o = sess.run(
+                    ["labels", "boxes", "scores"],
+                    {
+                        "images": np.ascontiguousarray(batched_inp[idx_t : idx_t + 1]),
+                        "orig_target_sizes": batched_sizes[idx_t : idx_t + 1],
+                    },
+                )
+                tile_results.append((y_off, l_o[0], b_o[0], s_o[0]))
+
+        for y_off, labels_t, boxes_t, scores_t in tile_results:
+            y_end = min(img_h, y_off + tile_h)
+            keep_idxs = np.flatnonzero(scores_t >= min_thresh)
+            for qi in keep_idxs:
+                score = float(scores_t[qi])
+                cid = int(labels_t[qi])
+                box = boxes_t[qi]
                 x1 = max(0, min(img_w - 1, int(round(float(box[0])))))
                 y1 = max(0, min(img_h - 1, int(round(float(box[1]) + y_off))))
                 x2 = max(x1 + 1, min(img_w, int(round(float(box[2])))))
@@ -180,25 +228,42 @@ class DetectorMixin:
                 if (x2 - x1) < 6 or (y2 - y1) < 6:
                     continue
 
+                is_clipped = (y_off > 0 and y1 <= y_off + 6) or (y_end < img_h and y2 >= y_end - 6)
+
                 if cid == 0 and score >= bubble_thresh:
                     bw, bh = x2 - x1, y2 - y1
-                    if (bw * bh > 0.22 * img_w * ref_h) or (bw > 0.55 * img_w and bh > 0.38 * ref_h):
+                    if (bw * bh > 0.48 * img_w * ref_h) or (bw > 0.82 * img_w and bh > 0.62 * ref_h):
                         continue
-                    cand_bubbles.append((score, (x1, y1, x2, y2)))
+                    cand_bubbles.append((score, is_clipped, (x1, y1, x2, y2)))
                 elif cid == 1 and score >= text_bubble_thresh:
-                    cand_texts.append((score, cid, (x1, y1, x2, y2)))
+                    cand_texts.append((score, cid, is_clipped, (x1, y1, x2, y2)))
                 elif cid == 2 and score >= text_free_thresh:
-                    cand_texts.append((score, cid, (x1, y1, x2, y2)))
+                    cand_texts.append((score, cid, is_clipped, (x1, y1, x2, y2)))
 
-        # Deduplicate bubbles across overlapping tiles / queries (highest confidence first)
-        cand_bubbles.sort(key=lambda item: item[0], reverse=True)
-        kept_bubble_boxes = []
+        # Deduplicate bubbles across overlapping tiles / queries: always prefer
+        # unclipped full bubbles over tile-boundary-clipped fragments.
+        cand_bubbles.sort(key=lambda item: (not item[1], item[0]), reverse=True)
+        kept_bubble_boxes = []  # (box, is_clipped)
         all_bubbles = []
         bubble_box_fallback = []
-        for _score, bb in cand_bubbles:
-            if any(self._box_iou(bb, eb) > 0.55 for eb in kept_bubble_boxes):
+        for _score, b_clipped, bb in cand_bubbles:
+            bb_area = max(1, (bb[2] - bb[0]) * (bb[3] - bb[1]))
+            dup_b = False
+            for eb, e_clipped in kept_bubble_boxes:
+                if self._box_iou(bb, eb) > 0.55:
+                    dup_b = True
+                    break
+                if b_clipped or e_clipped:
+                    ix1, iy1 = max(bb[0], eb[0]), max(bb[1], eb[1])
+                    ix2, iy2 = min(bb[2], eb[2]), min(bb[3], eb[3])
+                    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                    eb_area = max(1, (eb[2] - eb[0]) * (eb[3] - eb[1]))
+                    if inter > 0.65 * min(bb_area, eb_area):
+                        dup_b = True
+                        break
+            if dup_b:
                 continue
-            kept_bubble_boxes.append(bb)
+            kept_bubble_boxes.append((bb, b_clipped))
             poly = self._extract_rtdetr_bubble_poly(img_np, *bb)
             if poly is not None:
                 all_bubbles.append(poly)
@@ -206,17 +271,19 @@ class DetectorMixin:
 
         self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
 
-        # Deduplicate text candidates across tiles while preventing giant enclosing wrappers from swallowing 2+ bubbles
-        cand_texts.sort(key=lambda item: (item[0], 1 if item[1] == 1 else 0), reverse=True)
+        # Deduplicate text candidates across tiles: prefer unclipped boxes over
+        # tile-edge-clipped halves while preventing giant mega-wrappers.
+        cand_texts.sort(key=lambda item: (not item[2], item[0], 1 if item[1] == 1 else 0), reverse=True)
         kept_texts = []
-        for score, cid, tb in cand_texts:
+        for score, cid, t_clipped, tb in cand_texts:
             tx1, ty1, tx2, ty2 = tb
             tb_area = max(1, (tx2 - tx1) * (ty2 - ty1))
-            # Check if tb is a mega-wrapper covering 2+ higher/similar-confidence separate regions
+            # Check if tb is a mega-wrapper covering 2+ separate unclipped regions
             covered = sum(
                 1
-                for _s, _c, eb in cand_texts
-                if eb != tb
+                for _s, _c, e_clipped, eb in cand_texts
+                if not e_clipped
+                and eb != tb
                 and (eb[2] - eb[0]) * (eb[3] - eb[1]) < 0.75 * tb_area
                 and max(0, min(tx2, eb[2]) - max(tx1, eb[0])) * max(0, min(ty2, eb[3]) - max(ty1, eb[1]))
                 > 0.75 * max(1, (eb[2] - eb[0]) * (eb[3] - eb[1]))
@@ -902,15 +969,26 @@ class DetectorMixin:
         and cluster them cleanly by paragraph, replacing clipped YOLO blocks that overlap them.
         """
         img_w, img_h = image.size
-        has_wide = any(r.w >= 0.30 * img_w and r.h >= 30 for r in regions)
-        if not has_wide and len(regions) > 2:
+        # Only free-floating regions can be horizontal prose blocks; skip DBNet on bubble-only chunks.
+        free_regs = [r for r in regions if r.bubble_id == -1]
+        has_wide_free = any(r.w >= 0.30 * img_w and r.h >= 30 for r in free_regs)
+        if not has_wide_free:
             return regions
 
         try:
             import cv2
             from core.paddleocr_wrapper import detect_text_lines_dbnet
 
-            raw_boxes = detect_text_lines_dbnet(image, cfg=self.cfg)
+            band_y1 = max(0, min(r.y for r in free_regs) - 250)
+            band_y2 = min(img_h, max(r.y + r.h for r in free_regs) + 250)
+            if band_y1 == 0 and band_y2 == img_h:
+                raw_boxes = detect_text_lines_dbnet(image, cfg=self.cfg)
+            else:
+                band_img = image.crop((0, band_y1, img_w, band_y2))
+                raw_boxes = [
+                    (x1, y1 + band_y1, x2, y2 + band_y1)
+                    for x1, y1, x2, y2 in detect_text_lines_dbnet(band_img, cfg=self.cfg)
+                ]
         except Exception as exc:
             logger.debug("[Prose Segment] DBNet scan skipped (%s)", exc)
             return regions
@@ -1084,17 +1162,22 @@ class DetectorMixin:
         if not prose_bands:
             return regions
 
-        band_y1 = min(min(r[1] for r in p) for p in prose_bands) - int(4 * med_lh)
-        band_y2 = max(max(r[3] for r in p) for p in prose_bands) + int(4 * med_lh)
-
         prose_regions: List[BubbleRegion] = []
+        band_ranges = [
+            (
+                min(r[1] for r in pb) - int(4 * med_lh),
+                max(r[3] for r in pb) + int(4 * med_lh),
+            )
+            for pb in prose_bands
+        ]
         for p in paragraphs:
             py1 = min(r[1] for r in p)
             py2 = max(r[3] for r in p)
             px1 = min(r[0] for r in p)
             px2 = max(r[2] for r in p)
             pw = px2 - px1
-            if py2 >= band_y1 and py1 <= band_y2 and (pw >= 0.08 * img_w or len(p) >= 2):
+            in_prose_band = any(py2 >= by1 and py1 <= by2 for by1, by2 in band_ranges)
+            if in_prose_band and (pw >= 0.08 * img_w or len(p) >= 2):
                 pr = BubbleRegion(
                     x=px1,
                     y=py1,
@@ -1776,22 +1859,18 @@ class DetectorMixin:
                 filtered.append(r)
                 continue
 
-            if getattr(r, "_is_prose_block", False):
+            text_len = len(compact_txt)
+            is_multiline_prose = getattr(r, "_is_prose_block", False) and len(getattr(r, "_prose_lines", []) or []) >= 2
+            if is_multiline_prose:
                 filtered.append(r)
                 continue
-
-            text_len = len(raw_txt)
             region_area = r.w * r.h
             if min(r.w, r.h) < 14 or (region_area < 450 and text_len <= 3) or (r_conf > 0.0 and r_conf < 0.48 and text_len <= 8):
                 print(f"[SFX Filter] Dropping tiny/low-conf free-floating text: '{raw_txt}' (conf={r_conf:.2f}), bbox=({r.x},{r.y},{r.w}x{r.h})")
                 dropped += 1
                 continue
-            src_l = (self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or "").lower()
-            is_zh = any(k in src_l for k in ("zh", "ch", "zho"))
-            is_horiz_heading = r.w >= r.h * 2.0 and text_len >= 4
-            is_zh_horiz_label = is_zh and r.w >= r.h * 1.3 and text_len >= 2
 
-            if text_len <= 4 and not is_horiz_heading and not is_zh_horiz_label:
+            if text_len <= 4:
                 print(f"[SFX Filter] Dropping short/empty outside-bubble text: '{r.source_text}' ({text_len} chars), bbox=({r.x},{r.y},{r.w}x{r.h})")
                 dropped += 1
                 continue

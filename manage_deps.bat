@@ -1,6 +1,10 @@
 @echo off
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
+if not exist "%~dp0temp" mkdir "%~dp0temp"
+set "TEMP=%~dp0temp"
+set "TMP=%~dp0temp"
+set "TMPDIR=%~dp0temp"
 
 set "PYTHON="
 if exist "runtime\.python_path.txt" set /p PYTHON=<"runtime\.python_path.txt"

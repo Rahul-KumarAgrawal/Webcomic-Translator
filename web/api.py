@@ -1,4 +1,5 @@
 import os
+import sys
 import base64
 import httpx
 import json
@@ -6,6 +7,14 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Body, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, List
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from core.model_paths import configure_cache_env
+configure_cache_env()
+
 from autodetect.manager import DetectorManager
 
 app = FastAPI(title="Language Detection API")

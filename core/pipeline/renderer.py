@@ -238,7 +238,7 @@ class RendererMixin:
             poly_mask = np.zeros((bh, bw), dtype=np.uint8)
             cv2.fillPoly(poly_mask, [local_pts], 255)
 
-            erode_px = max(6, min(10, int(min(bw, bh) * 0.045)))
+            erode_px = max(8, min(16, int(min(bw, bh) * 0.055)))
             k = erode_px * 2 + 1
             interior = cv2.erode(
                 poly_mask,
@@ -250,6 +250,18 @@ class RendererMixin:
                 interior = cv2.erode(
                     poly_mask, np.ones((5, 5), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0
                 )
+            seam_range = getattr(region, "_seam_y_range", None)
+            if seam_range is not None:
+                keep_top, keep_bottom = seam_range
+                seam_pad = 8
+                clamp_top = max(0, (int(keep_top) + seam_pad) - base_y)
+                clamp_bot = min(bh, (int(keep_bottom) - seam_pad) - base_y)
+                if clamp_bot - clamp_top >= max(24, int(region.h * 0.55)):
+                    if clamp_top > 0:
+                        interior[:clamp_top, :] = 0
+                    if clamp_bot < bh:
+                        interior[clamp_bot:, :] = 0
+
             if np.max(interior) == 0:
                 return None
 
@@ -332,6 +344,18 @@ class RendererMixin:
                     if rx2 > rx1 and ry2 > ry1:
                         interior[ry1:ry2, rx1:rx2] = 0
 
+            seam_range = getattr(region, "_seam_y_range", None)
+            if seam_range is not None:
+                keep_top, keep_bottom = seam_range
+                seam_pad = 8
+                clamp_top = max(0, (int(keep_top) + seam_pad) - base_y)
+                clamp_bot = min(bh, (int(keep_bottom) - seam_pad) - base_y)
+                if clamp_bot - clamp_top >= max(24, int(region.h * 0.55)):
+                    if clamp_top > 0:
+                        interior[:clamp_top, :] = 0
+                    if clamp_bot < bh:
+                        interior[clamp_bot:, :] = 0
+
             if np.max(interior) == 0:
                 return None
 
@@ -391,6 +415,14 @@ class RendererMixin:
             base_y = region.y
             top_ry = padding
             bot_ry = max(padding + 10, region.h - padding)
+            seam_range = getattr(region, "_seam_y_range", None)
+            if seam_range is not None:
+                keep_top, keep_bottom = seam_range
+                seam_pad = 8
+                cand_top = max(top_ry, (int(keep_top) + seam_pad) - base_y)
+                cand_bot = min(bot_ry, (int(keep_bottom) - seam_pad) - base_y)
+                if cand_bot - cand_top >= max(24, int(region.h * 0.55)):
+                    top_ry, bot_ry = cand_top, cand_bot
             default_span = (padding, max(padding + 10, region.w - padding))
             rows = [default_span] * region.h
 

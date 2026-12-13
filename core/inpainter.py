@@ -54,9 +54,10 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         self._last_bubble_masks = []
         self._models_dir = MODELS_DIR
 
-    def detect_only(self, image_path: str) -> Tuple[Image.Image, List[BubbleRegion]]:
+    def detect_only(self, image_path: str, image: Image.Image = None) -> Tuple[Image.Image, List[BubbleRegion]]:
         """Load image, optionally upscale, run detection + gap-filling + split/merge (no primary OCR)."""
-        image = Image.open(image_path).convert("RGB")
+        if image is None:
+            image = Image.open(image_path).convert("RGB")
         logger.info(f"[DEBUG INPAINTER] Initial image.size = {image.size}")
 
         # ── 0. Global Pre-Process Upscale (Optional) ────────────────────────
@@ -296,12 +297,12 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
 
         return regions
 
-    def detect_and_ocr(self, image_path: str) -> Tuple[Image.Image, List[BubbleRegion]]:
+    def detect_and_ocr(self, image_path: str, image: Image.Image = None) -> Tuple[Image.Image, List[BubbleRegion]]:
         """
         Main entry point: loads image, optionally upscales, runs detection,
         runs OCR, applies post-filters, and returns (image, regions).
         """
-        image, regions = self.detect_only(image_path)
+        image, regions = self.detect_only(image_path, image=image)
         regions = self.ocr_and_filter(image, regions)
         return image, regions
 
