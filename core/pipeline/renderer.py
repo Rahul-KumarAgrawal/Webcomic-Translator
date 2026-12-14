@@ -396,8 +396,48 @@ class RendererMixin:
                                 interior[band_y2:, :] = 0
 
                 base_x2, base_y2 = base_x + bw, base_y + bh
+                ax1, ay1, ax2, ay2 = region.x, region.y, region.x + region.w, region.y + region.h
+                gy_grid = None
+                gx_grid = None
+                d2_self = None
+                any_other_overlaps_mask = False
                 for other in diff_others:
                     ox1, oy1, ox2, oy2 = other.x, other.y, other.x + other.w, other.y + other.h
+                    # Partition overlapping multi-bubble zones strictly by nearest text box
+                    om_pts = getattr(other, "mask_pts", None)
+                    if om_pts is not None and len(om_pts) >= 3:
+                        op = np.asarray(om_pts, dtype=np.int32).reshape(-1, 2)
+                        omx1, omy1 = int(np.min(op[:, 0])), int(np.min(op[:, 1]))
+                        omx2, omy2 = int(np.max(op[:, 0])) + 1, int(np.max(op[:, 1])) + 1
+                    else:
+                        op = None
+                        omx1, omy1, omx2, omy2 = ox1 - 24, oy1 - 24, ox2 + 24, oy2 + 24
+
+                    ix1, iy1 = max(base_x, omx1), max(base_y, omy1)
+                    ix2, iy2 = min(base_x2, omx2), min(base_y2, omy2)
+                    if ix2 > ix1 and iy2 > iy1:
+                        any_other_overlaps_mask = True
+                        if d2_self is None:
+                            gy_grid = (base_y + np.arange(bh, dtype=np.int32))[:, None]
+                            gx_grid = (base_x + np.arange(bw, dtype=np.int32))[None, :]
+                            d2_self = (
+                                np.maximum(0, np.maximum(ax1 - gx_grid, gx_grid - ax2)) ** 2
+                                + np.maximum(0, np.maximum(ay1 - gy_grid, gy_grid - ay2)) ** 2
+                            )
+                        d2_oth = (
+                            np.maximum(0, np.maximum(ox1 - gx_grid, gx_grid - ox2)) ** 2
+                            + np.maximum(0, np.maximum(oy1 - gy_grid, gy_grid - oy2)) ** 2
+                        )
+                        if op is not None:
+                            oth_mask = np.zeros((bh, bw), dtype=np.uint8)
+                            cv2.fillPoly(oth_mask, [op - np.array([base_x, base_y], dtype=np.int32)], 255)
+                            interior[(oth_mask > 0) & (d2_oth <= d2_self + 36)] = 0
+                        else:
+                            lx1, ly1 = ix1 - base_x, iy1 - base_y
+                            lx2, ly2 = ix2 - base_x, iy2 - base_y
+                            zone_mask = (d2_oth[ly1:ly2, lx1:lx2] <= d2_self[ly1:ly2, lx1:lx2] + 36)
+                            interior[ly1:ly2, lx1:lx2][zone_mask] = 0
+
                     if ox1 >= base_x2 or ox2 <= base_x or oy1 >= base_y2 or oy2 <= base_y:
                         continue
                     rx1 = max(0, ox1 - base_x - 3)
@@ -406,6 +446,26 @@ class RendererMixin:
                     ry2 = min(bh, oy2 - base_y + 3)
                     if rx2 > rx1 and ry2 > ry1:
                         interior[ry1:ry2, rx1:rx2] = 0
+
+                # Prevent oversized/merged neighbor polygons from letting text drift far outside its own box
+                if use_full_bubble and any_other_overlaps_mask:
+                    overshoot_y = max(region.y - base_y, (base_y + bh) - (region.y + region.h))
+                    overshoot_x = max(region.x - base_x, (base_x + bw) - (region.x + region.w))
+                    if overshoot_y > max(100, int(region.h * 0.45)) or overshoot_x > max(100, int(region.w * 0.45)):
+                        pad_x = 12
+                        pad_y = 4
+                        cx1 = max(0, (region.x - pad_x) - base_x)
+                        cy1 = max(0, (region.y - pad_y) - base_y)
+                        cx2 = min(bw, (region.x + region.w + pad_x) - base_x)
+                        cy2 = min(bh, (region.y + region.h + pad_y) - base_y)
+                        if cy1 > 0:
+                            interior[:cy1, :] = 0
+                        if cy2 < bh:
+                            interior[cy2:, :] = 0
+                        if cx1 > 0:
+                            interior[:, :cx1] = 0
+                        if cx2 < bw:
+                            interior[:, cx2:] = 0
 
             seam_range = getattr(region, "_seam_y_range", None)
             if seam_range is not None:
@@ -496,7 +556,9 @@ class RendererMixin:
             c1 = max(c0 + 1, min(ry1, bot_ry))
             valid = [rows[r] for r in range(c0, c1) if r < len(rows) and rows[r] is not None]
             if not valid:
-                return (padding, max(padding + 10, (row_spans["width"] - padding) if row_spans else (region.w - padding)))
+                if row_spans is not None:
+                    return (0, 0)
+                return (padding, max(padding + 10, region.w - padding))
             lx = max(s[0] for s in valid)
             rx = min(s[1] for s in valid)
             if row_spans is not None and (rx - lx) > 40:

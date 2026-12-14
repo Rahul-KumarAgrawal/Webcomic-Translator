@@ -2,7 +2,7 @@
 
 import logging
 import threading
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 from PIL import Image
@@ -770,8 +770,20 @@ class InpaintMixin:
         return flat_top or flat_bot
 
     @staticmethod
-    def _heal_flat_mask(img_np: np.ndarray, region: BubbleRegion) -> bool:
-        """If *region.mask_pts* was cut flat across a uniform bubble interior, re-extract the full polygon."""
+    def _bbox_overlap_ratio(ax1: int, ay1: int, ax2: int, ay2: int, bx1: int, by1: int, bx2: int, by2: int) -> float:
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            return 0.0
+        inter = float((ix2 - ix1) * (iy2 - iy1))
+        min_area = float(max(1, min((ax2 - ax1) * (ay2 - ay1), (bx2 - bx1) * (by2 - by1))))
+        return inter / min_area
+
+    @staticmethod
+    def _heal_flat_mask(
+        img_np: np.ndarray, region: BubbleRegion, other_regions: Optional[List[BubbleRegion]] = None
+    ) -> bool:
+        """If *region.mask_pts* was cut flat right across text by a chunk boundary, re-extract the full polygon."""
         import cv2
 
         if region.mask_pts is None or len(region.mask_pts) < 4:
@@ -786,11 +798,17 @@ class InpaintMixin:
         if bw <= 4 or bh <= 4:
             return False
 
+        # Only heal when the text box itself was truncated along the exact flat mask seam.
+        flat_top = by1 > 4 and abs(region.y - by1) <= 8
+        flat_bot = by2 < img_h - 4 and abs((region.y + region.h) - by2) <= 8
+        if not (flat_top or flat_bot):
+            return False
+
         local_pts = pts - np.array([bx1, by1], dtype=np.int32)
         poly_mask = np.zeros((bh, bw), dtype=np.uint8)
         cv2.fillPoly(poly_mask, [local_pts], 255)
-        flat_top = by1 > 4 and float(np.mean(poly_mask[0, :] > 0)) >= 0.35
-        flat_bot = by2 < img_h - 4 and float(np.mean(poly_mask[-1, :] > 0)) >= 0.35
+        flat_top = flat_top and float(np.mean(poly_mask[0, :] > 0)) >= 0.35
+        flat_bot = flat_bot and float(np.mean(poly_mask[-1, :] > 0)) >= 0.35
         if not (flat_top or flat_bot):
             return False
 
@@ -798,22 +816,47 @@ class InpaintMixin:
         if len(in_px_pre) < 20:
             return False
         pre_bg = np.median(in_px_pre, axis=0).astype(np.int16)
+
+        others = [o for o in (other_regions or []) if o is not region]
         need_expand = False
         nb_y1, nb_y2 = by1, by2
+        rcy = region.y + region.h * 0.5
         if flat_top:
             top_cols = poly_mask[0, :] > 0
             if np.any(top_cols):
-                dist_a = np.max(np.abs(img_np[by1 - 2, bx1:bx2][top_cols].astype(np.int16) - pre_bg), axis=1)
-                if float(np.mean(dist_a <= 35)) >= 0.45:
-                    nb_y1 = max(0, by1 - max(260, int(bh * 0.65)))
-                    need_expand = True
+                strip_y0 = max(0, by1 - 16)
+                strip_px = img_np[strip_y0:by1, bx1:bx2][:, top_cols]
+                row_diff = np.max(np.abs(img_np[by1 - 2, bx1:bx2][top_cols].astype(np.int16) - pre_bg), axis=1)
+                strip_diff = (
+                    np.max(np.abs(strip_px.astype(np.int16) - pre_bg), axis=2) if strip_px.size else np.empty((0, 0))
+                )
+                has_clipped_ink = strip_diff.size > 0 and int(np.sum(strip_diff >= 55)) >= 12 and float(np.mean(strip_diff >= 55)) >= 0.015
+                if float(np.mean(row_diff <= 35)) >= 0.45 and has_clipped_ink:
+                    cand_y1 = max(0, by1 - max(260, int(bh * 0.65)))
+                    for o in others:
+                        if min(bx2, o.x + o.w) - max(bx1, o.x) > 10 and (o.y + o.h * 0.5) < rcy:
+                            cand_y1 = max(cand_y1, o.y + o.h + 4)
+                    if cand_y1 <= by1 - 12:
+                        nb_y1 = cand_y1
+                        need_expand = True
         if flat_bot:
             bot_cols = poly_mask[-1, :] > 0
             if np.any(bot_cols):
-                dist_b = np.max(np.abs(img_np[by2 + 1, bx1:bx2][bot_cols].astype(np.int16) - pre_bg), axis=1)
-                if float(np.mean(dist_b <= 35)) >= 0.45:
-                    nb_y2 = min(img_h, by2 + max(260, int(bh * 0.65)))
-                    need_expand = True
+                strip_y1 = min(img_h, by2 + 16)
+                strip_px = img_np[by2:strip_y1, bx1:bx2][:, bot_cols]
+                row_diff = np.max(np.abs(img_np[by2 + 1, bx1:bx2][bot_cols].astype(np.int16) - pre_bg), axis=1)
+                strip_diff = (
+                    np.max(np.abs(strip_px.astype(np.int16) - pre_bg), axis=2) if strip_px.size else np.empty((0, 0))
+                )
+                has_clipped_ink = strip_diff.size > 0 and int(np.sum(strip_diff >= 55)) >= 12 and float(np.mean(strip_diff >= 55)) >= 0.015
+                if float(np.mean(row_diff <= 35)) >= 0.45 and has_clipped_ink:
+                    cand_y2 = min(img_h, by2 + max(260, int(bh * 0.65)))
+                    for o in others:
+                        if min(bx2, o.x + o.w) - max(bx1, o.x) > 10 and (o.y + o.h * 0.5) > rcy:
+                            cand_y2 = min(cand_y2, o.y - 4)
+                    if cand_y2 >= by2 + 12:
+                        nb_y2 = cand_y2
+                        need_expand = True
         if not need_expand:
             return False
 
@@ -823,9 +866,15 @@ class InpaintMixin:
         if healed_poly is None or len(healed_poly) < 3:
             return False
         new_pts = np.asarray(healed_poly, dtype=np.int32).reshape(-1, 2)
+        nx1, ny1 = int(np.min(new_pts[:, 0])), int(np.min(new_pts[:, 1]))
+        nx2, ny2 = int(np.max(new_pts[:, 0])) + 1, int(np.max(new_pts[:, 1])) + 1
+        for o in others:
+            if InpaintMixin._bbox_overlap_ratio(nx1, ny1, nx2, ny2, o.x, o.y, o.x + o.w, o.y + o.h) > 0.15:
+                return False
+
         region.mask_pts = new_pts.tolist()
-        new_by1 = max(0, int(np.min(new_pts[:, 1])))
-        new_by2 = min(img_h, int(np.max(new_pts[:, 1])) + 1)
+        new_by1 = max(0, ny1)
+        new_by2 = min(img_h, ny2)
         if flat_top and region.y > new_by1:
             shift_up = min(48, region.y - new_by1)
             region.y -= shift_up
@@ -846,7 +895,6 @@ class InpaintMixin:
         self._strip_partial_mask(img_np, region)
 
         if region.mask_pts is not None and len(region.mask_pts) >= 3:
-            self._heal_flat_mask(img_np, region)
             pts = np.asarray(region.mask_pts, dtype=np.int32).reshape(-1, 2)
             bx1 = max(0, int(np.min(pts[:, 0])))
             by1 = max(0, int(np.min(pts[:, 1])))

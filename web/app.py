@@ -1594,7 +1594,18 @@ def rerender_cbz(cbz_name: str):
                 ref_np = None
                 regions = []
                 repaired_regions = []
-                for sb in page_bubbles:
+                page_other_boxes = [
+                    BubbleRegion(
+                        x=ob.get("x", 0),
+                        y=ob.get("y", 0),
+                        w=ob.get("w", 0),
+                        h=ob.get("h", 0),
+                        source_text="",
+                    )
+                    for ob in page_bubbles
+                    if ob is not None
+                ]
+                for idx_sb, sb in enumerate(page_bubbles):
                     x = sb.get("x", 0)
                     y = sb.get("y", 0)
                     w = sb.get("w", 0)
@@ -1641,7 +1652,10 @@ def rerender_cbz(cbz_name: str):
                         inpainter._strip_partial_mask(ref_np, br)
                         healed_flat = False
                         if br.mask_pts is not None:
-                            healed_flat = inpainter._heal_flat_mask(ref_np, br)
+                            other_page_regs = [
+                                o for j_sb, o in enumerate(page_other_boxes) if j_sb != idx_sb
+                            ]
+                            healed_flat = inpainter._heal_flat_mask(ref_np, br, other_regions=other_page_regs)
                         is_partial = (
                             (prev_mask is not None and br.mask_pts is None)
                             or (prev_bid != -1 and br.bubble_id == -1)

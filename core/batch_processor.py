@@ -968,7 +968,26 @@ def _apply_dynamic_page_cuts(page_data_list: list, chunk_meta: dict, logger: log
                     if full_poly is not None and DetectorMixin._mask_covers_box(
                         full_poly, r.x, r.y, r.x + r.w, r.y + r.h
                     ):
-                        r.mask_pts = full_poly.astype(int).tolist()
+                        px1, py1 = int(np.min(full_poly[:, 0])), int(np.min(full_poly[:, 1]))
+                        px2, py2 = int(np.max(full_poly[:, 0])) + 1, int(np.max(full_poly[:, 1])) + 1
+                        collides = False
+                        for o_item in global_items:
+                            if o_item["region"] is r:
+                                continue
+                            ox1 = int(o_item["gx1"])
+                            ox2 = int(o_item["gx2"])
+                            oy1 = int(o_item["gy1"] - cuts[target_k])
+                            oy2 = int(o_item["gy2"] - cuts[target_k])
+                            ix1, iy1 = max(px1, ox1), max(py1, oy1)
+                            ix2, iy2 = min(px2, ox2), min(py2, oy2)
+                            if ix2 > ix1 and iy2 > iy1:
+                                inter = (ix2 - ix1) * (iy2 - iy1)
+                                o_area = max(1, (ox2 - ox1) * (oy2 - oy1))
+                                if inter > 0.20 * o_area:
+                                    collides = True
+                                    break
+                        if not collides:
+                            r.mask_pts = full_poly.astype(int).tolist()
             except Exception:
                 pass
         regions_by_chunk[target_k].append(r)
