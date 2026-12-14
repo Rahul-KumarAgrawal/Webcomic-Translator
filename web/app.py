@@ -557,6 +557,7 @@ def _run_job(job: dict):
     # Manhwa chunking
     cfg["chunk_height"] = job.get("chunk_height", 0)
     cfg["chunk_overlap"] = job.get("chunk_overlap", 0)
+    cfg["manhwa_chunking"] = int(cfg["chunk_height"] or 0) > 0
     cfg["dynamic_page_cut"] = bool(job.get("dynamic_page_cut", True))
 
     # OCR Quality
@@ -671,9 +672,14 @@ def upload():
     force_retranslate = force_str in ("true", "1", "on", "yes")
 
     # Manhwa chunking params
-    chunk_height = int(request.form.get("chunk_height", "0").strip() or 0)
-    chunk_overlap = int(request.form.get("chunk_overlap", "0").strip() or 0)
     cfg_defaults = _load_cfg()
+    default_chunk_on = bool(cfg_defaults.get("manhwa_chunking", int(cfg_defaults.get("chunk_height", 0)) > 0))
+    if "chunk_height" in request.form:
+        chunk_height = int(request.form.get("chunk_height", "0").strip() or 0)
+        chunk_overlap = int(request.form.get("chunk_overlap", "0").strip() or 0)
+    else:
+        chunk_height = int(cfg_defaults.get("chunk_height", 0)) if default_chunk_on else 0
+        chunk_overlap = int(cfg_defaults.get("chunk_overlap", 0)) if default_chunk_on else 0
     if "dynamic_page_cut" in request.form:
         dynamic_page_cut = request.form.get("dynamic_page_cut", "true").strip().lower() in ("true", "1", "on", "yes")
     else:
@@ -1873,6 +1879,7 @@ def settings_save():
     cfg["global_upscale"] = (global_upscale_impl != "none")
     
     # Manhwa Chunking Defaults
+    cfg["manhwa_chunking"] = request.form.get("manhwa_chunking") == "on"
     try:
         cfg["chunk_height"] = int(request.form.get("chunk_height", 2500))
         cfg["chunk_overlap"] = int(request.form.get("chunk_overlap", 250))

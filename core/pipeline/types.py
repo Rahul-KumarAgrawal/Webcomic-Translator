@@ -32,3 +32,28 @@ class BubbleRegion:
     def crop(self, image: Image.Image) -> Image.Image:
         """Return a cropped PIL Image of this region."""
         return image.crop(self.bbox)
+
+
+def close_clipped_edge_bays(
+    mask: np.ndarray, at_top: bool, at_bot: bool, at_left: bool, at_right: bool
+) -> np.ndarray:
+    """Bridge narrow dark text bays touching clipped image edges so contour fill covers them."""
+    import cv2
+
+    h, w = mask.shape[:2]
+    if h < 4 or w < 4 or not (at_top or at_bot or at_left or at_right):
+        return mask
+    out = mask.copy()
+    if at_top and w >= 24:
+        kw = min(45, max(9, int(w * 0.08)) | 1)
+        out[:3, :] = cv2.morphologyEx(out[:3, :], cv2.MORPH_CLOSE, np.ones((1, kw), np.uint8))
+    if at_bot and w >= 24:
+        kw = min(45, max(9, int(w * 0.08)) | 1)
+        out[-3:, :] = cv2.morphologyEx(out[-3:, :], cv2.MORPH_CLOSE, np.ones((1, kw), np.uint8))
+    if at_left and h >= 24:
+        kh = min(45, max(9, int(h * 0.08)) | 1)
+        out[:, :3] = cv2.morphologyEx(out[:, :3], cv2.MORPH_CLOSE, np.ones((kh, 1), np.uint8))
+    if at_right and h >= 24:
+        kh = min(45, max(9, int(h * 0.08)) | 1)
+        out[:, -3:] = cv2.morphologyEx(out[:, -3:], cv2.MORPH_CLOSE, np.ones((kh, 1), np.uint8))
+    return out

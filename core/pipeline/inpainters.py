@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 from core.model_paths import inpaint_path
-from core.pipeline.types import BubbleRegion
+from core.pipeline.types import BubbleRegion, close_clipped_edge_bays
 
 logger = logging.getLogger("core.inpainter")
 
@@ -824,6 +824,9 @@ class InpaintMixin:
                                 for l in unique_lbls:
                                     lut[l] = 255
                                 interior = lut[lbl_map]
+                            interior = close_clipped_edge_bays(
+                                interior, by1 == 0, by2 >= img_h, bx1 == 0, bx2 >= img_w
+                            )
                             contours, _ = cv2.findContours(
                                 interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
                             )
@@ -876,6 +879,9 @@ class InpaintMixin:
                             touching = set(int(l) for l in np.unique(lbl_u[bridge_seeds]) if l > 0)
                             if touching:
                                 comp_u = np.isin(lbl_u, list(touching)).astype(np.uint8) * 255
+                                comp_u = close_clipped_edge_bays(
+                                    comp_u, ry1 == 0, ry2 >= img_h, rx1 == 0, rx2 >= img_w
+                                )
                                 u_contours, _ = cv2.findContours(comp_u, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                                 if u_contours:
                                     cv2.drawContours(safe_interior, u_contours, -1, 255, cv2.FILLED)

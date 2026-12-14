@@ -10,7 +10,7 @@ import torch
 from PIL import Image
 
 from core.model_paths import detection_path
-from core.pipeline.types import BubbleRegion
+from core.pipeline.types import BubbleRegion, close_clipped_edge_bays
 
 logger = logging.getLogger("core.inpainter")
 
@@ -91,7 +91,13 @@ class DetectorMixin:
         # Try standard diff<=24 first, then tighter (14) for faint outlines, then looser (38) for shaded/gradient fills.
         best_cnt = None
         for diff_thresh in (24, 14, 38):
-            base_mask = (diff <= diff_thresh).astype(np.uint8) * 255
+            base_mask = close_clipped_edge_bays(
+                (diff <= diff_thresh).astype(np.uint8) * 255,
+                touches_top,
+                touches_bottom,
+                touches_left,
+                touches_right,
+            )
             # Fill only small interior text holes (< 20% of box) before erosion so contrasting glyphs
             # near the rim do not pinch off contours, without filling large bubble/box outlines.
             raw_cnts, hier = cv2.findContours(base_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)

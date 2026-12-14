@@ -167,7 +167,7 @@
 
           <!-- Panel 2: Manhwa Chunking -->
           <div class="option-panel">
-            {% set _chunk_on = (cfg.get('chunk_height', 0)|int) > 0 %}
+            {% set _chunk_on = cfg.get('manhwa_chunking', (cfg.get('chunk_height', 0)|int) > 0) %}
             <div class="form-group">
               <div class="toggle-row">
                 <label class="toggle-switch" style="width:40px;height:22px">

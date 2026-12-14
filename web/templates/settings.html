@@ -322,8 +322,23 @@
                     </div>
 
                     <!-- Manhwa Chunking Defaults -->
+                    {% set _chunk_on = cfg.get('manhwa_chunking', (cfg.get('chunk_height', 0)|int) > 0) %}
                     <div class="card">
                         <div class="card-title">📐 Manhwa Chunking Defaults</div>
+                        <div class="form-group">
+                            <div class="toggle-row">
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="manhwa_chunking" name="manhwa_chunking" value="on" {% if
+                                        _chunk_on %}checked{% endif %}>
+                                    <span class="toggle-slider"></span>
+                                </label>
+                                <span class="toggle-label">
+                                    <strong>Enable Manhwa Chunking</strong>
+                                    <small class="text-muted d-block mt-4">Stitch pages vertically &amp; slice into overlapping chunks for boundary bubbles (turn off for normal page-by-page translation).</small>
+                                </span>
+                            </div>
+                        </div>
+                        <div id="settings-chunk-options" style="{% if not _chunk_on %}display:none;{% endif %}">
                         <div class="form-row">
                             <div class="form-group">
                                 <label for="chunk_height">Default Chunk Height (px)</label>
@@ -350,6 +365,7 @@
                                     <small class="text-muted d-block mt-4">Automatically shifts page cuts around speech bubbles &amp; detected SFX so they stay whole on the upper or lower page instead of being split.</small>
                                 </span>
                             </div>
+                        </div>
                         </div>
                     </div>
 

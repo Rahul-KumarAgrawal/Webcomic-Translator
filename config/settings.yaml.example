@@ -30,6 +30,7 @@ google_system_prompt: ''
 gpu_device: cuda
 groq_api_key: ''           # Get from: https://console.groq.com/
 inpaint_engine: lama
+manhwa_chunking: true
 memory:
   confidence_threshold: 60
   min_pairs_to_finetune: 10

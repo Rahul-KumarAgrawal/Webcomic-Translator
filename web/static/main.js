@@ -1851,9 +1851,15 @@ async function initSettingsLoader() {
     setSelect("global_upscale_impl", cfg.global_upscale_impl);
 
     // Manhwa chunking
+    const chunkEnableDefault = cfg.manhwa_chunking !== undefined
+      ? Boolean(cfg.manhwa_chunking)
+      : Number(cfg.chunk_height || 0) > 0;
+    setInput("manhwa_chunking", chunkEnableDefault);
     setInput("chunk_height", cfg.chunk_height);
     setInput("chunk_overlap", cfg.chunk_overlap);
     setInput("dynamic_page_cut", cfg.dynamic_page_cut !== undefined ? cfg.dynamic_page_cut : true);
+    const settingsChunkOpts = document.getElementById("settings-chunk-options");
+    if (settingsChunkOpts) settingsChunkOpts.style.display = chunkEnableDefault ? "" : "none";
 
     // Output compression
     setInput("compress_output", cfg.compress_output);
@@ -1907,8 +1913,10 @@ async function initHomeDefaults() {
     setById("chunk-overlap-input", cfg.chunk_overlap);
     const chunkEnableToggle = document.getElementById("chunk-enable-toggle");
     const chunkOptsDiv = document.getElementById("chunk-options");
-    if (chunkEnableToggle && cfg.chunk_height !== undefined) {
-      const chOn = Number(cfg.chunk_height) > 0;
+    if (chunkEnableToggle && (cfg.manhwa_chunking !== undefined || cfg.chunk_height !== undefined)) {
+      const chOn = cfg.manhwa_chunking !== undefined
+        ? Boolean(cfg.manhwa_chunking)
+        : Number(cfg.chunk_height) > 0;
       chunkEnableToggle.checked = chOn;
       if (chunkOptsDiv) chunkOptsDiv.style.display = chOn ? "" : "none";
     }
@@ -2125,10 +2133,26 @@ function initAdvancedDetectionControls() {
       if (sfxInput && sfxSlider) { sfxInput.value = s; sfxSlider.value = s; }
       if (gapToggle) gapToggle.checked = g;
       if (nuisanceToggle) nuisanceToggle.checked = n;
-      refreshBadges();
+      const settingsChunkToggle = document.getElementById("manhwa_chunking");
+  const settingsChunkOpts = document.getElementById("settings-chunk-options");
+  if (settingsChunkToggle && settingsChunkOpts) {
+    settingsChunkToggle.addEventListener("change", () => {
+      settingsChunkOpts.style.display = settingsChunkToggle.checked ? "" : "none";
+    });
+  }
+
+  refreshBadges();
       showToast(`Applied "${btn.textContent.trim()}" detection preset — click Save All Settings to keep.`, "info");
     });
   });
+
+  const settingsChunkToggle = document.getElementById("manhwa_chunking");
+  const settingsChunkOpts = document.getElementById("settings-chunk-options");
+  if (settingsChunkToggle && settingsChunkOpts) {
+    settingsChunkToggle.addEventListener("change", () => {
+      settingsChunkOpts.style.display = settingsChunkToggle.checked ? "" : "none";
+    });
+  }
 
   refreshBadges();
 }

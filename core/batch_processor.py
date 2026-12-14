@@ -428,8 +428,10 @@ def process_cbz(
     try:
         # 1. Extract CBZ (with optional chunking)
         webtoon_strip_height = int(cfg.get("webtoon_strip_height", 0))
-        chunk_height = int(cfg.get("chunk_height", 0))
-        chunk_overlap = int(cfg.get("chunk_overlap", 0))
+        manhwa_chunking_flag = cfg.get("manhwa_chunking")
+        chunk_enabled = True if manhwa_chunking_flag is None else bool(manhwa_chunking_flag)
+        chunk_height = int(cfg.get("chunk_height", 0)) if chunk_enabled else 0
+        chunk_overlap = int(cfg.get("chunk_overlap", 0)) if chunk_height > 0 else 0
         dynamic_cut_enabled = bool(cfg.get("dynamic_page_cut", True))
         if chunk_height > 0 and chunk_overlap <= 0 and dynamic_cut_enabled:
             # Ensure boundary bubbles/SFX are seen whole by Phase 1 before dynamic cutting
@@ -760,6 +762,8 @@ def _dedup_global_regions(page_data_list: list, chunks_info: list) -> list:
             p_area = max(1, (prev["gx2"] - prev["gx1"]) * (prev["gy2"] - prev["gy1"]))
             union = c_area + p_area - inter
             if (inter / max(1, union)) > 0.35 or inter > 0.55 * min(c_area, p_area):
+                prev["full_y1"] = min(prev["full_y1"], cand["full_y1"])
+                prev["full_y2"] = max(prev["full_y2"], cand["full_y2"])
                 is_dup = True
                 break
         if not is_dup:
