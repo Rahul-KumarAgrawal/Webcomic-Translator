@@ -9,11 +9,6 @@
     <link rel="stylesheet" href="/static/style.css">
     <style>
         /* ── Review-specific overrides ───────────────────────── */
-        .bubble-card {
-            grid-template-columns: 180px 260px 1fr auto;
-            gap: 16px;
-        }
-
         .bubble-crop {
             display: flex;
             flex-direction: column;
@@ -26,12 +21,12 @@
             border: 1px solid var(--border);
             background: var(--bg-elevated);
             object-fit: contain;
-            max-height: 160px;
+            max-height: 165px;
         }
 
         .bubble-crop-placeholder {
             width: 100%;
-            height: 80px;
+            height: 84px;
             border-radius: var(--radius-sm);
             border: 1px dashed var(--border);
             display: flex;
@@ -42,43 +37,53 @@
         }
 
         .page-group-header {
-            font-size: 0.76rem;
+            font-size: 0.78rem;
             font-weight: 700;
             text-transform: uppercase;
             letter-spacing: 0.08em;
-            color: var(--accent);
-            padding: 6px 0 10px;
+            color: var(--accent-bright);
+            padding: 10px 14px;
             margin-top: 10px;
-            border-bottom: 1px solid var(--border);
-            margin-bottom: 14px;
+            background: rgba(124, 108, 248, 0.08);
+            border: 1px solid rgba(124, 108, 248, 0.22);
+            border-radius: var(--radius-md);
+            margin-bottom: 6px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
         }
 
         /* ── Review progress bar (sticky) ───────────────────── */
         .review-progress-card {
             position: sticky;
-            top: 0;
+            top: 10px;
             z-index: 100;
-            background: var(--bg-surface);
-            border: 1px solid var(--border);
+            background: rgba(16, 20, 30, 0.9);
+            border: 1px solid var(--border-light);
             border-radius: var(--radius-lg);
-            padding: 10px 18px;
-            margin-bottom: 16px;
-            box-shadow: 0 6px 28px hsl(222, 30%, 4%, 0.7);
-            backdrop-filter: blur(10px);
-            transition: all 0.3s ease;
+            padding: 12px 18px;
+            margin-bottom: 18px;
+            box-shadow: 0 10px 30px rgba(2, 6, 18, 0.65);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            transition: all 0.25s ease;
         }
 
         .review-progress-card .review-progress-header {
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 6px;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 8px;
         }
 
         .review-progress-card .review-progress-label {
-            font-size: 0.82rem;
+            font-size: 0.84rem;
             font-weight: 600;
-            color: var(--text-secondary);
+            color: var(--text-primary);
             display: flex;
             align-items: center;
             gap: 8px;
@@ -89,34 +94,20 @@
             gap: 14px;
             font-size: 0.76rem;
             font-weight: 600;
+            flex-wrap: wrap;
         }
 
-        .review-progress-card .rp-stat {
-            display: flex;
-            align-items: center;
-            gap: 4px;
-        }
-
-        .review-progress-card .rp-stat.approved {
-            color: var(--accent-green);
-        }
-
-        .review-progress-card .rp-stat.rejected {
-            color: var(--accent-red);
-        }
-
-        .review-progress-card .rp-stat.edited {
-            color: var(--accent-amber);
-        }
-
-        .review-progress-card .rp-stat.remaining {
-            color: var(--text-muted);
-        }
+        .review-progress-card .rp-stat { display: flex; align-items: center; gap: 4px; }
+        .review-progress-card .rp-stat.approved { color: var(--accent-green); }
+        .review-progress-card .rp-stat.rejected { color: var(--accent-red); }
+        .review-progress-card .rp-stat.edited   { color: var(--accent-amber); }
+        .review-progress-card .rp-stat.remaining{ color: var(--text-secondary); }
 
         .review-progress-track {
-            background: var(--bg-elevated);
+            background: rgba(9, 11, 16, 0.75);
+            border: 1px solid var(--border);
             border-radius: 99px;
-            height: 7px;
+            height: 8px;
             overflow: hidden;
             position: relative;
         }
@@ -124,9 +115,9 @@
         .review-progress-fill {
             height: 100%;
             border-radius: 99px;
-            background: linear-gradient(90deg, var(--accent-green), hsl(145, 70%, 55%));
+            background: linear-gradient(90deg, var(--accent-green), #4ade80);
             transition: width 0.4s cubic-bezier(0.22, 1, 0.36, 1);
-            box-shadow: 0 0 12px hsl(145, 65%, 48%, 0.35);
+            box-shadow: 0 0 12px rgba(52, 211, 153, 0.35);
             min-width: 0;
         }
 
@@ -149,58 +140,14 @@
             background-clip: text;
         }
 
-        /* ── Confidence Badges ──────────────────────────── */
-        .conf-badge {
-            display: inline-block;
-            padding: 4px 10px;
-            border-radius: 4px;
-            font-size: 0.75rem;
-            font-weight: 700;
-            font-family: var(--font-mono);
-            white-space: nowrap;
-            transition: all 0.2s ease;
-        }
-
-        .conf-badge.conf-high {
-            background: rgba(144, 238, 144, 0.15);
-            color: #90EE90;
-            border: 1px solid rgba(144, 238, 144, 0.3);
-        }
-
-        .conf-badge.conf-medium {
-            background: rgba(255, 215, 0, 0.15);
-            color: #FFD700;
-            border: 1px solid rgba(255, 215, 0, 0.3);
-        }
-
-        .conf-badge.conf-low {
-            background: rgba(255, 107, 107, 0.15);
-            color: #FF6B6B;
-            border: 1px solid rgba(255, 107, 107, 0.3);
-        }
-
-        /* ── Hallucination Badge ────────────────────────── */
-        .hallucination-badge {
-            display: inline-block;
-            padding: 4px 10px;
-            border-radius: 4px;
-            font-size: 0.75rem;
-            font-weight: 700;
-            background: rgba(255, 107, 107, 0.2);
-            color: #FF6B6B;
-            border: 1px solid rgba(255, 107, 107, 0.4);
-            white-space: nowrap;
-            margin-left: 6px;
-        }
-
         /* ── Page Jump Toolbar ──────────────────────────── */
         .review-jump-bar {
             display: flex;
             align-items: center;
             justify-content: flex-start;
             gap: 8px;
-            margin-top: 8px;
-            padding-top: 8px;
+            margin-top: 10px;
+            padding-top: 10px;
             border-top: 1px solid var(--border);
         }
 
@@ -229,30 +176,18 @@
             flex-shrink: 0;
         }
 
-        input.review-jump-input:focus {
-            outline: none;
-            border-color: var(--accent);
-        }
-
         @keyframes pageFlash {
-            0% { background: rgba(99, 102, 241, 0.28); }
-            100% { background: transparent; }
+            0% { background: rgba(124, 108, 248, 0.32); }
+            100% { background: rgba(124, 108, 248, 0.08); }
         }
 
         .page-group-header.page-jump-highlight {
             animation: pageFlash 1.4s ease-out;
-            border-radius: var(--radius-sm);
-            padding-left: 8px;
-            padding-right: 8px;
         }
 
-        @media (max-width: 900px) {
-            .bubble-card {
-                grid-template-columns: 1fr;
-            }
-
+        @media (max-width: 960px) {
             .bubble-crop img {
-                max-height: 120px;
+                max-height: 130px;
             }
         }
     </style>
@@ -263,17 +198,27 @@
         {% include '_nav.html' %}
         <main class="main-content">
             <div class="page-header">
-                <div class="flex-between">
+                <div class="flex-between" style="flex-wrap:wrap; gap:12px;">
                     <div>
                         <h2>🔍 Review: {{ cbz_name }}</h2>
-                        <p>Approve, edit, or reject each bubble translation. Approved pairs are saved to memory.</p>
+                        <p>Approve, edit, or ignore each bubble translation. Approved pairs are saved to memory.</p>
                     </div>
-                    <div class="flex-gap-8">
+                    <div class="flex-gap-8" style="flex-wrap:wrap;">
                         {% if series %}
                         <span class="badge badge-processing">Series: {{ series }}</span>
                         {% endif %}
                         <span class="badge badge-queued">{{ bubbles|length }} bubbles</span>
                         {% if bubbles %}
+                        <select id="review-rerender-compress" title="Compression for this re-render"
+                            style="width:auto; padding:5px 10px; font-size:0.78rem; background:var(--bg-elevated); border:1px solid var(--border);">
+                            <option value="default">🗜️ Global ({% if cfg and cfg.get('compress_output') %}{{ cfg.get('output_format','webp')|upper }} {{ cfg.get('output_quality',85) }}%{% else %}Off{% endif %})</option>
+                            <option value="webp:85">🗜️ WebP 85% (Balanced)</option>
+                            <option value="webp:75">🗜️ WebP 75% (Compact)</option>
+                            <option value="webp:92">🗜️ WebP 92% (High)</option>
+                            <option value="jpeg:85">🗜️ JPEG 85%</option>
+                            <option value="png:9">🗜️ PNG Lossless</option>
+                            <option value="none">No Compress (Raw PNG)</option>
+                        </select>
                         <button class="btn btn-success btn-sm" id="rerender-btn" data-cbz="{{ cbz_name }}">🔄 Re-render
                             CBZ</button>
                         {% endif %}
@@ -321,17 +266,17 @@
             </div>
 
             <div class="card" style="margin-bottom:20px;">
-                <div class="flex-between">
-                    <h4>🤖 Free ChatGPT Bulk Translate (Manual)</h4>
+                <div class="flex-between" style="flex-wrap:wrap; gap:10px;">
+                    <h4 style="font-size:0.95rem; font-weight:700;">🤖 Free ChatGPT Bulk Translate (Manual)</h4>
                     <button class="btn btn-outline btn-sm" id="btn-copy-prompt">📋 1. Copy All Text to
                         Clipboard</button>
                 </div>
-                <p style="font-size:0.85rem; color:var(--text-muted); margin:8px 0 16px;">
+                <p style="font-size:0.84rem; color:var(--text-secondary); margin:8px 0 14px;">
                     Paste the copied prompt into ChatGPT/Gemini, then paste its exact translated numbered list response
                     back here and click Apply!
                 </p>
-                <div style="display:flex; gap:12px; align-items:flex-start;">
-                    <textarea id="bulk-llm-result" rows="4" style="flex:1;"
+                <div style="display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap;">
+                    <textarea id="bulk-llm-result" rows="4" style="flex:1; min-width:260px;"
                         placeholder="Paste the output from ChatGPT here (e.g. 1. Hello\n2. Thanks)"></textarea>
                     <div style="display:flex; flex-direction:column; gap:8px; min-width:210px;">
                         <div style="display:flex; gap:8px;">
@@ -355,20 +300,21 @@
                 {% set conf = b.confidence|float %}
                 {% set conf_class = 'conf-high' if conf >= 80 else ('conf-medium' if conf >= threshold else 'conf-low')
                 %}
-                {% set card_class = 'low-conf' if conf < threshold else '' %} {% set page_num=b.page_num|default(0)|int
-                    %} {# Page group header whenever page number changes #} {% if page_num !=ns.last_page %} {% set
-                    ns.last_page=page_num %} <div class="page-group-header" id="page-header-{{ page_num }}" data-page="{{ page_num }}"
-                    style="display: flex; justify-content: space-between; align-items: center;">
-                    <span>📄 Page {{ page_num }}</span>
-                    <div style="display: flex; gap: 8px;">
-                        <button class="btn btn-outline btn-sm btn-ignore-page" data-page="{{ page_num }}"
-                            style="font-size: 0.75rem; padding: 4px 12px;">🙈 Ignore All on Page {{ page_num }}</button>
-                        <button class="btn btn-outline btn-sm btn-undo-ignore-page" data-page="{{ page_num }}"
-                            style="font-size: 0.75rem; padding: 4px 12px; color: var(--accent-blue); border-color: var(--accent-blue);">↺
-                            Undo All on Page {{ page_num }}</button>
+                {% set card_class = 'low-conf' if conf < threshold else '' %}
+                {% set page_num = b.page_num|default(0)|int %}
+                    {% if page_num != ns.last_page %}
+                    {% set ns.last_page = page_num %}
+                    <div class="page-group-header" id="page-header-{{ page_num }}" data-page="{{ page_num }}">
+                        <span>📄 Page {{ page_num }}</span>
+                        <div style="display: flex; gap: 8px; flex-wrap:wrap;">
+                            <button class="btn btn-outline btn-sm btn-ignore-page" data-page="{{ page_num }}"
+                                style="font-size: 0.74rem; padding: 4px 12px;">🙈 Ignore All on Page {{ page_num }}</button>
+                            <button class="btn btn-info btn-sm btn-undo-ignore-page" data-page="{{ page_num }}"
+                                style="font-size: 0.74rem; padding: 4px 12px;">↺
+                                Undo All on Page {{ page_num }}</button>
+                        </div>
                     </div>
-            </div>
-            {% endif %}
+                    {% endif %}
 
             <div class="bubble-card {{ card_class }}" id="bubble-{{ loop.index }}" data-bubble-num="{{ loop.index }}"
                 data-page="{{ page_num }}" data-memory-id="{{ b.memory_id or '' }}"

@@ -110,6 +110,7 @@ function initQueueSSE() {
       if (ql) ql.innerHTML = '';
       if (cl) cl.innerHTML = '';
       data.jobs.forEach(job => upsertJobCard(job));
+      refreshOutputFilesList();
     } else if (data.type === "queued") {
       upsertJobCard(data);
     } else if (data.type === "update") {
@@ -137,22 +138,46 @@ function initQueueSSE() {
         const card = btn.closest(".card");
         if (card) card.remove();
       }
+      refreshOutputFilesList();
+    } else if (data.type === "outputs_updated") {
+      refreshOutputFilesList();
+    } else if (data.type === "compress_all") {
+      updateCompressAllUI(data);
     }
   }, () => { /* silent reconnect */ });
+}
+
+function formatSizeMB(bytes) {
+  if (!bytes || bytes <= 0) return "";
+  return `${(bytes / 1000000).toFixed(1)} MB`;
+}
+
+function renderPresetOptionsHtml(includeNone = true) {
+  return `
+    <option value="default">🗜️ Global</option>
+    <option value="webp:85">WebP 85%</option>
+    <option value="webp:75">WebP 75%</option>
+    <option value="webp:92">WebP 92%</option>
+    <option value="jpeg:85">JPEG 85%</option>
+    <option value="png:9">PNG Lossless</option>
+    ${includeNone ? `<option value="none">No Compress</option>` : ""}
+  `;
 }
 
 function upsertJobCard(job) {
   // Select the correct list based on job type
   const targetListId = job.translation_engine === "Rerender" ? "completed-list" : "queue-list";
   const list = document.getElementById(targetListId);
+  if (!list) return;
 
   let card = document.getElementById(`job-${job.id}`);
+  const prevPreset = card ? card.querySelector(".rerender-compress-select")?.value : null;
   if (!card) {
     card = document.createElement("div");
     card.id = `job-${job.id}`;
     card.className = "card mb-16";
     if (job.translation_engine === "Rerender") {
-      card.style.borderLeft = "3px solid #4ade80";
+      card.style.borderLeft = "3px solid var(--accent-green)";
     }
 
     // Insert at top of the correct list
@@ -162,6 +187,19 @@ function upsertJobCard(job) {
       list.appendChild(card);
     }
   }
+  card.dataset.cbz = job.cbz_name || "";
+
+  // Deduplicate: if this CBZ is now in Completed Final Renderings, hide it from Output Folder list
+  if (job.translation_engine === "Rerender" && job.cbz_name) {
+    const outList = document.getElementById("output-files-list");
+    const outSection = document.getElementById("output-files-section");
+    if (outList) {
+      outList.querySelectorAll(`.output-file-card[data-cbz="${CSS.escape(job.cbz_name)}"]`).forEach(el => el.remove());
+      if (outSection && outList.children.length === 0) {
+        outSection.style.display = "none";
+      }
+    }
+  }
 
   let badgeClass = "badge-processing";
   if (job.status === "done") badgeClass = "badge-done";
@@ -169,25 +207,31 @@ function upsertJobCard(job) {
   if (job.status === "cancelled") badgeClass = "badge-cancelled";
 
   const pct = job.total > 0 ? Math.round((job.progress / job.total) * 100) : 0;
+  const sizeLabel = formatSizeMB(job.output_size_bytes);
 
   card.innerHTML = `
-    <div class="flex-between">
+    <div class="flex-between" style="flex-wrap:wrap; gap:8px;">
       <div class="flex-gap-8">
         <span style="font-weight:600">${escHtml(job.cbz_name)}</span>
         <span class="badge ${badgeClass}">${job.status || "queued"}</span>
+        ${sizeLabel ? `<span class="badge badge-queued font-mono">${sizeLabel}</span>` : ""}
       </div>
       ${(job.status === "done" || job.status === "error" || job.status === "cancelled")
       ? (job.translation_engine === "Rerender"
-        ? `<div class="flex-gap-8">
-                ${job.status === "done" ? `<span class="badge badge-done" style="font-weight:bold;">✅ Final CBZ Ready!</span>` : ""}
+        ? `<div class="flex-gap-8" style="flex-wrap:wrap; align-items:center;">
+                ${job.status === "done" ? `<span class="badge badge-done">✅ Ready</span>` : ""}
                 <a class="btn btn-outline btn-sm" href="/review/${encodeURIComponent(job.cbz_name)}">Review →</a>
-                ${job.status === "done" ? `<button class="btn btn-sm" style="background:#4ade80;color:#000;font-weight:600;" onclick="downloadCBZ('${escAttr(job.cbz_name)}', this)">⬇️ Download</button>` : ""}
-                <button class="btn btn-sm" onclick="rerenderFromCard(this)" data-cbz="${escAttr(job.cbz_name)}">🔄 Re-render</button>
+                ${job.status === "done" ? `<button class="btn btn-success btn-sm" onclick="downloadCBZ('${escAttr(job.cbz_name)}', this)">⬇️ Download</button>` : ""}
+                ${job.status === "done" ? `<button class="btn btn-outline btn-sm" onclick="compressSingleCBZ('${escAttr(job.cbz_name)}', this)" title="Compress this output CBZ">🗜️ Compress</button>` : ""}
+                <select class="rerender-compress-select" data-cbz="${escAttr(job.cbz_name)}" title="Compression for re-rendering this manga" style="width:auto; padding:5px 10px; font-size:0.78rem;">
+                  ${renderPresetOptionsHtml(true)}
+                </select>
+                <button class="btn btn-success btn-sm" onclick="rerenderFromCard(this)" data-cbz="${escAttr(job.cbz_name)}">🔄 Re-render</button>
                 <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="${escAttr(job.cbz_name)}" title="Delete output & session data">🗑️ Delete</button>
                </div>`
-        : `<div class="flex-gap-8">
+        : `<div class="flex-gap-8" style="flex-wrap:wrap; align-items:center;">
                 <a class="btn btn-outline btn-sm" href="/review/${encodeURIComponent(job.cbz_name)}">Review →</a>
-                ${job.status === "done" ? `<button class="btn btn-sm" style="background:#4ade80;color:#000;font-weight:600;" onclick="downloadCBZ('${escAttr(job.cbz_name)}', this)">⬇️ Download</button>` : ""}
+                ${job.status === "done" ? `<button class="btn btn-success btn-sm" onclick="downloadCBZ('${escAttr(job.cbz_name)}', this)">⬇️ Download</button>` : ""}
                 <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="${escAttr(job.cbz_name)}" title="Delete output & session data">🗑️ Delete</button>
                </div>`)
       : (!job.status || job.status === "queued" || job.status === "processing"
@@ -198,13 +242,18 @@ function upsertJobCard(job) {
     ${job.error ? `<div class="text-danger text-sm mt-8">Error: ${escHtml(job.error)}</div>` : ""}
     ${job.status === "processing" ? `
       <div class="progress-bar-wrap mt-8">
-        <div class="progress-bar-fill" style="width:${pct}%"></div>
+        <div class="progress-bar-fill active" style="width:${pct}%"></div>
       </div>
       <div class="text-sm text-muted mt-8">
         ${job.progress_text ? escHtml(job.progress_text) : (job.total > 0 ? `Page ${job.progress} / ${job.total}` : "")}
       </div>
     ` : ""}
   `;
+
+  if (prevPreset) {
+    const sel = card.querySelector(".rerender-compress-select");
+    if (sel) sel.value = prevPreset;
+  }
 
   // Re-attach delete handlers for newly rendered buttons
   initDeleteOutput();
@@ -271,8 +320,6 @@ function initDropZone() {
   const tgtLangSel = document.getElementById("target-lang-select");
   const engineSel = document.getElementById("engine-select");
   const inpaintSel = document.getElementById("inpaint-engine-select");
-  const mitTransSel = document.getElementById("mit-translator-select");
-  const mitLangSel = document.getElementById("mit-target-lang-select");
   const forceToggle = document.getElementById("force-retranslate-toggle");
   if (!zone) return;
 
@@ -285,8 +332,17 @@ function initDropZone() {
     });
   }
 
+  // Output compression toggle visibility
+  const compressToggle = document.getElementById("compress-output-toggle");
+  const compressOpts = document.getElementById("compress-options");
+  if (compressToggle && compressOpts) {
+    compressToggle.addEventListener("change", () => {
+      compressOpts.style.display = compressToggle.checked ? "" : "none";
+    });
+  }
+
   zone.addEventListener("click", () => fileInput.click());
-  fileInput.addEventListener("change", () => uploadFiles(fileInput.files, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, mitTransSel, mitLangSel, forceToggle));
+  fileInput.addEventListener("change", () => uploadFiles(fileInput.files, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle));
 
   ["dragenter", "dragover"].forEach(evt => {
     zone.addEventListener(evt, e => { e.preventDefault(); zone.classList.add("drag-over"); });
@@ -295,23 +351,18 @@ function initDropZone() {
     zone.addEventListener(evt, e => { e.preventDefault(); zone.classList.remove("drag-over"); });
   });
   zone.addEventListener("drop", e => {
-    uploadFiles(e.dataTransfer.files, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, mitTransSel, mitLangSel, forceToggle);
+    uploadFiles(e.dataTransfer.files, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle);
   });
 }
 
-async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, mitTransSel, mitLangSel, forceToggle) {
+async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle) {
   if (!files || files.length === 0) return;
   const series = seriesInput ? seriesInput.value.trim() || "Unknown" : "Unknown";
   const srcLang = srcLangSel ? srcLangSel.value : "";
   const tgtLang = tgtLangSel ? tgtLangSel.value || "eng_Latn" : "eng_Latn";
   const engine = engineSel ? engineSel.value || "nllb" : "nllb";
 
-  // Pipeline fields
-  const useMit = engine === "mit";
-  const useKoharu = engine === "koharu";
   const inpaintEngine = inpaintSel ? inpaintSel.value || "lama" : "lama";
-  const mitTranslator = mitTransSel ? mitTransSel.value || "sugoi" : "sugoi";
-  const mitTargetLang = mitLangSel ? mitLangSel.value || "ENG" : "ENG";
   const forceRetranslate = forceToggle ? forceToggle.checked : false;
   const ocrEngineSel = document.getElementById("ocr-engine-select");
   const ocrEngine = ocrEngineSel ? ocrEngineSel.value : "auto";
@@ -330,6 +381,12 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
   const upscaleFactor = document.getElementById("ocr-upscale-factor-select")?.value || "2";
   const globalUpscaleModeSelect = document.getElementById("global-upscale-mode");
   const globalUpscaleMode = globalUpscaleModeSelect ? globalUpscaleModeSelect.value : "none";
+
+  // Output compression
+  const compressToggle = document.getElementById("compress-output-toggle");
+  const compressEnabled = compressToggle ? compressToggle.checked : false;
+  const outputFormat = document.getElementById("output-format-select")?.value || "webp";
+  const outputQuality = document.getElementById("output-quality-select")?.value || "85";
 
   for (const file of files) {
     if (!file.name.toLowerCase().endsWith(".cbz")) {
@@ -410,25 +467,21 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
     fd.append("ocr_engine", finalOcrEngine);
     fd.append("detection_engine", detEngine);
     fd.append("inpaint_engine", inpaintEngine);
-    fd.append("use_mit_pipeline", useMit ? "true" : "false");
-    fd.append("use_koharu_pipeline", useKoharu ? "true" : "false");
-    fd.append("mit_translator", mitTranslator);
-    fd.append("mit_target_lang", mitTargetLang);
     fd.append("force_retranslate", forceRetranslate ? "true" : "false");
     fd.append("chunk_height", chunkHeight.toString());
     fd.append("chunk_overlap", chunkOverlap.toString());
     fd.append("ocr_super_res", superResEnabled ? "true" : "false");
     fd.append("ocr_upscale_factor", upscaleFactor);
     fd.append("global_upscale_mode", globalUpscaleMode);
+    fd.append("compress_output", compressEnabled ? "true" : "false");
+    fd.append("output_format", outputFormat);
+    fd.append("output_quality", outputQuality);
 
     try {
       const resp = await fetch("/upload", { method: "POST", body: fd });
       const data = await resp.json();
       if (data.ok) {
-        let label = `Queued: ${file.name}`;
-        if (useMit) label = `Queued (MIT): ${file.name}`;
-        else if (useKoharu) label = `Queued (Koharu): ${file.name}`;
-        showToast(label, "success");
+        showToast(`Queued: ${file.name}`, "success");
       } else {
         showToast(`Upload error: ${data.error}`, "error");
       }
@@ -877,7 +930,13 @@ function initRerender() {
     btn.textContent = "⏳ Re-rendering...";
     try {
       const cbzName = btn.dataset.cbz;
-      const resp = await fetch(`/rerender/${encodeURIComponent(cbzName)}`, { method: "POST" });
+      const presetSel = document.getElementById("review-rerender-compress");
+      const compressionPreset = presetSel ? presetSel.value : "default";
+      const resp = await fetch(`/rerender/${encodeURIComponent(cbzName)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ compression_preset: compressionPreset }),
+      });
       const data = await resp.json();
       if (data.ok) {
         showToast("🔄 Re-render started! The output CBZ will be rebuilt in the background.", "success");
@@ -897,11 +956,18 @@ function initRerender() {
 // ── Re-render from completed card ─────────────────────────────────────────────
 async function rerenderFromCard(btn) {
   const cbzName = btn.dataset.cbz;
+  const card = btn.closest(".card");
+  const presetSel = card ? card.querySelector(".rerender-compress-select") : null;
+  const compressionPreset = presetSel ? presetSel.value : "default";
   if (!confirm(`Re-render "${cbzName}" with your reviewed/edited translations?`)) return;
   btn.disabled = true;
   btn.textContent = "⏳ Re-rendering...";
   try {
-    const resp = await fetch(`/rerender/${encodeURIComponent(cbzName)}`, { method: "POST" });
+    const resp = await fetch(`/rerender/${encodeURIComponent(cbzName)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ compression_preset: compressionPreset }),
+    });
     const data = await resp.json();
     if (data.ok) {
       showToast("🔄 Re-render started! The output CBZ will be rebuilt in the background.", "success");
@@ -917,45 +983,244 @@ async function rerenderFromCard(btn) {
   }, 5000);
 }
 
-// ── MIT Pipeline Toggle ───────────────────────────────────────────────────────
-function initMITToggle() {
-  const engineSel = document.getElementById("engine-select");
-  const mitOpts = document.getElementById("mit-pipeline-opts");
+// ── Output CBZ Compression (Single & Batch) ───────────────────────────────────
+function _resolveCardCompressPreset(btn, cbzName) {
+  const card = btn ? btn.closest(".card") : null;
+  const cardSel = card ? card.querySelector(".rerender-compress-select") : null;
+  let preset = cardSel ? cardSel.value : "default";
+  if (!preset || preset === "default" || preset === "none") {
+    const globalSel = document.getElementById("global-compress-preset");
+    preset = globalSel ? globalSel.value : "webp:85";
+  }
+  return preset;
+}
 
-  function applyToggle() {
-    if (!engineSel || !mitOpts) return;
-
-    // Attempt to hide OCR, Inpaint, SourceLang
-    const ocrSel = document.getElementById("ocr-engine-select");
-    const inpSel = document.getElementById("inpaint-engine-select");
-    const srcSel = document.getElementById("source-lang-select");
-    const tgtSel = document.getElementById("target-lang-select");
-
-    if (engineSel.value === "mit") {
-      if (ocrSel) ocrSel.closest(".form-group").style.display = "none";
-      if (inpSel) inpSel.closest(".form-group").style.display = "none";
-      if (srcSel) srcSel.closest(".form-group").style.display = "none";
-      if (tgtSel) tgtSel.closest(".form-group").style.display = "none";
-      mitOpts.style.display = "flex";
-    } else if (engineSel.value === "koharu") {
-      if (ocrSel) ocrSel.closest(".form-group").style.display = "none";
-      if (inpSel) inpSel.closest(".form-group").style.display = "none";
-      if (srcSel) srcSel.closest(".form-group").style.display = "none";
-      if (tgtSel) tgtSel.closest(".form-group").style.display = "none";
-      mitOpts.style.display = "flex";
+async function compressSingleCBZ(cbzName, btn) {
+  const preset = _resolveCardCompressPreset(btn, cbzName);
+  const origHtml = btn ? btn.innerHTML : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = "⏳ Compressing...";
+  }
+  try {
+    const resp = await fetch(`/compress/${encodeURIComponent(cbzName)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ compression_preset: preset }),
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      const beforeMB = formatSizeMB(data.before_bytes);
+      const afterMB = formatSizeMB(data.after_bytes);
+      showToast(`🗜️ ${cbzName}: ${beforeMB} → ${afterMB} (-${data.saved_pct}%)`, "success");
+      refreshOutputFilesList();
     } else {
-      if (ocrSel) ocrSel.closest(".form-group").style.display = "block";
-      if (inpSel) inpSel.closest(".form-group").style.display = "block";
-      if (srcSel) srcSel.closest(".form-group").style.display = "block";
-      if (tgtSel) tgtSel.closest(".form-group").style.display = "block";
-      mitOpts.style.display = "none";
+      showToast(`❌ Compress error: ${data.error}`, "error");
+    }
+  } catch (err) {
+    showToast(`❌ Compress failed: ${err.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml || "🗜️ Compress";
+    }
+  }
+}
+
+function updateCompressAllUI(state) {
+  const wrap = document.getElementById("compress-all-progress-wrap");
+  const fill = document.getElementById("compress-all-progress-fill");
+  const text = document.getElementById("compress-all-progress-text");
+  const btn = document.getElementById("compress-all-btn");
+  if (!wrap || !fill || !text) return;
+
+  if (state.status === "processing") {
+    wrap.style.display = "block";
+    const pct = state.total > 0 ? Math.round((state.current / state.total) * 100) : 0;
+    fill.style.width = `${pct}%`;
+    text.textContent = `Compressing ${state.current}/${state.total}${state.current_file ? `: ${state.current_file}` : ""}...`;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "⏳ Compressing All...";
+    }
+  } else if (state.status === "done") {
+    fill.style.width = "100%";
+    const beforeMB = formatSizeMB(state.before_bytes);
+    const afterMB = formatSizeMB(state.after_bytes);
+    const savedPct = state.before_bytes > 0
+      ? ((state.before_bytes - state.after_bytes) / state.before_bytes * 100).toFixed(1)
+      : "0.0";
+    text.textContent = `✅ Compressed ${state.total} CBZ(s): ${beforeMB} → ${afterMB} (-${savedPct}%)`;
+    showToast(`🗜️ Compressed all outputs: ${beforeMB} → ${afterMB} (-${savedPct}%)`, "success");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🗜️ Compress All Output CBZs";
+    }
+    setTimeout(() => { wrap.style.display = "none"; }, 6000);
+  } else if (state.status === "error") {
+    text.textContent = `❌ Error: ${state.error || "Unknown error"}`;
+    showToast(`❌ Compress All failed: ${state.error || "Unknown error"}`, "error");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🗜️ Compress All Output CBZs";
+    }
+  }
+}
+
+async function refreshOutputFilesList() {
+  const section = document.getElementById("output-files-section");
+  const list = document.getElementById("output-files-list");
+  if (!section || !list) return;
+
+  try {
+    const resp = await fetch("/outputs/list");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const completedNames = new Set(data.rerender_names || []);
+    document.querySelectorAll("#completed-list > .card[data-cbz]").forEach(c => {
+      if (c.dataset.cbz) completedNames.add(c.dataset.cbz);
+    });
+    const files = (data.files || []).filter(f => !completedNames.has(f.cbz_name));
+
+    const prevSelections = {};
+    list.querySelectorAll(".rerender-compress-select").forEach(sel => {
+      if (sel.dataset.cbz) prevSelections[sel.dataset.cbz] = sel.value;
+    });
+
+    if (files.length === 0) {
+      section.style.display = "none";
+      list.innerHTML = "";
+      return;
+    }
+
+    section.style.display = "";
+    list.innerHTML = files.map(f => {
+      const sizeLabel = formatSizeMB(f.size_bytes);
+      const hasSession = Boolean(f.has_session);
+      return `
+        <div class="card mb-16 output-file-card" data-cbz="${escAttr(f.cbz_name)}" style="border-left: 3px solid var(--accent-blue);">
+          <div class="flex-between" style="flex-wrap:wrap; gap:8px;">
+            <div class="flex-gap-8">
+              <span style="font-weight:600">${escHtml(f.cbz_name)}</span>
+              <span class="badge badge-queued font-mono output-size-badge">${sizeLabel}</span>
+            </div>
+            <div class="flex-gap-8" style="flex-wrap:wrap; align-items:center;">
+              ${hasSession ? `<a class="btn btn-outline btn-sm" href="/review/${encodeURIComponent(f.cbz_name)}">Review →</a>` : ""}
+              <select class="rerender-compress-select" data-cbz="${escAttr(f.cbz_name)}" title="Compression for this manga" style="width:auto; padding:5px 10px; font-size:0.78rem;">
+                ${renderPresetOptionsHtml(hasSession)}
+              </select>
+              ${hasSession ? `<button class="btn btn-success btn-sm" onclick="rerenderFromCard(this)" data-cbz="${escAttr(f.cbz_name)}">🔄 Re-render</button>` : ""}
+              <button class="btn btn-outline btn-sm" onclick="compressSingleCBZ('${escAttr(f.cbz_name)}', this)" title="Compress this output CBZ now">🗜️ Compress</button>
+              <button class="btn btn-success btn-sm" onclick="downloadCBZ('${escAttr(f.cbz_name)}', this)">⬇️ Download</button>
+              <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="${escAttr(f.cbz_name)}" title="Delete output & session data">🗑️ Delete</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    list.querySelectorAll(".rerender-compress-select").forEach(sel => {
+      if (prevSelections[sel.dataset.cbz]) {
+        sel.value = prevSelections[sel.dataset.cbz];
+      }
+    });
+
+    initDeleteOutput();
+  } catch (err) {
+    console.warn("Failed to refresh output files list:", err);
+  }
+}
+
+function initCompressionControls() {
+  const globalToggle = document.getElementById("global-compress-toggle");
+  const globalPreset = document.getElementById("global-compress-preset");
+  const compressAllBtn = document.getElementById("compress-all-btn");
+  if (!globalToggle && !compressAllBtn) return;
+
+  async function persistGlobalCompression() {
+    const enabled = globalToggle ? globalToggle.checked : false;
+    const preset = globalPreset ? globalPreset.value : "webp:85";
+    const [fmt, qStr] = preset.split(":");
+    const quality = fmt === "png" ? 85 : parseInt(qStr || "85", 10);
+
+    // Sync the Upload card compression controls on the same page
+    const uploadToggle = document.getElementById("compress-output-toggle");
+    const uploadOpts = document.getElementById("compress-options");
+    const uploadFmt = document.getElementById("output-format-select");
+    const uploadQ = document.getElementById("output-quality-select");
+    if (uploadToggle) uploadToggle.checked = enabled;
+    if (uploadOpts) uploadOpts.style.display = enabled ? "" : "none";
+    if (uploadFmt && fmt) uploadFmt.value = fmt;
+    if (uploadQ && fmt !== "png") uploadQ.value = String(quality);
+
+    try {
+      const resp = await fetch("/settings/compression", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          compress_output: enabled,
+          output_format: fmt || "webp",
+          output_quality: quality,
+        }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        showToast(
+          enabled
+            ? `🗜️ Auto-compression ON (${(fmt || "webp").toUpperCase()} ${quality}%) for all translations & re-renders`
+            : "🗜️ Auto-compression turned OFF (raw PNG)",
+          "success"
+        );
+      }
+    } catch (err) {
+      showToast(`Failed to save compression setting: ${err.message}`, "error");
     }
   }
 
-  if (engineSel) {
-    engineSel.addEventListener("change", applyToggle);
-    applyToggle(); // apply initial state on page load
+  if (globalToggle) globalToggle.addEventListener("change", persistGlobalCompression);
+  if (globalPreset) {
+    globalPreset.addEventListener("change", () => {
+      if (globalToggle && globalToggle.checked) {
+        persistGlobalCompression();
+      }
+    });
   }
+
+  if (compressAllBtn) {
+    compressAllBtn.addEventListener("click", async () => {
+      const preset = globalPreset ? globalPreset.value : "webp:85";
+      const [fmt, qStr] = preset.split(":");
+      if (!confirm(`Compress all CBZ files in /output using ${fmt.toUpperCase()} (${fmt === "png" ? "Lossless" : qStr + "%"})?\n\nExisting output CBZs will be replaced with smaller compressed versions.`)) {
+        return;
+      }
+      compressAllBtn.disabled = true;
+      compressAllBtn.textContent = "⏳ Starting...";
+      try {
+        const resp = await fetch("/compress_all", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            compression_preset: preset,
+            save_as_default: globalToggle ? globalToggle.checked : false,
+          }),
+        });
+        const data = await resp.json();
+        if (data.ok) {
+          showToast(`🗜️ Compressing ${data.total} output CBZ(s) in background...`, "info");
+        } else {
+          showToast(`❌ ${data.error}`, "error");
+          compressAllBtn.disabled = false;
+          compressAllBtn.textContent = "🗜️ Compress All Output CBZs";
+        }
+      } catch (err) {
+        showToast(`❌ Compress All failed: ${err.message}`, "error");
+        compressAllBtn.disabled = false;
+        compressAllBtn.textContent = "🗜️ Compress All Output CBZs";
+      }
+    });
+  }
+
+  refreshOutputFilesList();
 }
 
 // ── Delete Output ─────────────────────────────────────────────────────────────
@@ -1527,6 +1792,10 @@ async function initSettingsLoader() {
       if (slider) slider.value = cfg.sfx_strictness;
     }
     setInput("enable_gap_filling", cfg.enable_gap_filling);
+    setInput("enable_nuisance_filter", cfg.enable_nuisance_filter);
+    if (typeof window._refreshDetectionBadges === "function") {
+      window._refreshDetectionBadges();
+    }
 
     // Font settings
     setSelect("font_detection_engine", cfg.font_detection_engine);
@@ -1542,18 +1811,8 @@ async function initSettingsLoader() {
     if (cfg.groq_api_key) setInput("groq_api_key", cfg.groq_api_key);
     if (cfg.sarvam_api_key) setInput("sarvam_api_key", cfg.sarvam_api_key);
 
-    // Pipelines
-    setInput("use_koharu_pipeline", cfg.use_koharu_pipeline);
-    setInput("use_mit_pipeline", cfg.use_mit_pipeline);
+    // Default translation engine
     setSelect("translation_engine", cfg.translation_engine);
-
-    // MIT settings
-    if (cfg.mit) {
-      setSelect("mit_translator", cfg.mit.translator);
-      setSelect("mit_target_lang", cfg.mit.target_lang);
-      setSelect("mit_inpainter", cfg.mit.inpainter);
-      setSelect("mit_detector", cfg.mit.detector);
-    }
 
     // OCR Quality
     setInput("ocr_super_res", cfg.ocr_super_res);
@@ -1563,6 +1822,11 @@ async function initSettingsLoader() {
     // Manhwa chunking
     setInput("chunk_height", cfg.chunk_height);
     setInput("chunk_overlap", cfg.chunk_overlap);
+
+    // Output compression
+    setInput("compress_output", cfg.compress_output);
+    setSelect("output_format", cfg.output_format);
+    if (cfg.output_quality !== undefined) setSelect("output_quality", cfg.output_quality);
 
   } catch (err) {
     console.warn("[Settings] Could not load config from backend:", err.message);
@@ -1598,8 +1862,6 @@ async function initHomeDefaults() {
     setById("engine-select", cfg.translation_engine);
     setById("source-lang-select", cfg.source_lang);
     setById("target-lang-select", cfg.target_lang);
-    setById("mit-translator-select", cfg.mit?.translator);
-    setById("mit-target-lang-select", cfg.mit?.target_lang);
     setById("ocr-upscale-factor-select",
       cfg.ocr_upscale_factor !== undefined ? String(cfg.ocr_upscale_factor) : undefined);
 
@@ -1610,6 +1872,28 @@ async function initHomeDefaults() {
     // Toggles
     const superRes = document.getElementById("ocr-super-res-toggle");
     if (superRes && cfg.ocr_super_res !== undefined) superRes.checked = Boolean(cfg.ocr_super_res);
+
+    // Output compression
+    const compToggle = document.getElementById("compress-output-toggle");
+    const compOpts = document.getElementById("compress-options");
+    if (compToggle && cfg.compress_output !== undefined) {
+      compToggle.checked = Boolean(cfg.compress_output);
+      if (compOpts) compOpts.style.display = compToggle.checked ? "" : "none";
+    }
+    setById("output-format-select", cfg.output_format);
+    if (cfg.output_quality !== undefined) setById("output-quality-select", String(cfg.output_quality));
+
+    const globalCompToggle = document.getElementById("global-compress-toggle");
+    if (globalCompToggle && cfg.compress_output !== undefined) {
+      globalCompToggle.checked = Boolean(cfg.compress_output);
+    }
+    const globalPreset = document.getElementById("global-compress-preset");
+    if (globalPreset && cfg.output_format) {
+      const pVal = cfg.output_format === "png" ? "png:9" : `${cfg.output_format}:${cfg.output_quality || 85}`;
+      if ([...globalPreset.options].some(o => o.value === pVal)) {
+        globalPreset.value = pVal;
+      }
+    }
 
   } catch (err) {
     console.warn("[HomeDefaults] Could not load config from backend:", err.message);
@@ -1730,20 +2014,91 @@ async function initRemoteReviewLoader() {
   }
 }
 
+// ── Advanced Detection Controls (Settings) ──────────────────────────────────
+function initAdvancedDetectionControls() {
+  const confSlider = document.getElementById("detection_confidence_slider");
+  const confInput = document.getElementById("detection_confidence");
+  const confBadge = document.getElementById("det-conf-badge");
+  const sfxSlider = document.getElementById("sfx_strictness_slider");
+  const sfxInput = document.getElementById("sfx_strictness");
+  const sfxBadge = document.getElementById("sfx-strict-badge");
+  const gapToggle = document.getElementById("enable_gap_filling");
+  const nuisanceToggle = document.getElementById("enable_nuisance_filter");
+  if (!confInput && !sfxInput) return;
+
+  function refreshBadges() {
+    if (confInput && confBadge) {
+      const v = parseFloat(confInput.value);
+      if (v <= 0.15) {
+        confBadge.textContent = `${v.toFixed(2)} · High Recall`;
+        confBadge.className = "badge badge-done";
+      } else if (v <= 0.35) {
+        confBadge.textContent = `${v.toFixed(2)} · Balanced`;
+        confBadge.className = "badge badge-processing";
+      } else {
+        confBadge.textContent = `${v.toFixed(2)} · Strict`;
+        confBadge.className = "badge badge-queued";
+      }
+    }
+    if (sfxInput && sfxBadge) {
+      const s = parseFloat(sfxInput.value);
+      if (s <= 0.25) {
+        sfxBadge.textContent = `${s.toFixed(2)} · Keep SFX`;
+        sfxBadge.className = "badge badge-done";
+      } else if (s <= 0.65) {
+        sfxBadge.textContent = `${s.toFixed(2)} · Balanced`;
+        sfxBadge.className = "badge badge-processing";
+      } else {
+        sfxBadge.textContent = `${s.toFixed(2)} · Ignore SFX`;
+        sfxBadge.className = "badge badge-error";
+      }
+    }
+  }
+
+  window._refreshDetectionBadges = refreshBadges;
+
+  if (confSlider && confInput) {
+    confSlider.addEventListener("input", () => { confInput.value = confSlider.value; refreshBadges(); });
+    confInput.addEventListener("input", () => { confSlider.value = confInput.value; refreshBadges(); });
+  }
+  if (sfxSlider && sfxInput) {
+    sfxSlider.addEventListener("input", () => { sfxInput.value = sfxSlider.value; refreshBadges(); });
+    sfxInput.addEventListener("input", () => { sfxSlider.value = sfxInput.value; refreshBadges(); });
+  }
+
+  document.querySelectorAll(".det-preset-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const c = btn.dataset.conf;
+      const s = btn.dataset.sfx;
+      const g = btn.dataset.gap === "true";
+      const n = btn.dataset.nuisance === "true";
+      if (confInput && confSlider) { confInput.value = c; confSlider.value = c; }
+      if (sfxInput && sfxSlider) { sfxInput.value = s; sfxSlider.value = s; }
+      if (gapToggle) gapToggle.checked = g;
+      if (nuisanceToggle) nuisanceToggle.checked = n;
+      refreshBadges();
+      showToast(`Applied "${btn.textContent.trim()}" detection preset — click Save All Settings to keep.`, "info");
+    });
+  });
+
+  refreshBadges();
+}
+
 // ── DOM Content Loaded ────────────────────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", () => {
   initQueueSSE();
   initDropZone();
-  initMITToggle();
   initDeleteOutput();
   initReviewProgress();
   initPageJumper();
   initBubbleReview();
   initFontUpload();
   initRerender();
+  initCompressionControls();
   initBulkLLMTranslator();
   initSearchableSelects();
   initAutodetect();
+  initAdvancedDetectionControls();
   initSettingsLoader(); // Load real cfg from backend to populate settings form
   initHomeDefaults();   // Load real cfg from backend to populate homepage dropdowns
   initRemoteReviewLoader(); // Load real review data from backend if missing

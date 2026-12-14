@@ -468,16 +468,197 @@ def _merge_vertical_strips(tmp_dir: str, image_paths: List[str], max_height: int
 
 
 
-def repack_cbz(image_dir: str, output_path: str) -> str:
+def normalize_compression_options(
+    compress_output: bool = False,
+    output_format: str = "webp",
+    output_quality: int = 85,
+    preset: str = None,
+) -> Tuple[str, int]:
+    """
+    Resolve compression settings into ``(format, quality)``.
+
+    Returns ``("none", 0)`` when compression is disabled, or one of
+    ``("webp", q)``, ``("jpeg", q)``, ``("png", 9)``.
+    """
+    if preset and preset != "default":
+        p = str(preset).strip().lower()
+        if p in ("none", "off", "false", "raw"):
+            return "none", 0
+        if ":" in p:
+            fmt_part, q_part = p.split(":", 1)
+            fmt = "jpeg" if fmt_part == "jpg" else fmt_part
+            try:
+                q = int(q_part)
+            except ValueError:
+                q = 85
+            if fmt in ("webp", "jpeg", "png"):
+                return fmt, max(10, min(100, q))
+        elif p in ("webp", "jpeg", "jpg", "png"):
+            fmt = "jpeg" if p == "jpg" else p
+            return fmt, 85
+
+    if not compress_output:
+        return "none", 0
+
+    fmt = str(output_format or "webp").strip().lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt not in ("webp", "jpeg", "png"):
+        fmt = "webp"
+
+    try:
+        q = int(output_quality)
+    except (TypeError, ValueError):
+        q = 85
+    q = max(10, min(100, q))
+    return fmt, q
+
+
+def _prepare_image_for_save(img, target_format: str):
+    """Convert image mode safely for saving as WebP, JPEG, or PNG."""
+    from PIL import Image
+
+    if target_format == "jpeg":
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            return bg
+        if img.mode != "RGB":
+            return img.convert("RGB")
+        return img
+
+    if target_format == "webp":
+        if img.mode == "P":
+            return img.convert("RGBA" if "transparency" in img.info else "RGB")
+        if img.mode not in ("RGB", "RGBA"):
+            return img.convert("RGB")
+        return img
+
+    # PNG
+    if img.mode not in ("RGB", "RGBA", "L", "LA", "P"):
+        return img.convert("RGB")
+    return img
+
+
+def compress_images_in_dir(
+    image_dir: str,
+    output_format: str = "webp",
+    quality: int = 85,
+    max_workers: int = None,
+    progress_callback: Callable[[int, int], None] = None,
+) -> dict:
+    """
+    Re-encode all images inside *image_dir* using *output_format* (``webp``,
+    ``jpeg``, or ``png``) to shrink CBZ size. Never replaces a file if the
+    compressed result is larger than the original.
+    """
+    from PIL import Image
+
+    fmt = "jpeg" if str(output_format).lower() == "jpg" else str(output_format).lower()
+    if fmt not in ("webp", "jpeg", "png"):
+        return {"count": 0, "original_bytes": 0, "compressed_bytes": 0}
+
+    quality = max(10, min(100, int(quality)))
+    base_dir = Path(image_dir)
+    rel_paths = sorted(_walk_images(str(base_dir)), key=_natural_sort_key)
+    total = len(rel_paths)
+    if total == 0:
+        return {"count": 0, "original_bytes": 0, "compressed_bytes": 0}
+
+    if max_workers is None:
+        max_workers = min(8, os.cpu_count() or 4, total)
+
+    ext_map = {"webp": ".webp", "jpeg": ".jpg", "png": ".png"}
+
+    def _compress_one(rel_path: str) -> Tuple[int, int]:
+        src_path = base_dir / rel_path
+        orig_size = src_path.stat().st_size
+        target_fmt = fmt
+
+        try:
+            with Image.open(src_path) as im:
+                if target_fmt == "webp" and (im.width > 16383 or im.height > 16383):
+                    logger.warning(
+                        "Image %s (%dx%d) exceeds WebP 16383px limit; falling back to JPEG.",
+                        rel_path, im.width, im.height,
+                    )
+                    target_fmt = "jpeg"
+
+                prepared = _prepare_image_for_save(im, target_fmt)
+                buf = io.BytesIO()
+                if target_fmt == "webp":
+                    prepared.save(buf, format="WEBP", quality=quality, method=4)
+                elif target_fmt == "jpeg":
+                    prepared.save(buf, format="JPEG", quality=quality, optimize=True)
+                else:
+                    prepared.save(buf, format="PNG", optimize=True, compress_level=9)
+
+            new_bytes = buf.getvalue()
+            if len(new_bytes) >= orig_size:
+                return orig_size, orig_size
+
+            new_ext = ext_map[target_fmt]
+            dest_path = src_path.with_suffix(new_ext)
+            # Write new file before removing old one if extension changed
+            tmp_dest = dest_path.with_name(dest_path.name + ".tmp")
+            with open(tmp_dest, "wb") as f:
+                f.write(new_bytes)
+            os.replace(tmp_dest, dest_path)
+            if dest_path != src_path and src_path.exists():
+                src_path.unlink()
+            return orig_size, len(new_bytes)
+        except Exception as exc:
+            logger.warning("Compression skipped for %s: %s", rel_path, exc)
+            return orig_size, orig_size
+
+    orig_total = 0
+    comp_total = 0
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_compress_one, rel) for rel in rel_paths]
+        for fut in concurrent.futures.as_completed(futures):
+            o_sz, c_sz = fut.result()
+            orig_total += o_sz
+            comp_total += c_sz
+            done += 1
+            if progress_callback:
+                progress_callback(done, total)
+
+    logger.info(
+        "Compressed %d images (%s q=%d): %.2f MB → %.2f MB",
+        total, fmt, quality, orig_total / 1e6, comp_total / 1e6,
+    )
+    return {
+        "count": total,
+        "original_bytes": orig_total,
+        "compressed_bytes": comp_total,
+    }
+
+
+def repack_cbz(
+    image_dir: str,
+    output_path: str,
+    compress_format: str = "none",
+    compress_quality: int = 85,
+    deflate_png: bool = False,
+) -> str:
     """
     Pack all images from *image_dir* into a clean CBZ at *output_path*.
     No extra metadata, comments, or hidden files are included.
+
+    If *compress_format* is ``webp``, ``jpeg``, or ``png``, images in
+    *image_dir* are compressed before packing.
 
     Returns the absolute path to the created CBZ.
     """
     image_dir = Path(image_dir)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fmt = "jpeg" if str(compress_format or "none").lower() == "jpg" else str(compress_format or "none").lower()
+    if fmt in ("webp", "jpeg", "png"):
+        compress_images_in_dir(str(image_dir), output_format=fmt, quality=compress_quality)
 
     images = sorted(
         (p for p in _walk_images(str(image_dir))),
@@ -492,10 +673,78 @@ def repack_cbz(image_dir: str, output_path: str) -> str:
     with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_STORED) as zf:
         for rel_path in images:
             full_path = image_dir / rel_path
-            zf.write(full_path, arcname=rel_path)
+            ext = full_path.suffix.lower()
+            ctype = zipfile.ZIP_DEFLATED if ((fmt == "png" or deflate_png) and ext in (".png", ".bmp")) else zipfile.ZIP_STORED
+            zf.write(full_path, arcname=rel_path, compress_type=ctype)
 
     logger.info("Repacked CBZ saved: %s", output_path)
     return str(output_path.resolve())
+
+
+def compress_cbz_file(
+    cbz_path: str,
+    output_format: str = "webp",
+    quality: int = 85,
+    progress_callback: Callable[[int, int], None] = None,
+) -> dict:
+    """
+    Compress all images inside an existing CBZ file in-place (atomically).
+
+    Returns a summary dict with ``cbz_name``, ``before_bytes``, ``after_bytes``,
+    ``saved_bytes``, and ``saved_pct``.
+    """
+    cbz_file = Path(cbz_path).resolve()
+    if not cbz_file.exists():
+        raise FileNotFoundError(f"CBZ not found: {cbz_file}")
+
+    fmt = "jpeg" if str(output_format).lower() == "jpg" else str(output_format).lower()
+    if fmt not in ("webp", "jpeg", "png"):
+        raise ValueError(f"Unsupported compression format: {output_format}")
+
+    before_bytes = cbz_file.stat().st_size
+    tmp_dir = tempfile.mkdtemp(prefix="cbz_compress_")
+    tmp_out = cbz_file.with_name(cbz_file.name + ".compressing.tmp")
+
+    try:
+        with zipfile.ZipFile(cbz_file, "r") as zf:
+            members = [m for m in zf.namelist() if not m.endswith("/") and _is_image(m)]
+            if not members:
+                raise ValueError(f"No images found inside CBZ: {cbz_file.name}")
+            for member in members:
+                zf.extract(member, tmp_dir)
+
+        compress_images_in_dir(
+            tmp_dir,
+            output_format=fmt,
+            quality=quality,
+            progress_callback=progress_callback,
+        )
+        repack_cbz(tmp_dir, str(tmp_out), compress_format="none", deflate_png=(fmt == "png"))
+        after_bytes = tmp_out.stat().st_size
+
+        # Only overwrite if we actually reduced size (or format conversion was smaller)
+        if after_bytes < before_bytes:
+            os.replace(tmp_out, cbz_file)
+        else:
+            tmp_out.unlink(missing_ok=True)
+            after_bytes = before_bytes
+
+        saved_bytes = max(0, before_bytes - after_bytes)
+        saved_pct = (saved_bytes / before_bytes * 100.0) if before_bytes > 0 else 0.0
+        return {
+            "cbz_name": cbz_file.name,
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "saved_bytes": saved_bytes,
+            "saved_pct": round(saved_pct, 1),
+        }
+    finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────────

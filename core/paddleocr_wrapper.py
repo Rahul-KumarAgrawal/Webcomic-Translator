@@ -1093,6 +1093,13 @@ def run_paddle_gap_filling(
     if not result or not result[0]:
         return []
 
+    try:
+        user_conf = max(0.05, min(0.90, float((cfg or {}).get("detection_confidence", 0.25))))
+    except (TypeError, ValueError):
+        user_conf = 0.25
+    clean_min_score = max(0.22, min(0.50, 0.22 + 0.50 * user_conf))
+    busy_min_score = max(0.38, min(0.70, 0.38 + 0.60 * user_conf))
+
     new_regions = []
     for line in result[0]:
         if len(line) < 2:
@@ -1112,14 +1119,14 @@ def run_paddle_gap_filling(
         if w < 6 or h < 6:
             continue
 
-        # Adaptive threshold: stricter on busy/artwork backgrounds to avoid hatching noise
+        # Adaptive threshold scaled with detection_confidence: stricter on busy/artwork backgrounds
         try:
             cx1, cy1 = max(0, x1), max(0, y1)
             cx2, cy2 = min(img_w, x2), min(img_h, y2)
             variance = float(np.std(img_np[cy1:cy2, cx1:cx2])) if (cx2 > cx1 and cy2 > cy1) else 50.0
-            min_score = 0.35 if variance < 40 else 0.55
+            min_score = clean_min_score if variance < 40 else busy_min_score
         except Exception:
-            min_score = 0.45
+            min_score = (clean_min_score + busy_min_score) * 0.5
 
         if score < min_score:
             continue
@@ -1127,8 +1134,14 @@ def run_paddle_gap_filling(
         is_inside = False
         box_center_x = (x1 + x2) / 2.0
         box_center_y = (y1 + y2) / 2.0
+        box_area = max(1, w * h)
         for ex1, ey1, ex2, ey2 in existing_bboxes:
             if (ex1 - 10 <= box_center_x <= ex2 + 10) and (ey1 - 10 <= box_center_y <= ey2 + 10):
+                is_inside = True
+                break
+            inter_w = max(0, min(x2, ex2) - max(x1, ex1))
+            inter_h = max(0, min(y2, ey2) - max(y1, ey1))
+            if inter_w * inter_h > 0.5 * box_area:
                 is_inside = True
                 break
 
@@ -1140,6 +1153,7 @@ def run_paddle_gap_filling(
                 "w": w + pad * 2,
                 "h": h + pad * 2,
                 "text": text,
+                "confidence": score,
             })
 
     if not new_regions:
@@ -1237,6 +1251,7 @@ def run_paddle_gap_filling(
             "w": x2 - x1,
             "h": y2 - y1,
             "text": "\n".join(r["text"].strip() for r in comp if r.get("text")).strip(),
+            "confidence": min(float(r.get("confidence", 1.0)) for r in comp),
         })
 
     return merged_new

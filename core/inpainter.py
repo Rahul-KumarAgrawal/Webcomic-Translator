@@ -135,6 +135,7 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
                             w=d["w"],
                             h=d["h"],
                             source_text=d["text"],
+                            confidence=float(d.get("confidence", 0.85)),
                             bubble_id=matched_bid,
                             mask_pts=matched_pts,
                         )

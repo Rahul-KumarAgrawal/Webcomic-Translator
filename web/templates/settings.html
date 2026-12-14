@@ -12,9 +12,12 @@
     <div class="layout">
         {% include '_nav.html' %}
         <main class="main-content">
-            <div class="page-header">
-                <h2>⚙️ Settings</h2>
-                <p>Configure output paths, GPU device, and per-series font settings.</p>
+            <div class="page-header flex-between" style="flex-wrap:wrap; gap:12px;">
+                <div>
+                    <h2>⚙️ Settings</h2>
+                    <p>Configure engines, output compression, API keys, and per-series font defaults.</p>
+                </div>
+                <a href="/" class="btn btn-outline btn-sm">← Back to Upload</a>
             </div>
 
             <form method="POST" action="/settings/save">
@@ -136,6 +139,20 @@
                             </div>
                         </div>
                         <div class="form-group">
+                            <label for="translation_engine">Default Translation Engine</label>
+                            <select id="translation_engine" name="translation_engine">
+                                <option value="manual" {% if cfg.get('translation_engine')=='manual' %}selected{% endif %}>✍️ Manual (Skip Translation)</option>
+                                <option value="nllb" {% if cfg.get('translation_engine','nllb')=='nllb' %}selected{% endif %}>NLLB-200 (Local Model)</option>
+                                <option value="deepl" {% if cfg.get('translation_engine')=='deepl' %}selected{% endif %}>DeepL API (Cloud)</option>
+                                <option value="google" {% if cfg.get('translation_engine')=='google' %}selected{% endif %}>🤖 Google Gemini (Cloud)</option>
+                                <option value="baidu" {% if cfg.get('translation_engine')=='baidu' %}selected{% endif %}>🀄 Baidu API (Cloud)</option>
+                                <option value="sarvam" {% if cfg.get('translation_engine')=='sarvam' %}selected{% endif %}>🇮🇳 Sarvam AI (Indic)</option>
+                                <option value="papago" {% if cfg.get('translation_engine')=='papago' %}selected{% endif %}>🅿️ Papago (Naver)</option>
+                                <option value="ollama" {% if cfg.get('translation_engine')=='ollama' %}selected{% endif %}>🦙 Ollama (Local LLM)</option>
+                                <option value="groq_llama" {% if cfg.get('translation_engine')=='groq_llama' %}selected{% endif %}>⚡ Groq (Llama 3.3 70B)</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
                             <label for="use_sam_masks">SAM Mask Expansion</label>
                             <div class="toggle-row">
                                 <label class="toggle-switch">
@@ -214,51 +231,79 @@
 
                     <!-- Advanced Detection -->
                     <div class="card" style="border-left: 3px solid var(--accent-amber);">
-                        <div class="card-title">🔍 Advanced Detection (Fix Missed Text)</div>
+                        <div class="flex-between mb-16" style="flex-wrap:wrap; gap:8px;">
+                            <div class="card-title" style="margin:0;">🔍 Advanced Detection (Fix Missed Text)</div>
+                            <div class="flex-gap-8" style="flex-wrap:wrap;">
+                                <button type="button" class="btn btn-outline btn-sm det-preset-btn" data-conf="0.25" data-sfx="0.55" data-gap="true" data-nuisance="false">🎯 Balanced</button>
+                                <button type="button" class="btn btn-outline btn-sm det-preset-btn" data-conf="0.10" data-sfx="0.25" data-gap="true" data-nuisance="false">🔍 Catch Missed</button>
+                                <button type="button" class="btn btn-outline btn-sm det-preset-btn" data-conf="0.25" data-sfx="0.85" data-gap="true" data-nuisance="true">🧹 Ignore SFX</button>
+                            </div>
+                        </div>
+
                         <div class="form-group">
-                            <label for="detection_confidence">YOLO Confidence (0.05-0.9)</label>
-                            <div class="flex-gap-8 mt-8">
-                                <input type="range" id="detection_confidence_slider" min="0.05" max="0.9" step="0.05"
-                                    value="{{ cfg.get('detection_confidence', 0.20) }}"
-                                    oninput="document.getElementById('detection_confidence').value = this.value"
-                                    style="flex:1;">
+                            <div class="flex-between" style="margin-bottom:6px; flex-wrap:wrap; gap:6px;">
+                                <label for="detection_confidence" style="margin:0;">Detection Confidence (0.05–0.90)</label>
+                                <span id="det-conf-badge" class="badge badge-queued">Balanced</span>
+                            </div>
+                            <div class="flex-gap-8">
+                                <input type="range" id="detection_confidence_slider" min="0.05" max="0.90" step="0.05"
+                                    value="{{ cfg.get('detection_confidence', 0.25) }}"
+                                    style="flex:1; min-width:0; accent-color:var(--accent-amber);">
                                 <input type="number" id="detection_confidence" name="detection_confidence"
-                                    value="{{ cfg.get('detection_confidence', 0.20) }}" step="0.05" min="0.05" max="0.9"
-                                    oninput="document.getElementById('detection_confidence_slider').value = this.value"
-                                    style="width:80px;">
+                                    value="{{ cfg.get('detection_confidence', 0.25) }}" step="0.05" min="0.05" max="0.90"
+                                    style="width:76px; flex-shrink:0; text-align:center;">
+                            </div>
+                            <div class="flex-between text-xs text-muted mt-4" style="gap:8px; flex-wrap:wrap;">
+                                <span>⬅ <strong>Low (0.05–0.15):</strong> Catches faint &amp; missed text</span>
+                                <span><strong>High (0.40–0.90):</strong> Only clear bubbles ➡</span>
                             </div>
                         </div>
 
                         <div class="form-group">
-                            <label for="sfx_strictness">SFX Strictness (0.1-0.95)</label>
-                            <div class="flex-gap-8 mt-8">
-                                <input type="range" id="sfx_strictness_slider" min="0.1" max="0.95" step="0.05"
+                            <div class="flex-between" style="margin-bottom:6px; flex-wrap:wrap; gap:6px;">
+                                <label for="sfx_strictness" style="margin:0;">SFX Strictness (0.00–0.95)</label>
+                                <span id="sfx-strict-badge" class="badge badge-queued">Balanced</span>
+                            </div>
+                            <div class="flex-gap-8">
+                                <input type="range" id="sfx_strictness_slider" min="0.00" max="0.95" step="0.05"
                                     value="{{ cfg.get('sfx_strictness', 0.55) }}"
-                                    oninput="document.getElementById('sfx_strictness').value = this.value"
-                                    style="flex:1;">
+                                    style="flex:1; min-width:0; accent-color:var(--accent-amber);">
                                 <input type="number" id="sfx_strictness" name="sfx_strictness"
-                                    value="{{ cfg.get('sfx_strictness', 0.55) }}" step="0.05" min="0.1" max="0.95"
-                                    oninput="document.getElementById('sfx_strictness_slider').value = this.value"
-                                    style="width:80px;">
+                                    value="{{ cfg.get('sfx_strictness', 0.55) }}" step="0.05" min="0.00" max="0.95"
+                                    style="width:76px; flex-shrink:0; text-align:center;">
+                            </div>
+                            <div class="flex-between text-xs text-muted mt-4" style="gap:8px; flex-wrap:wrap;">
+                                <span>⬅ <strong>Low (0.00–0.25):</strong> Keeps floating SFX (BAM, etc.)</span>
+                                <span><strong>High (0.75–0.95):</strong> Ignores floating SFX ➡</span>
                             </div>
                         </div>
 
                         <div class="form-group">
-                            <label for="enable_gap_filling">Hybrid Mode</label>
-                            <div class="flex-gap-8 mt-8" style="align-items:center;">
-                                <input type="checkbox" id="enable_gap_filling" name="enable_gap_filling" {% if
-                                    cfg.get('enable_gap_filling', True) %}checked{% endif %} style="width:auto;">
-                                <span style="font-weight:600;">Enable Gap-Filling</span>
+                            <div class="toggle-row">
+                                <label class="toggle-switch" style="width:40px;height:22px">
+                                    <input type="checkbox" id="enable_gap_filling" name="enable_gap_filling" {% if
+                                        cfg.get('enable_gap_filling', True) %}checked{% endif %}>
+                                    <span class="toggle-slider" style="--slider-size:16px"></span>
+                                </label>
+                                <span class="toggle-label">
+                                    <strong>Hybrid Mode · Enable Gap-Filling</strong>
+                                    <small class="text-muted d-block mt-4">Scans unmasked areas with PaddleOCR/PP-OCRv5 to recover floating text missed by the primary detector.</small>
+                                </span>
                             </div>
-                            <small class="text-muted d-block mt-4">Scans for "floating" text missed by YOLO.</small>
                         </div>
 
-
-
-
-                        <div class="mt-16">
-                            <small class="text-muted"><strong>Tip:</strong> Keep <i>Strictness</i> high to ignore SFX,
-                                and <i>Confidence</i> low for faint bubbles.</small>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <div class="toggle-row">
+                                <label class="toggle-switch" style="width:40px;height:22px">
+                                    <input type="checkbox" id="enable_nuisance_filter" name="enable_nuisance_filter" {% if
+                                        cfg.get('enable_nuisance_filter', False) %}checked{% endif %}>
+                                    <span class="toggle-slider" style="--slider-size:16px"></span>
+                                </label>
+                                <span class="toggle-label">
+                                    <strong>Nuisance Artifact Filter</strong>
+                                    <small class="text-muted d-block mt-4">Drops tiny stray 1–2 character punctuation/line artifacts outside bubbles.</small>
+                                </span>
+                            </div>
                         </div>
                     </div>
 
@@ -277,6 +322,44 @@
                                 <input type="number" id="chunk_overlap" name="chunk_overlap"
                                     value="{{ cfg.get('chunk_overlap', 250) }}" step="50" min="0">
                                 <small class="text-muted d-block mt-4">Ensures bubbles at boundaries aren't cut.</small>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Output CBZ Compression -->
+                    <div class="card" style="border-left: 3px solid var(--accent-green);">
+                        <div class="card-title">🗜️ Output CBZ Compression</div>
+                        <div class="form-group">
+                            <div class="toggle-row">
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="compress_output" name="compress_output" value="on" {% if
+                                        cfg.get('compress_output', False) %}checked{% endif %}>
+                                    <span class="toggle-slider"></span>
+                                </label>
+                                <span class="toggle-label">
+                                    <strong>Compress Output CBZs</strong>
+                                    <small class="text-muted" style="display:block">Shrinks rendered &amp; re-rendered CBZs by ~80–90% instead of raw PNGs</small>
+                                </span>
+                            </div>
+                        </div>
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label for="output_format">Format</label>
+                                <select id="output_format" name="output_format">
+                                    <option value="webp" {% if cfg.get('output_format', 'webp')=='webp' %}selected{% endif %}>WebP (Recommended — Smallest)</option>
+                                    <option value="jpeg" {% if cfg.get('output_format') in ('jpeg', 'jpg') %}selected{% endif %}>JPEG (High Compatibility)</option>
+                                    <option value="png" {% if cfg.get('output_format')=='png' %}selected{% endif %}>PNG Optimized (Lossless)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label for="output_quality">Quality (WebP / JPEG)</label>
+                                {% set _oq = cfg.get('output_quality', 85)|int %}
+                                <select id="output_quality" name="output_quality">
+                                    <option value="92" {% if _oq == 92 %}selected{% endif %}>92% (High Quality)</option>
+                                    <option value="85" {% if _oq == 85 or _oq not in (92, 75, 65) %}selected{% endif %}>85% (Balanced — Recommended)</option>
+                                    <option value="75" {% if _oq == 75 %}selected{% endif %}>75% (Compact)</option>
+                                    <option value="65" {% if _oq == 65 %}selected{% endif %}>65% (Smallest)</option>
+                                </select>
                             </div>
                         </div>
                     </div>
@@ -370,104 +453,6 @@
                         </div>
                     </div>
 
-                    <!-- Koharu & Pipeline Toggles -->
-                    <div class="card">
-                        <div class="card-title">Pipelines</div>
-                        <div class="form-group">
-                            <div class="toggle-row">
-                                <label class="toggle-switch">
-                                    <input type="checkbox" name="use_koharu_pipeline" value="on" {% if
-                                        cfg.get('use_koharu_pipeline', False) %}checked{% endif %}>
-                                    <span class="toggle-slider"></span>
-                                </label>
-                                <span class="toggle-label">
-                                    <strong>Enable Koharu</strong>
-                                </span>
-                            </div>
-                        </div>
-                        <div class="form-group">
-                            <div class="toggle-row">
-                                <label class="toggle-switch">
-                                    <input type="checkbox" name="use_mit_pipeline" value="on" {% if
-                                        cfg.get('use_mit_pipeline', False) %}checked{% endif %}>
-                                    <span class="toggle-slider"></span>
-                                </label>
-                                <span class="toggle-label">
-                                    <strong>Enable MIT Pipeline</strong>
-                                </span>
-                            </div>
-                        </div>
-                        <div class="form-group">
-                            <label for="translation_engine">Active Engine</label>
-                            <select id="translation_engine" name="translation_engine">
-                                <option value="manual" {% if cfg.get('translation_engine')=='manual' %}selected{% endif %}>Manual (DeepL App/Browser)</option>
-                                <option value="nllb" {% if cfg.get('translation_engine','nllb')=='nllb' %}selected{% endif %}>NLLB-200 (Local Model)</option>
-                                <option value="deepl" {% if cfg.get('translation_engine')=='deepl' %}selected{% endif %}>DeepL API (Cloud)</option>
-                                <option value="google" {% if cfg.get('translation_engine')=='google' %}selected{% endif %}>Google Gemini (Cloud)</option>
-                                <option value="baidu" {% if cfg.get('translation_engine')=='baidu' %}selected{% endif %}>Baidu API (Cloud)</option>
-                                <option value="sarvam" {% if cfg.get('translation_engine')=='sarvam' %}selected{% endif %}>Sarvam AI (India / Indic)</option>
-                                <option value="papago" {% if cfg.get('translation_engine')=='papago' %}selected{% endif %}>Papago (Korean API)</option>
-                                <option value="ollama" {% if cfg.get('translation_engine')=='ollama' %}selected{% endif %}>Ollama (Local LLM)</option>
-                                <option value="koharu" {% if cfg.get('translation_engine')=='koharu' or cfg.get('use_koharu_pipeline') %}selected{% endif %}>Koharu (Local V2 pipeline)</option>
-                                <option value="mit" {% if cfg.get('translation_engine')=='mit' or cfg.get('use_mit_pipeline') %}selected{% endif %}>Manga Image Translator (Full Pipeline)</option>
-                            </select>
-                        </div>
-                    </div>
-
-                    <!-- MIT Full Pipeline Settings -->
-                    <div class="card">
-                        <div class="card-title">MIT Settings (Full)</div>
-                        {% set mit = cfg.get('mit', {}) %}
-                        <div class="form-row">
-                            <div class="form-group">
-                                <label for="mit_translator">Translator</label>
-                                <select id="mit_translator" name="mit_translator">
-                                    <option value="sugoi" {% if mit.get('translator','sugoi')=='sugoi' %}selected{%
-                                        endif %}>Sugoi</option>
-                                    <option value="nllb" {% if mit.get('translator')=='nllb' %}selected{% endif %}>NLLB
-                                    </option>
-                                    <option value="chatgpt" {% if mit.get('translator')=='chatgpt' %}selected{% endif
-                                        %}>ChatGPT</option>
-                                    <option value="gemini" {% if mit.get('translator')=='gemini' %}selected{% endif %}>
-                                        Gemini</option>
-                                    <option value="none" {% if mit.get('translator')=='none' %}selected{% endif %}>None
-                                    </option>
-                                </select>
-                            </div>
-                            <div class="form-group">
-                                <label for="mit_target_lang">Target</label>
-                                <select id="mit_target_lang" name="mit_target_lang">
-                                    <option value="ENG" {% if mit.get('target_lang','ENG')=='ENG' %}selected{% endif %}>
-                                        ENG</option>
-                                    <option value="JPN" {% if mit.get('target_lang')=='JPN' %}selected{% endif %}>JPN
-                                    </option>
-                                    <option value="ESP" {% if mit.get('target_lang')=='ESP' %}selected{% endif %}>ESP
-                                    </option>
-                                </select>
-                            </div>
-                        </div>
-                        <div class="form-row">
-                            <div class="form-group">
-                                <label for="mit_inpainter">Inpainter</label>
-                                <select id="mit_inpainter" name="mit_inpainter">
-                                    <option value="default" {% if mit.get('inpainter','default')=='default' %}selected{%
-                                        endif %}>Default (AOT)</option>
-                                    <option value="none" {% if mit.get('inpainter')=='none' %}selected{% endif %}>None
-                                    </option>
-                                </select>
-                            </div>
-                            <div class="form-group">
-                                <label for="mit_detector">Detector</label>
-                                <select id="mit_detector" name="mit_detector">
-                                    <option value="default" {% if mit.get('detector','default')=='default' %}selected{%
-                                        endif %}>Default</option>
-                                    <option value="ctd" {% if mit.get('detector')=='ctd' %}selected{% endif %}>CTD
-                                    </option>
-                                </select>
-                            </div>
-                        </div>
-                    </div>
-
                     <!-- OCR Advanced Options -->
                     <div class="card" style="border-left: 3px solid var(--accent-purple);">
                         <div class="card-title">✨ OCR Quality & Upscaling</div>
@@ -519,9 +504,9 @@
                     </div>
                 </div> <!-- End card-grid -->
 
-                <div class="flex-center mt-64 mb-64" style="clear:both; width: 100%;">
-                    <button type="submit" class="btn btn-primary btn-lg"
-                        style="padding: 16px 64px; font-size: 1.1rem; box-shadow: 0 10px 30px hsla(252, 85%, 68%, 0.4);">
+                <div class="settings-save-bar">
+                    <span class="text-sm text-muted">Changes are saved directly to <code class="font-mono">config/settings.yaml</code>.</span>
+                    <button type="submit" class="btn btn-primary btn-lg">
                         💾 Save All Settings
                     </button>
                 </div>
@@ -551,12 +536,13 @@
                 </div>
 
                 <!-- Danger Zone -->
-                <div class="card" style="border-color: hsla(355,78%,60%,0.35); background: hsla(355,60%,8%,0.5);">
+                <div class="card" style="border-color: rgba(248, 113, 113, 0.35); background: linear-gradient(135deg, rgba(239, 68, 68, 0.08), rgba(16, 20, 30, 0.85));">
                     <div class="card-title" style="color: var(--accent-red);">⚠️ Danger Zone</div>
-                    <p class="text-muted text-xs" style="margin-bottom:16px;">Irreversible actions.</p>
+                    <p class="text-muted text-sm" style="margin-bottom:16px;">Irreversible actions — removes downloaded local models.</p>
                     <button id="delete-models-btn" class="btn btn-danger btn-sm">
                         🗑️ Delete Models
                     </button>
+                    <div id="delete-models-status" class="text-xs mt-8" style="display:none;"></div>
                 </div>
             </div>
 

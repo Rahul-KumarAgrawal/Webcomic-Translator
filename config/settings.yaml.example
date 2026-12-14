@@ -7,6 +7,9 @@ baidu_app_id: ''
 baidu_secret_key: ''
 chunk_height: 2500
 chunk_overlap: 250
+compress_output: false
+output_format: webp
+output_quality: 85
 deepl_api_key: ''          # Get from: https://www.deepl.com/pro-api
 default_font:
   color: auto
@@ -27,18 +30,6 @@ inpaint_engine: lama
 memory:
   confidence_threshold: 60
   min_pairs_to_finetune: 10
-mit:
-  detector: default
-  inpainter: default
-  ocr: 48px
-  renderer: default
-  target_lang: ENG
-  translator: sugoi
-mit_api_keys:
-  deepl_api_key_mit: ''
-  gemini_api_key: ''
-  groq_api_key: ''
-  openai_api_key: ''
 ocr_engine: auto
 ocr_super_res: true
 ocr_upscale_factor: 2.0
@@ -65,7 +56,5 @@ training:
   - q_proj
   - v_proj
 translation_engine: nllb
-use_koharu_pipeline: false
-use_mit_pipeline: false
 use_sam_masks: false
 webtoon_strip_height: 0

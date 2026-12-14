@@ -31,7 +31,7 @@ if _ROOT not in sys.path:
 from core.model_paths import configure_cache_env
 configure_cache_env()
 
-from core.cbz_handler import extract_cbz, repack_cbz
+from core.cbz_handler import extract_cbz, normalize_compression_options, repack_cbz
 from core.inpainter import Inpainter
 from core.notifier import notify_batch_done, notify_finetune_done
 from core.translator import Translator
@@ -425,10 +425,6 @@ def process_cbz(
     tmp_dir = None
     output_tmp = None
 
-    # ── Branch: MIT full pipeline vs. existing pipeline ────────────────────────
-    use_mit = cfg.get("use_mit_pipeline", False)
-    use_koharu = cfg.get("use_koharu_pipeline", False)
-
     try:
         # 1. Extract CBZ (with optional chunking)
         webtoon_strip_height = int(cfg.get("webtoon_strip_height", 0))
@@ -518,36 +514,31 @@ def process_cbz(
         os.makedirs(crops_dir, exist_ok=True)
         os.makedirs(bg_cache_dir, exist_ok=True)
 
-        if use_koharu:
-            # ── KOHARU FULL PIPELINE ───────────────────────────────────────────
-            all_bubble_results = _process_pages_koharu(
-                images, output_tmp, crops_dir, bg_cache_dir, cbz_name,
-                cfg, logger, progress_callback, total_pages,
-                chunk_meta=chunk_meta,
-            )
-        elif use_mit:
-            # ── MIT FULL PIPELINE ──────────────────────────────────────────────
-            all_bubble_results = _process_pages_mit(
-                images, output_tmp, crops_dir, cbz_name,
-                cfg, logger, progress_callback, total_pages,
-                chunk_meta=chunk_meta,
-            )
-        else:
-            # ── STANDARD MODULAR PIPELINE ──────────────────────────────────────
-            all_bubble_results = _process_pages_standard(
-                images, output_tmp, crops_dir, bg_cache_dir, cbz_name, series,
-                cfg, logger, progress_callback, total_pages,
-                chunk_meta=chunk_meta,
-            )
+        # ── STANDARD MODULAR PIPELINE ──────────────────────────────────────────
+        all_bubble_results = _process_pages_standard(
+            images, output_tmp, crops_dir, bg_cache_dir, cbz_name, series,
+            cfg, logger, progress_callback, total_pages,
+            chunk_meta=chunk_meta,
+        )
 
         # 5. Reassemble chunks: trim overlap so output has no duplicated content
         if chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0:
             _reassemble_chunks(output_tmp, chunk_meta, logger, all_bubble_results)
 
-        # 6. Repack translated images into output CBZ
+        # 6. Repack translated images into output CBZ (with optional compression)
         os.makedirs(output_dir, exist_ok=True)
-        repack_cbz(output_tmp, output_cbz)
-        logger.info("  ✓ Output CBZ: %s", output_cbz)
+        compress_fmt, compress_q = normalize_compression_options(
+            compress_output=bool(cfg.get("compress_output", False)),
+            output_format=cfg.get("output_format", "webp"),
+            output_quality=cfg.get("output_quality", 85),
+            preset=cfg.get("compression_preset"),
+        )
+        if compress_fmt != "none":
+            logger.info("  Compressing output images (%s, quality=%d)...", compress_fmt, compress_q)
+            if progress_callback:
+                progress_callback(total_pages, total_pages, text=f"Compressing output ({compress_fmt.upper()})...")
+        repack_cbz(output_tmp, output_cbz, compress_format=compress_fmt, compress_quality=compress_q)
+        logger.info("  ✓ Output CBZ: %s (%.2f MB)", output_cbz, os.path.getsize(output_cbz) / 1e6)
 
         # 6. Save session bubble data for review page
         _save_session_data(cbz_name, all_bubble_results, series, chunk_meta=chunk_meta)
@@ -1223,210 +1214,6 @@ def _process_pages_standard(
 
     inpainter.unload_models()
     translator.unload_model()
-    return all_bubble_results
-
-
-def _process_pages_koharu(
-    images, output_tmp, crops_dir, bg_cache_dir, cbz_name,
-    cfg, logger, progress_callback, total_pages,
-    chunk_meta=None,
-):
-    """Process all pages using the Koharu end-to-end pipeline."""
-    try:
-        from core.koharu_pipeline import KoharuPipeline
-    except ImportError as e:
-        logger.error("[Koharu] Initialization failed: %s", e)
-        return []
-
-    pipeline = KoharuPipeline(cfg=cfg)
-    all_bubble_results = []
-    seen_bubbles = []  # for dedup
-    from core.translator import Translator, BubbleResult
-
-    # Initialize the translator instance once for the page/batch
-    series = cfg.get("series", "Unknown") 
-    translator = Translator(series, cfg=cfg)
-
-    for page_idx, img_path in enumerate(images):
-        page_num = page_idx + 1
-        logger.info("  [Koharu] Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
-
-        try:
-            # 1. Detect, 2. OCR, 3. Font Analysis, 4. Inpaint
-            result_image, raw_bubbles = pipeline.process_page(img_path, page_num)
-
-            # Save the inpainted image to bg_cache for instant re-rendering
-            bg_cache_path = os.path.join(bg_cache_dir, f"page_{page_num:04d}.png")
-            result_image.save(bg_cache_path, format="PNG")
-
-            from core.translator import _get_font_cfg
-            font_cfg = _get_font_cfg(cfg, series)
-            render_regions = []
-
-            # 5. Translate & 6. Setup for Rendering
-            for b_idx, mb in enumerate(raw_bubbles):
-                if not mb.source_text.strip():
-                    continue
-
-                # Chunk deduplication
-                if chunk_meta and _is_duplicate_bubble(
-                    mb.y, mb.source_text, page_idx, chunk_meta, seen_bubbles,
-                ):
-                    logger.debug("    [Koharu] DEDUP skip: %r", mb.source_text[:40])
-                    continue
-                
-                # Setup translation
-                engine = cfg.get("translation_engine", "nllb")
-                
-                if engine != "manual":
-                    result = translator.translate_text(mb.source_text)
-                    mb.translated_text = result.translated_text
-                else:
-                    mb.translated_text = ""
-                    result = BubbleResult(
-                        source_text=mb.source_text,
-                        translated_text="",
-                        source_lang="",
-                        confidence=0.0,
-                        source="manual",
-                        approved=False,
-                        edited=False,
-                        memory_id=None
-                    )
-
-                # Record for future dedup
-                if chunk_meta:
-                    global_y = _bubble_to_global_y(mb.y, page_idx, chunk_meta)
-                    seen_bubbles.append((global_y, mb.source_text))
-
-                # Save crop
-                original_image = Image.open(img_path).convert("RGB")
-                crop_url = ""
-                try:
-                    crop = original_image.crop((mb.x, mb.y, mb.x + mb.w, mb.y + mb.h))
-                    crop_name = f"p{page_num:04d}_b{b_idx:04d}.jpg"
-                    crop.save(os.path.join(crops_dir, crop_name), format="JPEG", quality=85)
-                    crop_url = f"/session_crop/{cbz_name.replace('.cbz', '')}/{crop_name}"
-                except Exception as crop_exc:
-                    logger.debug("Crop save failed: %s", crop_exc)
-
-                # Store for review/DB
-                all_bubble_results.append((result, mb, page_num, crop_url))
-
-                from core.inpainter import BubbleRegion
-                br = BubbleRegion(
-                    x=mb.x, y=mb.y, w=mb.w, h=mb.h,
-                    source_text=mb.source_text,
-                    translated_text=mb.translated_text,
-                    font_cfg=font_cfg
-                )
-                render_regions.append(br)
-
-            # 7. Render text onto the final image
-            from core.inpainter import Inpainter
-            inpainter_instance = Inpainter(cfg=cfg)
-            out_page = os.path.join(output_tmp, Path(img_path).stem + ".png")
-            final = inpainter_instance.render_text(result_image, render_regions)
-            final.save(out_page, format="PNG", optimize=False)
-
-            if progress_callback:
-                progress_callback(page_idx + 1, total_pages)
-
-        except Exception as exc:
-            logger.error("  [Koharu] Error processing %s: %s", Path(img_path).name, exc, exc_info=True)
-            shutil.copy2(img_path, os.path.join(output_tmp, Path(img_path).name))
-            if progress_callback:
-                progress_callback(page_idx + 1, total_pages)
-
-    return all_bubble_results
-
-def _process_pages_mit(
-    images, output_tmp, crops_dir, cbz_name,
-    cfg, logger, progress_callback, total_pages,
-    chunk_meta=None,
-):
-    """Process all pages using MIT's full end-to-end pipeline."""
-    from core.mit_pipeline import MITPipeline, MITBubbleResult
-    from core.translator import BubbleResult
-
-    pipeline = MITPipeline(cfg=cfg)
-    all_bubble_results = []
-    seen_bubbles = []  # for dedup
-
-    for page_idx, img_path in enumerate(images):
-        page_num = page_idx + 1
-        logger.info("  [MIT] Page %d/%d: %s", page_num, total_pages, Path(img_path).name)
-
-        try:
-            result_image, bubbles = pipeline.translate_page(img_path)
-
-            if result_image is None:
-                out_page = os.path.join(output_tmp, Path(img_path).name)
-                shutil.copy2(img_path, out_page)
-                logger.warning("    MIT returned no result, copied original.")
-                if progress_callback:
-                    progress_callback(page_idx + 1, total_pages)
-                continue
-
-            # Save the result image
-            out_page = os.path.join(output_tmp, Path(img_path).stem + ".png")
-            result_image.save(out_page, format="PNG")
-
-            # Convert MIT bubbles → BubbleResult for session saving
-            original_image = Image.open(img_path).convert("RGB")
-            for b_idx, mb in enumerate(bubbles):
-                if not mb.source_text.strip():
-                    continue
-
-                # Chunk deduplication
-                if chunk_meta and _is_duplicate_bubble(
-                    mb.y, mb.source_text, page_idx, chunk_meta, seen_bubbles,
-                ):
-                    logger.debug("    [MIT] DEDUP skip: %r", mb.source_text[:40])
-                    continue
-
-                # Save crop from original image
-                crop_url = ""
-                try:
-                    bbox = (mb.x, mb.y, mb.x + mb.w, mb.y + mb.h)
-                    crop = original_image.crop(bbox)
-                    crop_name = f"p{page_num:04d}_b{b_idx:04d}.jpg"
-                    crop.save(os.path.join(crops_dir, crop_name),
-                              format="JPEG", quality=85)
-                    crop_url = f"/session_crop/{cbz_name.replace('.cbz', '')}/{crop_name}"
-                except Exception as crop_exc:
-                    logger.debug("Crop save failed: %s", crop_exc)
-
-                br = BubbleResult(
-                    source_text=mb.source_text,
-                    translated_text=mb.translated_text,
-                    source_lang="",
-                    confidence=90.0,
-                    source="mit_pipeline",
-                    approved=False,
-                    edited=False,
-                    memory_id=None,
-                )
-                all_bubble_results.append((br, mb, page_num, crop_url))
-
-                # Record for future dedup
-                if chunk_meta:
-                    global_y = _bubble_to_global_y(mb.y, page_idx, chunk_meta)
-                    seen_bubbles.append((global_y, mb.source_text))
-
-                logger.debug("    [MIT] Bubble: %r → %r",
-                             mb.source_text[:30],
-                             mb.translated_text[:30])
-
-        except Exception as exc:
-            logger.error("    [MIT] Page %d error: %s", page_num, exc, exc_info=True)
-            out_page = os.path.join(output_tmp, Path(img_path).name)
-            shutil.copy2(img_path, out_page)
-
-        if progress_callback:
-            progress_callback(page_idx + 1, total_pages)
-
-    pipeline.unload()
     return all_bubble_results
 
 

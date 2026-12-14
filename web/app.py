@@ -301,6 +301,46 @@ def _load_cfg() -> dict:
         return {}
 
 
+def _get_output_dir(cfg: dict = None) -> str:
+    if cfg is None:
+        cfg = _load_cfg()
+    output_dir = cfg.get("output_folder", "./output")
+    if not os.path.isabs(output_dir):
+        output_dir = os.path.join(_ROOT, output_dir)
+    return output_dir
+
+
+def _resolve_output_file(cbz_name: str, cfg: dict = None) -> str:
+    output_dir = os.path.abspath(_get_output_dir(cfg))
+    candidate = os.path.abspath(os.path.join(output_dir, cbz_name))
+    if os.path.commonpath([output_dir, candidate]) != output_dir:
+        raise ValueError("Invalid CBZ path")
+    return candidate
+
+
+def _list_output_cbzs(cfg: dict = None) -> list:
+    output_dir = _get_output_dir(cfg)
+    if not os.path.isdir(output_dir):
+        return []
+    files = []
+    for entry in os.scandir(output_dir):
+        if entry.is_file() and entry.name.lower().endswith(".cbz"):
+            stem = entry.name[:-4] if entry.name.lower().endswith(".cbz") else entry.name
+            session_path = os.path.join(SESSIONS_DIR, stem + ".json")
+            try:
+                st = entry.stat()
+                files.append({
+                    "cbz_name": entry.name,
+                    "size_bytes": st.st_size,
+                    "mtime": st.st_mtime,
+                    "has_session": os.path.exists(session_path),
+                })
+            except OSError:
+                pass
+    files.sort(key=lambda x: x["mtime"], reverse=True)
+    return files
+
+
 def _save_cfg(cfg: dict) -> None:
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
@@ -321,17 +361,16 @@ class TranslationQueue:
             ocr_engine: str = "auto",
             detection_engine: str = "ogkalu_rtdetr",
             inpaint_engine: str = "lama",
-            use_mit_pipeline: bool = False,
-            use_koharu_pipeline: bool = False,
-            mit_translator: str = "sugoi",
-            mit_target_lang: str = "ENG",
             force_retranslate: bool = False,
             chunk_height: int = 0,
             chunk_overlap: int = 0,
             ocr_super_res: bool = True,
             ocr_upscale_factor: str = "2",
             global_upscale: bool = False,
-            global_upscale_impl: str = "none") -> str:
+            global_upscale_impl: str = "none",
+            compress_output: bool = False,
+            output_format: str = "webp",
+            output_quality: int = 85) -> str:
         job_id = f"{cbz_name}_{int(time.time())}"
         job = {
             "id":          job_id,
@@ -343,10 +382,6 @@ class TranslationQueue:
             "ocr_engine":  ocr_engine,
             "detection_engine": detection_engine,
             "inpaint_engine": inpaint_engine,
-            "use_mit_pipeline": use_mit_pipeline,
-            "use_koharu_pipeline": use_koharu_pipeline,
-            "mit_translator": mit_translator,
-            "mit_target_lang": mit_target_lang,
             "force_retranslate": force_retranslate,
             "chunk_height": chunk_height,
             "chunk_overlap": chunk_overlap,
@@ -354,6 +389,10 @@ class TranslationQueue:
             "ocr_upscale_factor": ocr_upscale_factor,
             "global_upscale": global_upscale,
             "global_upscale_impl": global_upscale_impl,
+            "compress_output": compress_output,
+            "output_format": output_format,
+            "output_quality": output_quality,
+            "output_size_bytes": 0,
             "status":      "queued",
             "progress":    0,
             "total":       0,
@@ -515,20 +554,13 @@ def _run_job(job: dict):
 
     cfg["global_upscale_impl"] = job.get("global_upscale_impl", "none")
 
-    # Pipeline configs
-    use_mit = job.get("use_mit_pipeline", cfg.get("use_mit_pipeline", False))
-    cfg["use_mit_pipeline"] = use_mit
-    
-    use_koharu = job.get("use_koharu_pipeline", cfg.get("use_koharu_pipeline", False))
-    cfg["use_koharu_pipeline"] = use_koharu
-    
-    if use_mit or use_koharu:
-        # Override Pipeline translator/target_lang from job if provided
-        mit_cfg = cfg.setdefault("mit", {})
-        if job.get("mit_translator"):
-            mit_cfg["translator"] = job["mit_translator"]
-        if job.get("mit_target_lang"):
-            mit_cfg["target_lang"] = job["mit_target_lang"]
+    # Output compression
+    if "compress_output" in job:
+        cfg["compress_output"] = bool(job["compress_output"])
+    if job.get("output_format"):
+        cfg["output_format"] = job["output_format"]
+    if job.get("output_quality") is not None:
+        cfg["output_quality"] = int(job["output_quality"])
 
     cbz_path   = os.path.join(_ROOT, "input", job["cbz_name"])
     output_dir = cfg.get("output_folder", "./output")
@@ -566,7 +598,10 @@ def _run_job(job: dict):
     
     if result.get("success"):
         if current_job and current_job["status"] != "cancelled":
-            _tq.update(job["id"], status="done", progress=result.get("num_bubbles", 0))
+            out_path = result.get("output_path")
+            out_size = os.path.getsize(out_path) if out_path and os.path.exists(out_path) else 0
+            _tq.update(job["id"], status="done", progress=result.get("num_bubbles", 0), output_size_bytes=out_size)
+            _tq._broadcast({"type": "outputs_updated"})
     else:
         if current_job:
              _tq.update(job["id"], status="error", error=result.get("error", "Unknown"))
@@ -591,7 +626,9 @@ def index():
     cfg = _load_cfg()
     jobs = _tq.jobs()
     series_list = _get_series_list()
-    return render_template("index.html", jobs=jobs, series_list=series_list, cfg=cfg, SUPPORTED_LANGUAGES=SUPPORTED_LANGUAGES)
+    rerender_names = {j.get("cbz_name") for j in jobs if j.get("translation_engine") == "Rerender"}
+    output_files = [f for f in _list_output_cbzs(cfg) if f["cbz_name"] not in rerender_names]
+    return render_template("index.html", jobs=jobs, series_list=series_list, cfg=cfg, output_files=output_files, SUPPORTED_LANGUAGES=SUPPORTED_LANGUAGES)
 
 
 @app.route("/upload", methods=["POST"])
@@ -606,22 +643,6 @@ def upload():
     ocr_engine  = request.form.get("ocr_engine", "").strip() or _load_cfg().get("ocr_engine", "auto")
     detection_engine = request.form.get("detection_engine", "").strip() or _load_cfg().get("detection_engine", "ogkalu_rtdetr")
     inpaint_engine = request.form.get("inpaint_engine", "").strip() or _load_cfg().get("inpaint_engine", "lama")
-
-    # Pipeline routing
-    use_mit_str = request.form.get("use_mit_pipeline", "false").strip().lower()
-    use_mit = use_mit_str in ("true", "1", "on", "yes")
-
-    use_koharu_str = request.form.get("use_koharu_pipeline", "false").strip().lower()
-    use_koharu = use_koharu_str in ("true", "1", "on", "yes")
-    
-    mit_translator  = request.form.get("mit_translator", "").strip()
-    mit_target_lang = request.form.get("mit_target_lang", "").strip()
-
-    # Fall back to global defaults from settings if not specified
-    if not mit_translator:
-        mit_translator = _load_cfg().get("mit", {}).get("translator", "sugoi")
-    if not mit_target_lang:
-        mit_target_lang = _load_cfg().get("mit", {}).get("target_lang", "ENG")
 
     # Force re-translate flag
     force_str = request.form.get("force_retranslate", "false").strip().lower()
@@ -638,6 +659,17 @@ def upload():
     
     global_upscale_impl = request.form.get("global_upscale_mode", "none").strip().lower()
     global_upscale = global_upscale_impl != "none"
+
+    cfg_defaults = _load_cfg()
+    if "compress_output" in request.form:
+        compress_output = request.form.get("compress_output", "false").strip().lower() in ("true", "1", "on", "yes")
+    else:
+        compress_output = bool(cfg_defaults.get("compress_output", False))
+    output_format = request.form.get("output_format", "").strip().lower() or cfg_defaults.get("output_format", "webp")
+    try:
+        output_quality = int(request.form.get("output_quality", cfg_defaults.get("output_quality", 85)))
+    except (TypeError, ValueError):
+        output_quality = int(cfg_defaults.get("output_quality", 85))
 
     if not f.filename.lower().endswith(".cbz"):
         return jsonify({"error": "Only .cbz files are accepted"}), 400
@@ -664,10 +696,6 @@ def upload():
         ocr_engine=ocr_engine,
         detection_engine=detection_engine,
         inpaint_engine=inpaint_engine,
-        use_mit_pipeline=use_mit,
-        use_koharu_pipeline=use_koharu,
-        mit_translator=mit_translator,
-        mit_target_lang=mit_target_lang,
         force_retranslate=force_retranslate,
         chunk_height=chunk_height,
         chunk_overlap=chunk_overlap,
@@ -675,11 +703,13 @@ def upload():
         ocr_upscale_factor=ocr_upscale_factor,
         global_upscale=global_upscale,
         global_upscale_impl=global_upscale_impl,
+        compress_output=compress_output,
+        output_format=output_format,
+        output_quality=output_quality,
     )
-    pipeline_label = "Koharu" if use_koharu else ("MIT" if use_mit else engine)
     logger.info(
-        "Queued: %s (series=%s, src=%s, tgt=%s, pipeline=%s, det=%s, ocr=%s, inpaint=%s, force=%s, chunk=%d/%d, job=%s)",
-        f.filename, series, source_lang or "auto", target_lang, pipeline_label, detection_engine, ocr_engine, inpaint_engine, force_retranslate, chunk_height, chunk_overlap, job_id,
+        "Queued: %s (series=%s, src=%s, tgt=%s, engine=%s, det=%s, ocr=%s, inpaint=%s, force=%s, chunk=%d/%d, job=%s)",
+        f.filename, series, source_lang or "auto", target_lang, engine, detection_engine, ocr_engine, inpaint_engine, force_retranslate, chunk_height, chunk_overlap, job_id,
     )
     return jsonify({"ok": True, "job_id": job_id, "cbz_name": f.filename})
 
@@ -687,14 +717,224 @@ def upload():
 @app.route("/download/<path:cbz_name>")
 def download_output(cbz_name: str):
     """Serve a translated output CBZ for download through the tunnel."""
-    cfg = _load_cfg()
-    output_dir = cfg.get("output_folder", "./output")
-    if not os.path.isabs(output_dir):
-        output_dir = os.path.join(_ROOT, output_dir)
-    file_path = os.path.join(output_dir, cbz_name)
+    try:
+        file_path = _resolve_output_file(cbz_name)
+    except ValueError:
+        return jsonify({"error": "Invalid filename"}), 400
     if not os.path.exists(file_path):
         return jsonify({"error": f"File not found: {cbz_name}"}), 404
-    return send_file(file_path, as_attachment=True, download_name=cbz_name)
+    return send_file(file_path, as_attachment=True, download_name=os.path.basename(file_path))
+
+
+_compress_all_lock = threading.Lock()
+_compress_all_state = {
+    "running": False,
+    "status": "idle",
+    "current": 0,
+    "total": 0,
+    "current_file": "",
+    "before_bytes": 0,
+    "after_bytes": 0,
+    "results": [],
+    "error": None,
+}
+
+
+def _update_job_output_size(cbz_name: str, size_bytes: int):
+    with _tq._lock:
+        for job in _tq._jobs:
+            if job.get("cbz_name") == cbz_name:
+                job["output_size_bytes"] = size_bytes
+                _tq._broadcast({"type": "update", **job})
+
+
+@app.route("/outputs/list")
+def list_outputs():
+    """Return all output CBZ files with sizes and current global compression config."""
+    cfg = _load_cfg()
+    rerender_names = [
+        j.get("cbz_name") for j in _tq.jobs()
+        if j.get("translation_engine") == "Rerender" and j.get("cbz_name")
+    ]
+    return jsonify({
+        "ok": True,
+        "files": _list_output_cbzs(cfg),
+        "rerender_names": rerender_names,
+        "compression": {
+            "compress_output": bool(cfg.get("compress_output", False)),
+            "output_format": cfg.get("output_format", "webp"),
+            "output_quality": int(cfg.get("output_quality", 85)),
+        },
+        "compress_all": dict(_compress_all_state),
+    })
+
+
+@app.route("/settings/compression", methods=["POST"])
+@require_auth
+def save_compression_settings():
+    """Persist global compression settings quickly from the home/completed UI."""
+    data = request.get_json(silent=True) or {}
+    cfg = _load_cfg()
+    if "compress_output" in data:
+        cfg["compress_output"] = bool(data["compress_output"])
+    if "output_format" in data:
+        fmt = str(data["output_format"]).strip().lower()
+        if fmt == "jpg":
+            fmt = "jpeg"
+        if fmt in ("webp", "jpeg", "png"):
+            cfg["output_format"] = fmt
+    if "output_quality" in data:
+        try:
+            cfg["output_quality"] = max(10, min(100, int(data["output_quality"])))
+        except (TypeError, ValueError):
+            pass
+    _save_cfg(cfg)
+    return jsonify({
+        "ok": True,
+        "compress_output": bool(cfg.get("compress_output", False)),
+        "output_format": cfg.get("output_format", "webp"),
+        "output_quality": int(cfg.get("output_quality", 85)),
+    })
+
+
+@app.route("/compress/<path:cbz_name>", methods=["POST"])
+@require_auth
+def compress_single_output(cbz_name: str):
+    """Compress a single already-rendered CBZ in the output folder."""
+    from core.cbz_handler import compress_cbz_file, normalize_compression_options
+
+    try:
+        file_path = _resolve_output_file(cbz_name)
+    except ValueError:
+        return jsonify({"error": "Invalid filename"}), 400
+    if not os.path.exists(file_path):
+        return jsonify({"error": f"Output file not found: {cbz_name}"}), 404
+
+    data = request.get_json(silent=True) or {}
+    cfg = _load_cfg()
+    fmt, quality = normalize_compression_options(
+        compress_output=True,
+        output_format=data.get("output_format") or cfg.get("output_format", "webp"),
+        output_quality=data.get("output_quality") if data.get("output_quality") is not None else cfg.get("output_quality", 85),
+        preset=data.get("compression_preset"),
+    )
+    if fmt == "none":
+        return jsonify({"error": "Select a compression format (WebP, JPEG, or PNG) to compress."}), 400
+
+    try:
+        res = compress_cbz_file(file_path, output_format=fmt, quality=quality)
+        _update_job_output_size(os.path.basename(file_path), res["after_bytes"])
+        _tq._broadcast({"type": "outputs_updated"})
+        logger.info(
+            "Compressed %s (%s q=%d): %.2f MB → %.2f MB (-%.1f%%)",
+            res["cbz_name"], fmt, quality,
+            res["before_bytes"] / 1e6, res["after_bytes"] / 1e6, res["saved_pct"],
+        )
+        return jsonify({"ok": True, **res})
+    except Exception as exc:
+        logger.error("Compress failed for %s: %s", cbz_name, exc, exc_info=True)
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/compress_all", methods=["POST"])
+@require_auth
+def compress_all_outputs():
+    """Compress all CBZ files in the output folder in the background."""
+    from core.cbz_handler import compress_cbz_file, normalize_compression_options
+
+    with _compress_all_lock:
+        if _compress_all_state["running"]:
+            return jsonify({"error": "Batch compression is already running."}), 409
+
+        data = request.get_json(silent=True) or {}
+        cfg = _load_cfg()
+        fmt, quality = normalize_compression_options(
+            compress_output=True,
+            output_format=data.get("output_format") or cfg.get("output_format", "webp"),
+            output_quality=data.get("output_quality") if data.get("output_quality") is not None else cfg.get("output_quality", 85),
+            preset=data.get("compression_preset"),
+        )
+        if fmt == "none":
+            return jsonify({"error": "Select a compression format (WebP, JPEG, or PNG) to compress."}), 400
+
+        if data.get("save_as_default"):
+            cfg["compress_output"] = True
+            cfg["output_format"] = fmt
+            cfg["output_quality"] = quality
+            _save_cfg(cfg)
+
+        output_files = _list_output_cbzs(cfg)
+        if not output_files:
+            return jsonify({"error": "No CBZ files found in output folder."}), 404
+
+        _compress_all_state.update({
+            "running": True,
+            "status": "processing",
+            "current": 0,
+            "total": len(output_files),
+            "current_file": output_files[0]["cbz_name"],
+            "before_bytes": 0,
+            "after_bytes": 0,
+            "results": [],
+            "error": None,
+        })
+
+    output_dir = _get_output_dir(cfg)
+
+    def _worker():
+        total_before = 0
+        total_after = 0
+        results = []
+        try:
+            for idx, item in enumerate(output_files, 1):
+                fname = item["cbz_name"]
+                fpath = os.path.join(output_dir, fname)
+                with _compress_all_lock:
+                    _compress_all_state["current"] = idx - 1
+                    _compress_all_state["current_file"] = fname
+                _tq._broadcast({"type": "compress_all", **dict(_compress_all_state)})
+
+                if not os.path.exists(fpath):
+                    continue
+                res = compress_cbz_file(fpath, output_format=fmt, quality=quality)
+                total_before += res["before_bytes"]
+                total_after += res["after_bytes"]
+                results.append(res)
+                _update_job_output_size(fname, res["after_bytes"])
+
+                with _compress_all_lock:
+                    _compress_all_state["current"] = idx
+                    _compress_all_state["before_bytes"] = total_before
+                    _compress_all_state["after_bytes"] = total_after
+                    _compress_all_state["results"] = list(results)
+                _tq._broadcast({"type": "compress_all", **dict(_compress_all_state)})
+
+            with _compress_all_lock:
+                _compress_all_state["running"] = False
+                _compress_all_state["status"] = "done"
+                _compress_all_state["current_file"] = ""
+            _tq._broadcast({"type": "compress_all", **dict(_compress_all_state)})
+            _tq._broadcast({"type": "outputs_updated"})
+            logger.info(
+                "Compress All complete (%d files, %s q=%d): %.2f MB → %.2f MB",
+                len(results), fmt, quality, total_before / 1e6, total_after / 1e6,
+            )
+        except Exception as exc:
+            logger.error("Compress All error: %s", exc, exc_info=True)
+            with _compress_all_lock:
+                _compress_all_state["running"] = False
+                _compress_all_state["status"] = "error"
+                _compress_all_state["error"] = str(exc)
+            _tq._broadcast({"type": "compress_all", **dict(_compress_all_state)})
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return jsonify({"ok": True, "total": len(output_files), "format": fmt, "quality": quality})
+
+
+@app.route("/compress_all/status")
+def compress_all_status():
+    with _compress_all_lock:
+        return jsonify({"ok": True, **dict(_compress_all_state)})
 
 
 @app.route("/delete_output/<cbz_name>", methods=["POST"])
@@ -734,6 +974,7 @@ def delete_output(cbz_name: str):
 
     # 5. Remove from queue
     _tq.remove(cbz_name)
+    _tq._broadcast({"type": "outputs_updated"})
 
     logger.info("Deleted output for %s: %s", cbz_name, deleted or "nothing found")
     return jsonify({"ok": True, "deleted": deleted, "cbz_name": cbz_name})
@@ -771,7 +1012,7 @@ def progress_stream():
 def review(cbz_name: str):
     session_path = os.path.join(SESSIONS_DIR, cbz_name.replace(".cbz", "") + ".json")
     if not os.path.exists(session_path):
-        return render_template("review.html", cbz_name=cbz_name, bubbles=[], error="No session data found. Process the file first.")
+        return render_template("review.html", cbz_name=cbz_name, bubbles=[], cfg=_load_cfg(), error="No session data found. Process the file first.")
     with open(session_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     cfg = _load_cfg()
@@ -785,6 +1026,7 @@ def review(cbz_name: str):
         bubbles=bubbles,
         series=data.get("series", "Unknown"),
         threshold=threshold,
+        cfg=cfg,
         error=None,
     )
 
@@ -1071,6 +1313,12 @@ def rerender_cbz(cbz_name: str):
     if not os.path.exists(session_path):
         return jsonify({"error": "No session data found. Process the file first."}), 404
 
+    payload = request.get_json(silent=True) or {}
+    compression_preset = payload.get("compression_preset") or request.form.get("compression_preset")
+    req_compress_output = payload.get("compress_output")
+    req_output_format = payload.get("output_format")
+    req_output_quality = payload.get("output_quality")
+
     # Create a new job in the SSE queue for tracking
     with open(session_path, "r", encoding="utf-8") as f:
         session_data = json.load(f)
@@ -1092,7 +1340,7 @@ def rerender_cbz(cbz_name: str):
         try:
             _wait_for_heavy_init(jid)
             from core.inpainter import Inpainter, BubbleRegion
-            from core.cbz_handler import extract_cbz, repack_cbz
+            from core.cbz_handler import extract_cbz, normalize_compression_options, repack_cbz
 
             with open(session_path, "r", encoding="utf-8") as f:
                 session = json.load(f)
@@ -1374,11 +1622,22 @@ def rerender_cbz(cbz_name: str):
             # Remove old output if exists
             if os.path.exists(output_cbz):
                 os.remove(output_cbz)
-            _tq.update(jid, progress_text="Repacking CBZ...")
-            repack_cbz(output_tmp, output_cbz)
+            compress_fmt, compress_q = normalize_compression_options(
+                compress_output=bool(cfg.get("compress_output", False)) if req_compress_output is None else bool(req_compress_output),
+                output_format=req_output_format or cfg.get("output_format", "webp"),
+                output_quality=req_output_quality if req_output_quality is not None else cfg.get("output_quality", 85),
+                preset=compression_preset,
+            )
+            if compress_fmt != "none":
+                _tq.update(jid, progress_text=f"Compressing ({compress_fmt.upper()}) & Repacking CBZ...")
+            else:
+                _tq.update(jid, progress_text="Repacking CBZ...")
+            repack_cbz(output_tmp, output_cbz, compress_format=compress_fmt, compress_quality=compress_q)
 
-            _tq.update(jid, status="done")
-            logger.info("Re-render complete: %s", output_cbz)
+            out_size = os.path.getsize(output_cbz) if os.path.exists(output_cbz) else 0
+            _tq.update(jid, status="done", output_size_bytes=out_size)
+            _tq._broadcast({"type": "outputs_updated"})
+            logger.info("Re-render complete: %s (%.2f MB)", output_cbz, out_size / 1e6)
         except Exception as exc:
             _tq.update(jid, status="error", error=str(exc))
             logger.error("Re-render error: %s", exc, exc_info=True)
@@ -1441,8 +1700,14 @@ def settings_save():
     cfg["default_font"]["size"]   = request.form.get("font_size", "auto").strip() or "auto"
 
     # Advanced Detection
-    cfg["detection_confidence"] = float(request.form.get("detection_confidence", 0.20))
-    cfg["sfx_strictness"] = float(request.form.get("sfx_strictness", 0.55))
+    try:
+        cfg["detection_confidence"] = max(0.05, min(0.90, float(request.form.get("detection_confidence", 0.25))))
+    except (TypeError, ValueError):
+        cfg["detection_confidence"] = 0.25
+    try:
+        cfg["sfx_strictness"] = max(0.0, min(0.95, float(request.form.get("sfx_strictness", 0.55))))
+    except (TypeError, ValueError):
+        cfg["sfx_strictness"] = 0.55
     cfg["enable_gap_filling"] = request.form.get("enable_gap_filling") == "on"
     cfg["enable_nuisance_filter"] = request.form.get("enable_nuisance_filter") == "on"
     
@@ -1463,6 +1728,17 @@ def settings_save():
         cfg["chunk_overlap"] = int(request.form.get("chunk_overlap", 250))
     except ValueError:
         pass
+
+    # Output Compression Defaults
+    cfg["compress_output"] = request.form.get("compress_output") == "on"
+    fmt_val = request.form.get("output_format", "webp").strip().lower()
+    cfg["output_format"] = fmt_val if fmt_val in ("webp", "jpeg", "png") else "webp"
+    try:
+        q_val = int(request.form.get("output_quality", 85))
+        cfg["output_quality"] = max(10, min(100, q_val))
+    except ValueError:
+        cfg["output_quality"] = 85
+
     # Translation engine
     cfg["translation_engine"] = request.form.get("translation_engine", "nllb").strip() or "nllb"
     # Tunnel URL (configurable from settings page)
@@ -1493,26 +1769,6 @@ def settings_save():
     ollama_url = request.form.get("ollama_url", "").strip()
     if ollama_url:
         cfg["ollama_url"] = ollama_url
-
-    # ── MIT Full Pipeline settings ─────────────────────────────────────────
-    mit_toggle = request.form.get("use_mit_pipeline", "off").strip().lower()
-    cfg["use_mit_pipeline"] = mit_toggle in ("on", "true", "1", "yes")
-    koharu_toggle = request.form.get("use_koharu_pipeline", "off").strip().lower()
-    cfg["use_koharu_pipeline"] = koharu_toggle in ("on", "true", "1", "yes")
-    mit = cfg.setdefault("mit", {})
-    mit["translator"]  = request.form.get("mit_translator", "sugoi").strip() or "sugoi"
-    mit["target_lang"] = request.form.get("mit_target_lang", "ENG").strip() or "ENG"
-    mit["inpainter"]   = request.form.get("mit_inpainter", "default").strip() or "default"
-    mit["detector"]    = request.form.get("mit_detector", "default").strip() or "default"
-    mit["ocr"]         = request.form.get("mit_ocr", "48px").strip() or "48px"
-    mit["renderer"]    = request.form.get("mit_renderer", "default").strip() or "default"
-
-    # MIT API keys (only overwrite if non-empty)
-    mit_keys = cfg.setdefault("mit_api_keys", {})
-    for key_name in ("openai_api_key", "gemini_api_key", "groq_api_key", "deepl_api_key_mit"):
-        val = request.form.get(key_name, "").strip()
-        if val:
-            mit_keys[key_name] = val
 
     _save_cfg(cfg)
     return redirect(url_for("settings_page"))

@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CBZ Translator</title>
   <meta name="description"
-    content="Local CBZ manga/manhwa/manhua translator — upload, translate, and review your comics offline.">
+    content="Local CBZ manga/manhwa/manhua translator — upload, translate, compress, and review your comics offline.">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 
@@ -14,26 +14,30 @@
   <div class="layout">
     {% include '_nav.html' %}
     <main class="main-content">
-      <div class="page-header">
-        <h2>📖 Upload &amp; Translate</h2>
-        <p>Drop CBZ files below to queue them for translation.</p>
+      <div class="page-header flex-between" style="flex-wrap:wrap; gap:12px;">
+        <div>
+          <h2>📖 Upload &amp; Translate</h2>
+          <p>Configure engines, drop CBZ chapters below, and review or compress finished comics.</p>
+        </div>
+        <a href="/settings" class="btn btn-outline btn-sm">⚙️ Global Defaults</a>
       </div>
 
-      <!-- Upload card -->
+      <!-- Upload & Configuration Card -->
       <div class="card mb-16">
-        <div class="card-title">Add Files</div>
+        <div class="card-title">✨ Translation Setup</div>
+
         <div class="form-group">
           <label for="series-input">Series Name</label>
-          <input type="text" id="series-input" placeholder="e.g. Solo Leveling" list="series-list">
+          <input type="text" id="series-input" placeholder="e.g. Solo Leveling (used for translation memory &amp; fonts)" list="series-list">
           <datalist id="series-list">
             {% for s in series_list %}
             <option value="{{ s }}">
-              {% endfor %}
+            {% endfor %}
           </datalist>
         </div>
 
-        <!-- Modular Engine Selection -->
-        <div id="standard-pipeline-opts" class="form-row">
+        <!-- Modular Engine Selection Grid -->
+        <div id="standard-pipeline-opts" class="pipeline-grid">
           <div class="form-group">
             <label for="ocr-engine-select">OCR Engine</label>
             <select id="ocr-engine-select">
@@ -44,9 +48,9 @@
               <option value="manga_ocr_ar" {% if cfg.get('ocr_engine')=='manga_ocr_ar' %}selected{% endif %}>🔬 Manga-OCR AR (JPN - Experimental)</option>
               <option value="pororo" {% if cfg.get('ocr_engine')=='pororo' %}selected{% endif %}>🇰🇷 Pororo (KOR - Manhwa)</option>
               <option value="paddle" {% if cfg.get('ocr_engine')=='paddle' %}selected{% endif %}>🇨🇳 PaddleOCR 2.8.1 (Fast GPU)</option>
-              <option value="ppocr_v5" {% if cfg.get('ocr_engine')=='ppocr_v5' %}selected{% endif %}>⚡ PP-OCRv5 (PyTorch GPU — Best Latin/Spanish)</option>
-              <option value="hybrid_qwen3_vl" {% if cfg.get('ocr_engine')=='hybrid_qwen3_vl' %}selected{% endif %}>⚡ Hybrid (PP-OCRv5 + Qwen3-VL-2B 4-bit)</option>
-              <option value="qwen3_vl" {% if cfg.get('ocr_engine')=='qwen3_vl' or cfg.get('ocr_engine')=='qwen25_vl' %}selected{% endif %}>🧠 Qwen3-VL-2B (4-bit Quantized VLM)</option>
+              <option value="ppocr_v5" {% if cfg.get('ocr_engine')=='ppocr_v5' %}selected{% endif %}>⚡ PP-OCRv5 (PyTorch GPU — Latin/ES)</option>
+              <option value="hybrid_qwen3_vl" {% if cfg.get('ocr_engine')=='hybrid_qwen3_vl' %}selected{% endif %}>⚡ Hybrid (PP-OCRv5 + Qwen3-VL-2B)</option>
+              <option value="qwen3_vl" {% if cfg.get('ocr_engine')=='qwen3_vl' or cfg.get('ocr_engine')=='qwen25_vl' %}selected{% endif %}>🧠 Qwen3-VL-2B (4-bit VLM)</option>
               <option value="easyocr" {% if cfg.get('ocr_engine')=='easyocr' %}selected{% endif %}>🌐 EasyOCR (Multilingual)</option>
               <option value="none" {% if cfg.get('ocr_engine')=='none' %}selected{% endif %}>❌ None (Skip OCR)</option>
             </select>
@@ -54,47 +58,35 @@
           <div class="form-group">
             <label for="detection-engine-select">Detection Engine</label>
             <select id="detection-engine-select">
-              <option value="ogkalu_rtdetr" {% if cfg.get('detection_engine', 'ogkalu_rtdetr')=='ogkalu_rtdetr' %}selected{% endif %}>⚡ Ogkalu RT-DETR v2 (Default - Fast Comic Text &amp; Bubble)</option>
-              <option value="ogkalu_stable_dual" {% if cfg.get('detection_engine')=='ogkalu_stable_dual' %}selected{% endif %}>🥇 Ogkalu Stable (YOLOv8 Dual - Text + Bubble)</option>
-              <option value="koharu_layout" {% if cfg.get('detection_engine')=='koharu_layout' %}selected{% endif %}>🗾 Koharu Layout HighRes (Best JPN Manga - RF-DETR 2XL)</option>
-              <option value="ogkalu_combine" {% if cfg.get('detection_engine')=='ogkalu_combine' %}selected{% endif %}>🧩 Ogkalu Combined (CTD Text + Bubble)</option>
+              <option value="ogkalu_rtdetr" {% if cfg.get('detection_engine', 'ogkalu_rtdetr')=='ogkalu_rtdetr' %}selected{% endif %}>⚡ Ogkalu RT-DETR v2 (Default)</option>
+              <option value="ogkalu_stable_dual" {% if cfg.get('detection_engine')=='ogkalu_stable_dual' %}selected{% endif %}>🥇 Ogkalu Stable (YOLOv8 Dual)</option>
+              <option value="koharu_layout" {% if cfg.get('detection_engine')=='koharu_layout' %}selected{% endif %}>🗾 Koharu Layout HighRes (RF-DETR)</option>
+              <option value="ogkalu_combine" {% if cfg.get('detection_engine')=='ogkalu_combine' %}selected{% endif %}>🧩 Ogkalu Combined (CTD)</option>
             </select>
           </div>
           <div class="form-group">
             <label for="inpaint-engine-select">Inpainting Engine</label>
             <select id="inpaint-engine-select" name="inpaint_engine">
               <option value="lama" {% if cfg.get('inpaint_engine', 'lama' )=='lama' %}selected{% endif %}>MIT Default (AOT)</option>
-              <option value="aot" {% if cfg.get('inpaint_engine')=='aot' %}selected{% endif %}>🎨 Ogkalu AOT (High Detail / Koharu)</option>
+              <option value="aot" {% if cfg.get('inpaint_engine')=='aot' %}selected{% endif %}>🎨 Ogkalu AOT (High Detail)</option>
               <option value="panelcleaner" {% if cfg.get('inpaint_engine')=='panelcleaner' %}selected{% endif %}>🧹 PanelCleaner (High Quality)</option>
-              <option value="ogkalu" {% if cfg.get('inpaint_engine')=='ogkalu' %}selected{% endif %}>🪄 Ogkalu Inpainting (Dynamic LaMa)</option>
-              <option value="solid" {% if cfg.get('inpaint_engine')=='solid' %}selected{% endif %}>⚪ Solid Fill (Clear White Bubbles)</option>
+              <option value="ogkalu" {% if cfg.get('inpaint_engine')=='ogkalu' %}selected{% endif %}>🪄 Ogkalu LaMa</option>
+              <option value="solid" {% if cfg.get('inpaint_engine')=='solid' %}selected{% endif %}>⚪ Solid Fill (White Bubbles)</option>
               <option value="none" {% if cfg.get('inpaint_engine')=='none' %}selected{% endif %}>❌ None (Keep Original)</option>
             </select>
           </div>
           <div class="form-group">
             <label for="engine-select">Translation Engine</label>
             <select id="engine-select">
-              <option value="manual" {% if cfg.get('translation_engine')=='manual' %}selected{% endif %}>✍️ Manual (Skip
-                Translation)</option>
-              <option value="nllb" {% if cfg.get('translation_engine','nllb')=='nllb' %}selected{% endif %}>NLLB-200
-                (Local Model)</option>
-              <option value="deepl" {% if cfg.get('translation_engine')=='deepl' %}selected{% endif %}>DeepL API
-              </option>
-              <option value="google" {% if cfg.get('translation_engine')=='google' %}selected{% endif %}>🤖 Gemini
-                (Google AI Studio)</option>
-              <option value="baidu" {% if cfg.get('translation_engine')=='baidu' %}selected{% endif %}>🀄 Baidu
-                Translate API</option>
-              <option value="sarvam" {% if cfg.get('translation_engine')=='sarvam' %}selected{% endif %}>🇮🇳 Sarvam AI
-                (Indian Languages)</option>
-              <option value="papago" {% if cfg.get('translation_engine')=='papago' %}selected{% endif %}>🅿️ Papago
-                (Naver — No API Key)</option>
-              <option value="ollama" {% if cfg.get('translation_engine')=='ollama' %}selected{% endif %}>🦙 Ollama ({{
-                cfg.get('ollama_model', 'llama3') }})</option>
-              <option value="groq_llama" {% if cfg.get('translation_engine')=='groq_llama' %}selected{% endif %}>⚡ Groq (Llama 3.3 70B — Batched)</option>
-              <option value="koharu" {% if cfg.get('translation_engine')=='koharu' or cfg.get('use_koharu_pipeline')
-                %}selected{% endif %}>🌸 Koharu Pipeline (End-to-End)</option>
-              <option value="mit" {% if cfg.get('translation_engine')=='mit' or cfg.get('use_mit_pipeline') %}selected{%
-                endif %}>🧪 MIT Pipeline (End-to-End)</option>
+              <option value="manual" {% if cfg.get('translation_engine')=='manual' %}selected{% endif %}>✍️ Manual (Skip Translation)</option>
+              <option value="nllb" {% if cfg.get('translation_engine','nllb')=='nllb' %}selected{% endif %}>NLLB-200 (Local Model)</option>
+              <option value="deepl" {% if cfg.get('translation_engine')=='deepl' %}selected{% endif %}>DeepL API</option>
+              <option value="google" {% if cfg.get('translation_engine')=='google' %}selected{% endif %}>🤖 Gemini (Google AI Studio)</option>
+              <option value="baidu" {% if cfg.get('translation_engine')=='baidu' %}selected{% endif %}>🀄 Baidu Translate API</option>
+              <option value="sarvam" {% if cfg.get('translation_engine')=='sarvam' %}selected{% endif %}>🇮🇳 Sarvam AI</option>
+              <option value="papago" {% if cfg.get('translation_engine')=='papago' %}selected{% endif %}>🅿️ Papago (Naver)</option>
+              <option value="ollama" {% if cfg.get('translation_engine')=='ollama' %}selected{% endif %}>🦙 Ollama ({{ cfg.get('ollama_model', 'llama3') }})</option>
+              <option value="groq_llama" {% if cfg.get('translation_engine')=='groq_llama' %}selected{% endif %}>⚡ Groq (Llama 3.3 70B)</option>
             </select>
           </div>
           <div class="form-group">
@@ -117,149 +109,125 @@
           </div>
         </div>
 
-        <!-- MIT pipeline options (shown when MIT is ON) -->
-        {% set mit = cfg.get('mit', {}) %}
-        <div id="mit-pipeline-opts" class="form-row" style="display:none">
-          <div class="form-group">
-            <label for="mit-translator-select">Pipeline Translator</label>
-            <select id="mit-translator-select">
-              <optgroup label="Offline (local GPU)">
-                <option value="sugoi" {% if mit.get('translator','sugoi')=='sugoi' %}selected{% endif %}>Sugoi (JPN→ENG)
-                </option>
-                <option value="nllb" {% if mit.get('translator')=='nllb' %}selected{% endif %}>NLLB</option>
-                <option value="nllb_big" {% if mit.get('translator')=='nllb_big' %}selected{% endif %}>NLLB Big</option>
-                <option value="m2m100" {% if mit.get('translator')=='m2m100' %}selected{% endif %}>M2M-100</option>
-                <option value="mbart50" {% if mit.get('translator')=='mbart50' %}selected{% endif %}>mBART-50</option>
-              </optgroup>
-              <optgroup label="Cloud (needs API key)">
-                <option value="chatgpt" {% if mit.get('translator')=='chatgpt' %}selected{% endif %}>ChatGPT / OpenAI
-                </option>
-                <option value="gemini" {% if mit.get('translator')=='gemini' %}selected{% endif %}>Gemini</option>
-                <option value="deepl" {% if mit.get('translator')=='deepl' %}selected{% endif %}>DeepL</option>
-                <option value="deepseek" {% if mit.get('translator')=='deepseek' %}selected{% endif %}>DeepSeek</option>
-                <option value="groq" {% if mit.get('translator')=='groq' %}selected{% endif %}>Groq</option>
-                <option value="sakura" {% if mit.get('translator')=='sakura' %}selected{% endif %}>Sakura</option>
-              </optgroup>
-              <optgroup label="Special">
-                <option value="none" {% if mit.get('translator')=='none' %}selected{% endif %}>None (inpaint only)
-                </option>
-                <option value="original" {% if mit.get('translator')=='original' %}selected{% endif %}>Original (keep
-                  text)</option>
-              </optgroup>
-            </select>
+        <!-- Processing & Output Options Grid -->
+        <div class="options-grid">
+          <!-- Panel 1: Output Compression -->
+          <div class="option-panel" style="border-left: 3px solid var(--accent-green);">
+            <div class="form-group">
+              <div class="toggle-row">
+                <label class="toggle-switch" style="width:40px;height:22px">
+                  <input type="checkbox" id="compress-output-toggle" {% if cfg.get('compress_output', False) %}checked{% endif %}>
+                  <span class="toggle-slider" style="--slider-size:16px"></span>
+                </label>
+                <span class="toggle-label">
+                  <strong>🗜️ Compress Output CBZ</strong>
+                  <small class="text-muted d-block mt-4">
+                    Shrinks output &amp; re-rendered CBZ sizes by ~80–90% using WebP or JPEG
+                  </small>
+                </span>
+              </div>
+            </div>
+            <div id="compress-options" class="form-row" style="{% if not cfg.get('compress_output', False) %}display:none;{% endif %}">
+              <div class="form-group">
+                <label for="output-format-select">Format</label>
+                <select id="output-format-select">
+                  <option value="webp" {% if cfg.get('output_format', 'webp')=='webp' %}selected{% endif %}>WebP (Recommended)</option>
+                  <option value="jpeg" {% if cfg.get('output_format') in ('jpeg', 'jpg') %}selected{% endif %}>JPEG (Compatible)</option>
+                  <option value="png" {% if cfg.get('output_format')=='png' %}selected{% endif %}>PNG (Lossless)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="output-quality-select">Quality</label>
+                {% set _oq = cfg.get('output_quality', 85)|int %}
+                <select id="output-quality-select">
+                  <option value="92" {% if _oq == 92 %}selected{% endif %}>92% (High)</option>
+                  <option value="85" {% if _oq == 85 or _oq not in (92, 75, 65) %}selected{% endif %}>85% (Balanced)</option>
+                  <option value="75" {% if _oq == 75 %}selected{% endif %}>75% (Compact)</option>
+                  <option value="65" {% if _oq == 65 %}selected{% endif %}>65% (Smallest)</option>
+                </select>
+              </div>
+            </div>
           </div>
-          <div class="form-group">
-            <label for="mit-target-lang-select">Pipeline Target Lang</label>
-            <select id="mit-target-lang-select">
-              <option value="ENG" {% if mit.get('target_lang','ENG')=='ENG' %}selected{% endif %}>English</option>
-              <option value="JPN" {% if mit.get('target_lang')=='JPN' %}selected{% endif %}>Japanese</option>
-              <option value="CHS" {% if mit.get('target_lang')=='CHS' %}selected{% endif %}>Chinese (Simplified)
-              </option>
-              <option value="CHT" {% if mit.get('target_lang')=='CHT' %}selected{% endif %}>Chinese (Traditional)
-              </option>
-              <option value="KOR" {% if mit.get('target_lang')=='KOR' %}selected{% endif %}>Korean</option>
-              <option value="FRA" {% if mit.get('target_lang')=='FRA' %}selected{% endif %}>French</option>
-              <option value="DEU" {% if mit.get('target_lang')=='DEU' %}selected{% endif %}>German</option>
-              <option value="ESP" {% if mit.get('target_lang')=='ESP' %}selected{% endif %}>Spanish</option>
-              <option value="RUS" {% if mit.get('target_lang')=='RUS' %}selected{% endif %}>Russian</option>
-              <option value="PTB" {% if mit.get('target_lang')=='PTB' %}selected{% endif %}>Portuguese</option>
-              <option value="ITA" {% if mit.get('target_lang')=='ITA' %}selected{% endif %}>Italian</option>
-              <option value="ARA" {% if mit.get('target_lang')=='ARA' %}selected{% endif %}>Arabic</option>
-              <option value="THA" {% if mit.get('target_lang')=='THA' %}selected{% endif %}>Thai</option>
-              <option value="VIN" {% if mit.get('target_lang')=='VIN' %}selected{% endif %}>Vietnamese</option>
-            </select>
-          </div>
-        </div>
 
-        <!-- Force re-translate option -->
-        <div class="form-group" style="margin-bottom:12px">
-          <div class="toggle-row">
-            <label class="toggle-switch" style="width:40px;height:22px">
-              <input type="checkbox" id="force-retranslate-toggle">
-              <span class="toggle-slider" style="--slider-size:16px"></span>
-            </label>
-            <span class="toggle-label" style="font-size:0.84rem">
-              <strong>Force Re-translate</strong>
-              <small class="text-muted" style="display:block;margin-top:1px">
-                Overwrite existing output instead of skipping already-translated files
-              </small>
-            </span>
+          <!-- Panel 2: Manhwa Chunking -->
+          <div class="option-panel">
+            <div class="form-group">
+              <div class="toggle-row">
+                <label class="toggle-switch" style="width:40px;height:22px">
+                  <input type="checkbox" id="chunk-enable-toggle">
+                  <span class="toggle-slider" style="--slider-size:16px"></span>
+                </label>
+                <span class="toggle-label">
+                  <strong>📐 Manhwa Chunking</strong>
+                  <small class="text-muted d-block mt-4">
+                    Stitch pages vertically &amp; slice into overlapping chunks for boundary bubbles
+                  </small>
+                </span>
+              </div>
+            </div>
+            <div id="chunk-options" class="form-row" style="display:none;">
+              <div class="form-group">
+                <label for="chunk-height-input">Chunk Height (px)</label>
+                <input type="number" id="chunk-height-input" value="{{ cfg.get('chunk_height', 2500) }}" min="1000" step="500" placeholder="2500">
+              </div>
+              <div class="form-group">
+                <label for="chunk-overlap-input">Overlap (px)</label>
+                <input type="number" id="chunk-overlap-input" value="{{ cfg.get('chunk_overlap', 250) }}" min="0" step="100" placeholder="250">
+              </div>
+            </div>
           </div>
-        </div>
 
-        <!-- Manhwa Chunking Options -->
-        <div class="form-group" style="margin-bottom:12px">
-          <div class="toggle-row">
-            <label class="toggle-switch" style="width:40px;height:22px">
-              <input type="checkbox" id="chunk-enable-toggle">
-              <span class="toggle-slider" style="--slider-size:16px"></span>
-            </label>
-            <span class="toggle-label" style="font-size:0.84rem">
-              <strong>Manhwa Chunking</strong>
-              <small class="text-muted" style="display:block;margin-top:1px">
-                Stitch pages vertically &amp; slice into overlapping chunks for better bubble detection at page boundaries
-              </small>
-            </span>
+          <!-- Panel 3: OCR Super-Res & Global Upscale -->
+          <div class="option-panel">
+            <div class="form-group">
+              <div class="toggle-row">
+                <label class="toggle-switch" style="width:40px;height:22px">
+                  <input type="checkbox" id="ocr-super-res-toggle" {% if cfg.get('ocr_super_res', True) %}checked{% endif %}>
+                  <span class="toggle-slider" style="--slider-size:16px"></span>
+                </label>
+                <span class="toggle-label">
+                  <strong>🔍 Super-Resolution OCR</strong>
+                  <small class="text-muted d-block mt-4">
+                    Upscale &amp; sharpen bubbles before OCR for blurry or low-res scans
+                  </small>
+                </span>
+              </div>
+            </div>
+            <div id="ocr-upscale-options" class="form-row">
+              <div class="form-group">
+                <label for="ocr-upscale-factor-select">Bubble Upscale</label>
+                <select id="ocr-upscale-factor-select">
+                  <option value="1.5" {% if cfg.get('ocr_upscale_factor')|string == '1.5' %}selected{% endif %}>1.5x (Fast)</option>
+                  <option value="2" {% if cfg.get('ocr_upscale_factor')|string == '2' or cfg.get('ocr_upscale_factor')|string == '2.0' or not cfg.get('ocr_upscale_factor') %}selected{% endif %}>2x (Balanced)</option>
+                  <option value="3" {% if cfg.get('ocr_upscale_factor')|string == '3' or cfg.get('ocr_upscale_factor')|string == '3.0' %}selected{% endif %}>3x (Best Quality)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="global-upscale-mode">Global 2x Page Upscale</label>
+                <select name="global_upscale_mode" id="global-upscale-mode">
+                  <option value="none" {% if cfg.get('global_upscale_impl', 'none') == 'none' %}selected{% endif %}>None (Disabled)</option>
+                  <option value="lanczos" {% if cfg.get('global_upscale_impl') == 'lanczos' %}selected{% endif %}>Fast 2x (Lanczos)</option>
+                  <option value="waifu2x" {% if cfg.get('global_upscale_impl') == 'waifu2x' %}selected{% endif %}>Waifu2x (AI)</option>
+                </select>
+              </div>
+            </div>
           </div>
-        </div>
-        <div id="chunk-options" class="form-row" style="display:none; margin-bottom:12px;">
-          <div class="form-group">
-            <label for="chunk-height-input">Chunk Height (px)</label>
-            <input type="number" id="chunk-height-input" value="{{ cfg.get('chunk_height', 2500) }}" min="1000" step="500"
-                   placeholder="e.g. 2500">
-            <small class="text-muted" style="margin-top:4px;display:block">
-              Height of each output chunk. Recommended: 2000–3000px.
-            </small>
-          </div>
-          <div class="form-group">
-            <label for="chunk-overlap-input">Overlap (px)</label>
-            <input type="number" id="chunk-overlap-input" value="{{ cfg.get('chunk_overlap', 250) }}" min="0" step="100"
-                   placeholder="e.g. 250">
-            <small class="text-muted" style="margin-top:4px;display:block">
-              Pixels shared between consecutive chunks. Ensures bubbles at boundaries are fully captured.
-            </small>
-          </div>
-        </div>
 
-        <!-- Super-Resolution Toggle -->
-        <div class="form-group" style="margin-bottom:12px">
-          <div class="toggle-row">
-            <label class="toggle-switch" style="width:40px;height:22px">
-              <input type="checkbox" id="ocr-super-res-toggle" {% if cfg.get('ocr_super_res', True) %}checked{% endif %}>
-              <span class="toggle-slider" style="--slider-size:16px"></span>
-            </label>
-            <span class="toggle-label" style="font-size:0.84rem">
-              <strong>Super-Resolution OCR</strong>
-              <small class="text-muted" style="display:block;margin-top:1px">
-                Upscale and sharpen bubbles before OCR (Improves low-quality images)
-              </small>
-            </span>
-          </div>
-        </div>
-
-        <div id="ocr-upscale-options" class="form-row" style="margin-bottom:12px;">
-          <div class="form-group">
-            <label for="ocr-upscale-factor-select">Upscale Factor</label>
-            <select id="ocr-upscale-factor-select">
-              <option value="1.5" {% if cfg.get('ocr_upscale_factor')|string == '1.5' %}selected{% endif %}>1.5x (Fast)</option>
-              <option value="2" {% if cfg.get('ocr_upscale_factor')|string == '2' or cfg.get('ocr_upscale_factor')|string == '2.0' or not cfg.get('ocr_upscale_factor') %}selected{% endif %}>2x (Balanced)</option>
-              <option value="3" {% if cfg.get('ocr_upscale_factor')|string == '3' or cfg.get('ocr_upscale_factor')|string == '3.0' %}selected{% endif %}>3x (Best Quality)</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="form-row" style="margin-bottom:12px;">
-          <div class="form-group dropdown-container">
-            <label for="global-upscale-mode" style="font-weight:600;font-size:0.84rem;margin-bottom:4px;display:block;">
-              Global 2x Page Upscale
-              <small class="text-muted" style="display:block;font-weight:400;margin-top:1px;">Doubles entire page resolution before processing</small>
-            </label>
-            <div class="custom-select-wrapper" style="width: 100%;">
-              <select name="global_upscale_mode" id="global-upscale-mode" style="width: 100%; box-sizing: border-box;">
-                <option value="none" {% if cfg.get('global_upscale_impl', 'none') == 'none' %}selected{% endif %}>None (Disabled)</option>
-                <option value="lanczos" {% if cfg.get('global_upscale_impl') == 'lanczos' %}selected{% endif %}>Fast 2x (Lanczos Algorithm)</option>
-                <option value="waifu2x" {% if cfg.get('global_upscale_impl') == 'waifu2x' %}selected{% endif %}>Waifu2x (AI Enhancement)</option>
-              </select>
+          <!-- Panel 4: Force Re-translate -->
+          <div class="option-panel">
+            <div class="form-group">
+              <div class="toggle-row">
+                <label class="toggle-switch" style="width:40px;height:22px">
+                  <input type="checkbox" id="force-retranslate-toggle">
+                  <span class="toggle-slider" style="--slider-size:16px"></span>
+                </label>
+                <span class="toggle-label">
+                  <strong>♻️ Force Re-translate</strong>
+                  <small class="text-muted d-block mt-4">
+                    Overwrite existing translated output instead of skipping completed CBZs
+                  </small>
+                </span>
+              </div>
             </div>
           </div>
         </div>
@@ -267,35 +235,40 @@
         <div id="drop-zone" class="drop-zone">
           <div class="drop-zone-icon">📁</div>
           <h3>Drop CBZ files here</h3>
-          <p>or click to browse</p>
+          <p>or click to browse multiple chapters at once</p>
         </div>
         <input type="file" id="cbz-file-input" accept=".cbz" multiple style="display:none">
       </div>
 
       <!-- Queue card -->
       <div class="card mb-16">
-        <div class="flex-between mb-16">
-          <div class="card-title" style="margin:0">Action Required / Processing Queue</div>
-          <span class="text-muted text-sm">Updates live via SSE</span>
+        <div class="flex-between mb-16" style="flex-wrap:wrap; gap:8px;">
+          <div class="card-title" style="margin:0">⚡ Action Required / Processing Queue</div>
+          <span class="badge badge-queued">Live SSE Updates</span>
         </div>
 
-        <!-- Processing Queue List -->
         <div id="queue-list">
           {% for job in jobs %}
           {% if job.translation_engine != 'Rerender' %}
           <div id="job-{{ job.id }}" class="card mb-16">
-            <div class="flex-between">
+            <div class="flex-between" style="flex-wrap:wrap; gap:8px;">
               <div class="flex-gap-8">
                 <span style="font-weight:600">{{ job.cbz_name }}</span>
                 <span
                   class="badge {% if job.status == 'done' %}badge-done{% elif job.status == 'error' %}badge-error{% elif job.status == 'cancelled' %}badge-cancelled{% else %}badge-processing{% endif %}">{{
                   job.status }}</span>
+                {% if job.output_size_bytes %}
+                <span class="badge badge-queued font-mono">{{ "%.1f MB"|format(job.output_size_bytes / 1000000) }}</span>
+                {% endif %}
               </div>
-              <div class="flex-gap-8">
+              <div class="flex-gap-8" style="flex-wrap:wrap; justify-content:flex-end;">
                 {% if job.status == 'done' or job.status == 'error' or job.status == 'cancelled' %}
                 <a class="btn btn-outline btn-sm" href="/review/{{ job.cbz_name }}">Review →</a>
+                {% if job.status == 'done' %}
+                <button class="btn btn-success btn-sm" onclick="downloadCBZ('{{ job.cbz_name }}', this)">⬇️ Download</button>
+                {% endif %}
                 <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="{{ job.cbz_name }}"
-                  title="Delete output & session data">🗑️ Delete</button>
+                  title="Delete output &amp; session data">🗑️ Delete</button>
                 {% elif job.status == 'queued' or job.status == 'processing' %}
                 <button class="btn btn-danger btn-sm" onclick="cancelJob('{{ job.id }}')" title="Cancel this job">Cancel</button>
                 {% endif %}
@@ -305,7 +278,7 @@
             {% if job.error %}<div class="text-danger text-sm mt-8">Error: {{ job.error }}</div>{% endif %}
             {% if job.status == 'processing' %}
             <div class="progress-bar-wrap mt-8">
-              <div class="progress-bar-fill" style="width:{{ (job.progress / job.total * 100) if job.total else 0 }}%">
+              <div class="progress-bar-fill active" style="width:{{ (job.progress / job.total * 100) if job.total else 0 }}%">
               </div>
             </div>
             <div class="text-muted text-sm mt-4">
@@ -318,32 +291,82 @@
         </div>
       </div>
 
-      <!-- Completed Final Renderings Card -->
+      <!-- Completed Final Renderings & Output CBZs Card -->
       <div class="card">
-        <div class="flex-between mb-16">
-          <div class="card-title" style="margin:0; color:#4ade80;">Completed Final Renderings</div>
+        <div class="flex-between mb-16" style="flex-wrap:wrap; gap:10px;">
+          <div class="card-title" style="margin:0; color:var(--accent-green);">✅ Completed Final Renderings &amp; Output CBZs</div>
+        </div>
+
+        <div class="compression-toolbar">
+          <label style="display:inline-flex; align-items:center; gap:8px; margin:0; font-size:0.84rem; color:var(--text-primary); cursor:pointer;"
+                 title="Automatically compress every future translation and re-render">
+            <input type="checkbox" id="global-compress-toggle" style="width:auto; accent-color:var(--accent-green);" {% if cfg.get('compress_output', False) %}checked{% endif %}>
+            <span>Auto-compress all future translations &amp; re-renders</span>
+          </label>
+          <div class="compression-toolbar-controls">
+            {% set _cur_fmt = cfg.get('output_format', 'webp') %}
+            {% set _cur_q = cfg.get('output_quality', 85)|int %}
+            {% set _cur_preset = (_cur_fmt ~ ':' ~ (_cur_q if _cur_fmt != 'png' else 9)) %}
+            <select id="global-compress-preset" style="width:auto; padding:6px 12px; font-size:0.8rem;">
+              <option value="webp:85" {% if _cur_preset == 'webp:85' %}selected{% endif %}>WebP 85% (Balanced)</option>
+              <option value="webp:75" {% if _cur_preset == 'webp:75' %}selected{% endif %}>WebP 75% (Compact)</option>
+              <option value="webp:92" {% if _cur_preset == 'webp:92' %}selected{% endif %}>WebP 92% (High Quality)</option>
+              <option value="webp:65" {% if _cur_preset == 'webp:65' %}selected{% endif %}>WebP 65% (Smallest)</option>
+              <option value="jpeg:85" {% if _cur_preset == 'jpeg:85' %}selected{% endif %}>JPEG 85%</option>
+              <option value="jpeg:75" {% if _cur_preset == 'jpeg:75' %}selected{% endif %}>JPEG 75%</option>
+              <option value="png:9" {% if _cur_fmt == 'png' %}selected{% endif %}>PNG Optimized (Lossless)</option>
+            </select>
+            <button type="button" class="btn btn-primary btn-sm" id="compress-all-btn"
+                    title="Compress all existing CBZ files in /output using the selected preset">
+              🗜️ Compress All Output CBZs
+            </button>
+          </div>
+        </div>
+
+        <div id="compress-all-progress-wrap" style="display:none; margin-bottom:14px;">
+          <div class="progress-bar-wrap">
+            <div id="compress-all-progress-fill" class="progress-bar-fill active" style="width:0%"></div>
+          </div>
+          <div id="compress-all-progress-text" class="text-sm text-muted mt-4">Compressing...</div>
         </div>
 
         <!-- Completed Renderings List -->
         <div id="completed-list">
           {% for job in jobs %}
           {% if job.translation_engine == 'Rerender' %}
-          <div id="job-{{ job.id }}" class="card mb-16" style="border-left: 3px solid #4ade80;">
-            <div class="flex-between">
+          <div id="job-{{ job.id }}" class="card mb-16" data-cbz="{{ job.cbz_name }}" style="border-left: 3px solid var(--accent-green);">
+            <div class="flex-between" style="flex-wrap:wrap; gap:8px;">
               <div class="flex-gap-8">
                 <span style="font-weight:600">{{ job.cbz_name }}</span>
                 <span
                   class="badge {% if job.status == 'done' %}badge-done{% elif job.status == 'error' %}badge-error{% elif job.status == 'cancelled' %}badge-cancelled{% else %}badge-processing{% endif %}">{{
                   job.status }}</span>
+                {% if job.output_size_bytes %}
+                <span class="badge badge-queued font-mono">{{ "%.1f MB"|format(job.output_size_bytes / 1000000) }}</span>
+                {% endif %}
               </div>
-              <div class="flex-gap-8">
+              <div class="flex-gap-8" style="flex-wrap:wrap; align-items:center;">
                 {% if job.status == 'done' or job.status == 'error' or job.status == 'cancelled' %}
                 {% if job.status == 'done' %}
-                <span class="badge badge-done" style="font-weight:bold;">✅ Final CBZ Ready in /output!</span>
+                <span class="badge badge-done">✅ Ready</span>
                 {% endif %}
                 <a class="btn btn-outline btn-sm" href="/review/{{ job.cbz_name }}">Review →</a>
-                <button class="btn btn-sm" style="background:#4ade80;color:#000;font-weight:600;" onclick="rerenderFromCard(this)" data-cbz="{{ job.cbz_name }}">🔄 Re-render</button>
-                <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="{{ job.cbz_name }}" title="Delete output & session data">🗑️ Delete</button>
+                {% if job.status == 'done' %}
+                <button class="btn btn-success btn-sm" onclick="downloadCBZ('{{ job.cbz_name }}', this)">⬇️ Download</button>
+                <button class="btn btn-outline btn-sm" onclick="compressSingleCBZ('{{ job.cbz_name }}', this)" title="Compress this output CBZ">🗜️ Compress</button>
+                {% endif %}
+                <select class="rerender-compress-select" data-cbz="{{ job.cbz_name }}" title="Compression for re-rendering this manga"
+                        style="width:auto; padding:5px 10px; font-size:0.78rem;">
+                  <option value="default">🗜️ Global</option>
+                  <option value="webp:85">WebP 85%</option>
+                  <option value="webp:75">WebP 75%</option>
+                  <option value="webp:92">WebP 92%</option>
+                  <option value="jpeg:85">JPEG 85%</option>
+                  <option value="png:9">PNG Lossless</option>
+                  <option value="none">No Compress</option>
+                </select>
+                <button class="btn btn-success btn-sm" onclick="rerenderFromCard(this)" data-cbz="{{ job.cbz_name }}">🔄 Re-render</button>
+                <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="{{ job.cbz_name }}" title="Delete output &amp; session data">🗑️ Delete</button>
                 {% elif job.status == 'queued' or job.status == 'processing' %}
                 <button class="btn btn-danger btn-sm" onclick="cancelJob('{{ job.id }}')" title="Cancel this job">Cancel</button>
                 {% endif %}
@@ -353,7 +376,7 @@
             {% if job.error %}<div class="text-danger text-sm mt-8">Error: {{ job.error }}</div>{% endif %}
             {% if job.status == 'processing' %}
             <div class="progress-bar-wrap mt-8">
-              <div class="progress-bar-fill" style="width:{{ (job.progress / job.total * 100) if job.total else 0 }}%">
+              <div class="progress-bar-fill active" style="width:{{ (job.progress / job.total * 100) if job.total else 0 }}%">
               </div>
             </div>
             <div class="text-muted text-sm mt-4">
@@ -363,6 +386,44 @@
           </div>
           {% endif %}
           {% endfor %}
+        </div>
+
+        <!-- Existing Output CBZ Files -->
+        <div id="output-files-section" style="margin-top: 16px; {% if not output_files %}display:none;{% endif %}">
+          <div class="card-title" style="margin-bottom: 10px;">📦 Files in Output Folder</div>
+          <div id="output-files-list">
+            {% for f in output_files %}
+            <div class="card mb-16 output-file-card" data-cbz="{{ f.cbz_name }}" style="border-left: 3px solid var(--accent-blue);">
+              <div class="flex-between" style="flex-wrap:wrap; gap:8px;">
+                <div class="flex-gap-8">
+                  <span style="font-weight:600">{{ f.cbz_name }}</span>
+                  <span class="badge badge-queued font-mono output-size-badge">{{ "%.1f MB"|format(f.size_bytes / 1000000) }}</span>
+                </div>
+                <div class="flex-gap-8" style="flex-wrap:wrap; align-items:center;">
+                  {% if f.has_session %}
+                  <a class="btn btn-outline btn-sm" href="/review/{{ f.cbz_name }}">Review →</a>
+                  {% endif %}
+                  <select class="rerender-compress-select" data-cbz="{{ f.cbz_name }}" title="Compression for this manga"
+                          style="width:auto; padding:5px 10px; font-size:0.78rem;">
+                    <option value="default">🗜️ Global</option>
+                    <option value="webp:85">WebP 85%</option>
+                    <option value="webp:75">WebP 75%</option>
+                    <option value="webp:92">WebP 92%</option>
+                    <option value="jpeg:85">JPEG 85%</option>
+                    <option value="png:9">PNG Lossless</option>
+                    {% if f.has_session %}<option value="none">No Compress</option>{% endif %}
+                  </select>
+                  {% if f.has_session %}
+                  <button class="btn btn-success btn-sm" onclick="rerenderFromCard(this)" data-cbz="{{ f.cbz_name }}">🔄 Re-render</button>
+                  {% endif %}
+                  <button class="btn btn-outline btn-sm" onclick="compressSingleCBZ('{{ f.cbz_name }}', this)" title="Compress this output CBZ now">🗜️ Compress</button>
+                  <button class="btn btn-success btn-sm" onclick="downloadCBZ('{{ f.cbz_name }}', this)">⬇️ Download</button>
+                  <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="{{ f.cbz_name }}" title="Delete output &amp; session data">🗑️ Delete</button>
+                </div>
+              </div>
+            </div>
+            {% endfor %}
+          </div>
         </div>
       </div>
     </main>

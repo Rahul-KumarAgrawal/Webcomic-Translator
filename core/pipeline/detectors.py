@@ -18,6 +18,22 @@ logger = logging.getLogger("core.inpainter")
 class DetectorMixin:
     """Detection engines and region merge/dedup/SFX filters for Inpainter."""
 
+    def _resolve_detection_thresholds(self, default_conf: float = 0.25) -> dict:
+        """Compute per-detector text/bubble thresholds across the full 0.05-0.90 slider range."""
+        try:
+            raw_conf = float(self.cfg.get("detection_confidence", default_conf))
+        except (TypeError, ValueError):
+            raw_conf = default_conf
+        user_conf = max(0.05, min(0.90, raw_conf))
+        return {
+            "user_conf": user_conf,
+            "rtdetr_text_bubble": user_conf,
+            "rtdetr_text_free": min(0.95, user_conf + 0.05),
+            "rtdetr_bubble": min(0.95, max(0.15, user_conf + 0.12)),
+            "stable_text": user_conf,
+            "stable_bubble": min(0.50, max(0.12, user_conf + 0.05)),
+        }
+
     def _run_ogkalu_combine_detect(self, image: Image.Image) -> List[BubbleRegion]:
         """Use the Ogkalu Combine ONNX detector (CTD engine)."""
         logger.info("[Modular] Using Ogkalu Combine ONNX detector...")
@@ -162,10 +178,10 @@ class DetectorMixin:
         img_w, img_h = img_rgb.size
         img_np = np.asarray(img_rgb)
 
-        user_conf = float(self.cfg.get("detection_confidence", 0.30))
-        text_bubble_thresh = max(0.28, user_conf)
-        text_free_thresh = max(0.35, user_conf)
-        bubble_thresh = max(0.40, user_conf)
+        thresh = self._resolve_detection_thresholds(0.25)
+        text_bubble_thresh = thresh["rtdetr_text_bubble"]
+        text_free_thresh = thresh["rtdetr_text_free"]
+        bubble_thresh = thresh["rtdetr_bubble"]
         min_thresh = min(text_bubble_thresh, text_free_thresh, bubble_thresh)
 
         if img_h > img_w * 1.8:
@@ -395,7 +411,9 @@ class DetectorMixin:
             print("!" * 60 + "\n")
             return self._run_mit_detect("", image)
 
-        conf = float(self.cfg.get("detection_confidence", 0.20))
+        thresh = self._resolve_detection_thresholds(0.20)
+        conf = thresh["stable_text"]
+        bubble_conf = thresh["stable_bubble"]
         use_half = str(self.device).startswith("cuda")
         try:
             if not hasattr(self, "_ogkalu_text_model") or self._ogkalu_text_model is None:
@@ -496,7 +514,7 @@ class DetectorMixin:
             if self._ogkalu_bubble_model is not None:
                 try:
                     bubble_res = self._ogkalu_bubble_model(
-                        tile, verbose=False, conf=0.25, imgsz=640, device=self.device, half=use_half
+                        tile, verbose=False, conf=bubble_conf, imgsz=640, device=self.device, half=use_half
                     )
                 except Exception as e:
                     logger.error(f"[Ogkalu Stable Dual] Bubble inference failed: {e}")
@@ -670,10 +688,13 @@ class DetectorMixin:
 
         rf = self._koharu_layout_model
         rec = getattr(self, "_koharu_layout_rec", {})
-        user_conf = float(self.cfg.get("detection_confidence", 0.25))
-        text_thresh = min(user_conf, float(rec.get("text", 0.25))) if "detection_confidence" in self.cfg else float(rec.get("text", 0.25))
+        thresh = self._resolve_detection_thresholds(0.25)
+        user_conf = thresh["user_conf"]
+        rec_text = float(rec.get("text", 0.25))
+        rec_bubble = float(rec.get("bubble", 0.50))
+        text_thresh = min(user_conf, rec_text) if "detection_confidence" in self.cfg else rec_text
         sfx_thresh = max(text_thresh, float(rec.get("onomatopoeia", 0.30)))
-        bubble_thresh = float(rec.get("bubble", 0.50))
+        bubble_thresh = min(rec_bubble, max(0.20, user_conf + 0.15)) if user_conf < 0.35 else rec_bubble
         min_thresh = min(text_thresh, sfx_thresh, bubble_thresh)
 
         img_rgb = image if image.mode == "RGB" else image.convert("RGB")
@@ -1836,13 +1857,27 @@ class DetectorMixin:
         return sorted(keep, key=lambda r: (r.y, r.x))
 
     def _apply_sfx_strictness_filter(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
-        """Filter out 1-character bubble-tail/artifact text and short/oversized free-floating SFX."""
+        """Filter out 1-character bubble-tail/artifact text and strictness-scaled free-floating SFX."""
         import re
 
         from core.ocr_postprocessor import is_garbage_ocr_text
 
-        page_area = image.size[0] * image.size[1]
-        max_area_ratio = 0.08 - (0.05 * float(self.cfg.get("sfx_strictness", 0.55)))
+        try:
+            strictness = max(0.0, min(0.95, float(self.cfg.get("sfx_strictness", 0.55))))
+        except (TypeError, ValueError):
+            strictness = 0.55
+
+        img_w, img_h = image.size
+        ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+        ref_area = max(1, img_w * ref_h)
+
+        # Strictness scales short-SFX cutoff, confidence floor, min dimensions, and area limit
+        min_side = 10 if strictness <= 0.25 else (14 if strictness <= 0.70 else 18)
+        min_area = 250 if strictness <= 0.25 else (450 if strictness <= 0.70 else 750)
+        min_conf_short = 0.30 + (0.35 * strictness)
+        short_len_cutoff = 1 if strictness <= 0.20 else (2 if strictness <= 0.35 else (4 if strictness <= 0.70 else 6))
+        max_area_ratio = max(0.015, 0.095 - (0.075 * strictness))
+        max_sfx_len = 10 if strictness <= 0.50 else (14 if strictness <= 0.75 else 18)
 
         filtered = []
         dropped = 0
@@ -1864,26 +1899,40 @@ class DetectorMixin:
             if is_multiline_prose:
                 filtered.append(r)
                 continue
+
             region_area = r.w * r.h
-            if min(r.w, r.h) < 14 or (region_area < 450 and text_len <= 3) or (r_conf > 0.0 and r_conf < 0.48 and text_len <= 8):
-                print(f"[SFX Filter] Dropping tiny/low-conf free-floating text: '{raw_txt}' (conf={r_conf:.2f}), bbox=({r.x},{r.y},{r.w}x{r.h})")
+            if (
+                min(r.w, r.h) < min_side
+                or (region_area < min_area and text_len <= 3)
+                or (r_conf > 0.0 and r_conf < min_conf_short and text_len <= 8)
+            ):
+                print(
+                    f"[SFX Filter] Dropping tiny/low-conf free-floating text: '{raw_txt}' "
+                    f"(conf={r_conf:.2f}<{min_conf_short:.2f}), bbox=({r.x},{r.y},{r.w}x{r.h})"
+                )
                 dropped += 1
                 continue
 
-            if text_len <= 4:
-                print(f"[SFX Filter] Dropping short/empty outside-bubble text: '{r.source_text}' ({text_len} chars), bbox=({r.x},{r.y},{r.w}x{r.h})")
+            if text_len <= short_len_cutoff:
+                print(
+                    f"[SFX Filter] Dropping short outside-bubble text: '{r.source_text}' "
+                    f"({text_len}<=cutoff {short_len_cutoff}), bbox=({r.x},{r.y},{r.w}x{r.h})"
+                )
                 dropped += 1
                 continue
 
-            if region_area > page_area * max_area_ratio and text_len <= 13:
-                print(f"[SFX Filter] Dropping oversized SFX: '{r.source_text[:30]}' area={region_area}px ({region_area*100/page_area:.1f}% of page)")
+            if region_area > ref_area * max_area_ratio and text_len <= max_sfx_len:
+                print(
+                    f"[SFX Filter] Dropping oversized SFX: '{r.source_text[:30]}' "
+                    f"area={region_area}px ({region_area*100/ref_area:.1f}% of ref_area)"
+                )
                 dropped += 1
                 continue
 
             filtered.append(r)
 
         if dropped > 0:
-            print(f"[SFX Filter] Kept {len(filtered)} / {len(regions)} regions (dropped {dropped})")
+            print(f"[SFX Filter] Kept {len(filtered)} / {len(regions)} regions (dropped {dropped}, strictness={strictness:.2f})")
         return filtered
 
     def _apply_nuisance_filter(self, regions: List[BubbleRegion]) -> List[BubbleRegion]:
