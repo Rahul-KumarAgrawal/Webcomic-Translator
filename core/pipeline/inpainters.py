@@ -754,6 +754,87 @@ class InpaintMixin:
         self._clean_region_np(img_np, region, use_segmentation=use_segmentation, global_mask=global_mask)
         image.paste(Image.fromarray(img_np))
 
+    @staticmethod
+    def _has_flat_mask_edge(mask_pts, img_h: int = 100000) -> bool:
+        """Return True when a polygon has a flat horizontal edge strictly inside the image (likely chunk-cut)."""
+        if mask_pts is None or len(mask_pts) < 4:
+            return False
+        pts = np.asarray(mask_pts, dtype=np.int32).reshape(-1, 2)
+        bx1, by1 = int(pts[:, 0].min()), int(pts[:, 1].min())
+        bx2, by2 = int(pts[:, 0].max()) + 1, int(pts[:, 1].max()) + 1
+        bw = max(1, bx2 - bx1)
+        top_xs = pts[np.abs(pts[:, 1] - by1) <= 1, 0]
+        bot_xs = pts[np.abs(pts[:, 1] - (by2 - 1)) <= 1, 0]
+        flat_top = by1 > 4 and len(top_xs) >= 2 and (int(top_xs.max()) - int(top_xs.min())) >= 0.35 * bw
+        flat_bot = by2 < img_h - 4 and len(bot_xs) >= 2 and (int(bot_xs.max()) - int(bot_xs.min())) >= 0.35 * bw
+        return flat_top or flat_bot
+
+    @staticmethod
+    def _heal_flat_mask(img_np: np.ndarray, region: BubbleRegion) -> bool:
+        """If *region.mask_pts* was cut flat across a uniform bubble interior, re-extract the full polygon."""
+        import cv2
+
+        if region.mask_pts is None or len(region.mask_pts) < 4:
+            return False
+        img_h, img_w = img_np.shape[:2]
+        pts = np.asarray(region.mask_pts, dtype=np.int32).reshape(-1, 2)
+        bx1 = max(0, int(np.min(pts[:, 0])))
+        by1 = max(0, int(np.min(pts[:, 1])))
+        bx2 = min(img_w, int(np.max(pts[:, 0])) + 1)
+        by2 = min(img_h, int(np.max(pts[:, 1])) + 1)
+        bw, bh = bx2 - bx1, by2 - by1
+        if bw <= 4 or bh <= 4:
+            return False
+
+        local_pts = pts - np.array([bx1, by1], dtype=np.int32)
+        poly_mask = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.fillPoly(poly_mask, [local_pts], 255)
+        flat_top = by1 > 4 and float(np.mean(poly_mask[0, :] > 0)) >= 0.35
+        flat_bot = by2 < img_h - 4 and float(np.mean(poly_mask[-1, :] > 0)) >= 0.35
+        if not (flat_top or flat_bot):
+            return False
+
+        in_px_pre = img_np[by1:by2, bx1:bx2][poly_mask > 0]
+        if len(in_px_pre) < 20:
+            return False
+        pre_bg = np.median(in_px_pre, axis=0).astype(np.int16)
+        need_expand = False
+        nb_y1, nb_y2 = by1, by2
+        if flat_top:
+            top_cols = poly_mask[0, :] > 0
+            if np.any(top_cols):
+                dist_a = np.max(np.abs(img_np[by1 - 2, bx1:bx2][top_cols].astype(np.int16) - pre_bg), axis=1)
+                if float(np.mean(dist_a <= 35)) >= 0.45:
+                    nb_y1 = max(0, by1 - max(260, int(bh * 0.65)))
+                    need_expand = True
+        if flat_bot:
+            bot_cols = poly_mask[-1, :] > 0
+            if np.any(bot_cols):
+                dist_b = np.max(np.abs(img_np[by2 + 1, bx1:bx2][bot_cols].astype(np.int16) - pre_bg), axis=1)
+                if float(np.mean(dist_b <= 35)) >= 0.45:
+                    nb_y2 = min(img_h, by2 + max(260, int(bh * 0.65)))
+                    need_expand = True
+        if not need_expand:
+            return False
+
+        from core.pipeline.detectors import DetectorMixin
+
+        healed_poly = DetectorMixin._extract_rtdetr_bubble_poly(img_np, bx1, nb_y1, bx2, nb_y2)
+        if healed_poly is None or len(healed_poly) < 3:
+            return False
+        new_pts = np.asarray(healed_poly, dtype=np.int32).reshape(-1, 2)
+        region.mask_pts = new_pts.tolist()
+        new_by1 = max(0, int(np.min(new_pts[:, 1])))
+        new_by2 = min(img_h, int(np.max(new_pts[:, 1])) + 1)
+        if flat_top and region.y > new_by1:
+            shift_up = min(48, region.y - new_by1)
+            region.y -= shift_up
+            region.h += shift_up
+        if flat_bot and (region.y + region.h) < new_by2:
+            shift_dn = min(48, new_by2 - (region.y + region.h))
+            region.h += shift_dn
+        return True
+
     def _clean_region_np(
         self, img_np: np.ndarray, region: BubbleRegion, use_segmentation: bool = False, global_mask=None
     ) -> None:
@@ -765,6 +846,7 @@ class InpaintMixin:
         self._strip_partial_mask(img_np, region)
 
         if region.mask_pts is not None and len(region.mask_pts) >= 3:
+            self._heal_flat_mask(img_np, region)
             pts = np.asarray(region.mask_pts, dtype=np.int32).reshape(-1, 2)
             bx1 = max(0, int(np.min(pts[:, 0])))
             by1 = max(0, int(np.min(pts[:, 1])))
@@ -825,7 +907,11 @@ class InpaintMixin:
                                     lut[l] = 255
                                 interior = lut[lbl_map]
                             interior = close_clipped_edge_bays(
-                                interior, by1 == 0, by2 >= img_h, bx1 == 0, bx2 >= img_w
+                                interior,
+                                by1 == 0 or float(np.mean(poly_mask[0, :] > 0)) >= 0.35,
+                                by2 >= img_h or float(np.mean(poly_mask[-1, :] > 0)) >= 0.35,
+                                bx1 == 0,
+                                bx2 >= img_w,
                             )
                             contours, _ = cv2.findContours(
                                 interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE

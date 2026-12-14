@@ -1448,6 +1448,7 @@ def rerender_cbz(cbz_name: str):
                                 BubbleRegion(x=b.get("x", 0), y=b.get("y", 0), w=b.get("w", 0), h=b.get("h", 0), source_text=""),
                             )
                             or inpainter._is_jagged_mask(b.get("mask_pts"))
+                            or inpainter._has_flat_mask_edge(b.get("mask_pts"))
                         )
                     )
                     or (b.get("is_bubble") and not b.get("mask_pts"))
@@ -1610,6 +1611,7 @@ def rerender_cbz(cbz_name: str):
                                         sb_mask, BubbleRegion(x=x, y=y, w=w, h=h, source_text="")
                                     )
                                     or inpainter._is_jagged_mask(sb_mask)
+                                    or inpainter._has_flat_mask_edge(sb_mask, inpainted_image.height)
                                 )
                             )
                             or (bool(sb.get("is_bubble")) and not sb_mask)
@@ -1637,8 +1639,13 @@ def rerender_cbz(cbz_name: str):
                         prev_bid = br.bubble_id
                         prev_mask = br.mask_pts
                         inpainter._strip_partial_mask(ref_np, br)
-                        is_partial = (prev_mask is not None and br.mask_pts is None) or (
-                            prev_bid != -1 and br.bubble_id == -1
+                        healed_flat = False
+                        if br.mask_pts is not None:
+                            healed_flat = inpainter._heal_flat_mask(ref_np, br)
+                        is_partial = (
+                            (prev_mask is not None and br.mask_pts is None)
+                            or (prev_bid != -1 and br.bubble_id == -1)
+                            or healed_flat
                         )
                     if bounds:
                         kt, kb, expected_h = bounds

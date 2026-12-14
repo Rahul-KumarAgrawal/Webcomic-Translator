@@ -716,11 +716,15 @@ def _dedup_global_regions(page_data_list: list, chunks_info: list) -> list:
         for r in p_data.get("valid_regions", []):
             gy1 = y_off + int(r.y)
             gy2 = gy1 + int(r.h)
+            full_x1, full_x2 = int(r.x), int(r.x + r.w)
             full_y1, full_y2 = gy1, gy2
             for attr in ("mask_pts", "text_mask_pts"):
                 pts = getattr(r, attr, None)
                 if pts is not None and len(pts) >= 3:
+                    xs = [int(p[0]) for p in pts]
                     ys = [int(p[1]) + y_off for p in pts]
+                    full_x1 = min(full_x1, min(xs))
+                    full_x2 = max(full_x2, max(xs))
                     full_y1 = min(full_y1, min(ys))
                     full_y2 = max(full_y2, max(ys))
             was_clipped = (c_idx > 0 and r.y <= 6) or (c_idx < num_chunks - 1 and (r.y + r.h) >= c_h - 6)
@@ -739,8 +743,11 @@ def _dedup_global_regions(page_data_list: list, chunks_info: list) -> list:
                 "gy1": gy1,
                 "gx2": int(r.x + r.w),
                 "gy2": gy2,
+                "full_x1": full_x1,
+                "full_x2": full_x2,
                 "full_y1": full_y1,
                 "full_y2": full_y2,
+                "was_clipped": was_clipped,
                 "score": score,
             })
 
@@ -762,6 +769,12 @@ def _dedup_global_regions(page_data_list: list, chunks_info: list) -> list:
             p_area = max(1, (prev["gx2"] - prev["gx1"]) * (prev["gy2"] - prev["gy1"]))
             union = c_area + p_area - inter
             if (inter / max(1, union)) > 0.35 or inter > 0.55 * min(c_area, p_area):
+                prev["gx1"] = min(prev["gx1"], cand["gx1"])
+                prev["gx2"] = max(prev["gx2"], cand["gx2"])
+                prev["gy1"] = min(prev["gy1"], cand["gy1"])
+                prev["gy2"] = max(prev["gy2"], cand["gy2"])
+                prev["full_x1"] = min(prev["full_x1"], cand["full_x1"])
+                prev["full_x2"] = max(prev["full_x2"], cand["full_x2"])
                 prev["full_y1"] = min(prev["full_y1"], cand["full_y1"])
                 prev["full_y2"] = max(prev["full_y2"], cand["full_y2"])
                 is_dup = True
@@ -933,8 +946,31 @@ def _apply_dynamic_page_cuts(page_data_list: list, chunk_meta: dict, logger: log
                 target_k = k
                 break
         r = item["region"]
+        r.x = int(item["gx1"])
+        r.y = int(item["gy1"] - item["y_off"])
+        r.w = max(1, int(item["gx2"] - item["gx1"]))
+        r.h = max(1, int(item["gy2"] - item["gy1"]))
         new_h = max(1, cuts[target_k + 1] - cuts[target_k])
         _shift_region_y(r, item["y_off"] - cuts[target_k], new_h)
+        if item.get("was_clipped") and r.mask_pts is not None:
+            try:
+                import numpy as np
+                from core.pipeline.detectors import DetectorMixin
+
+                bx1 = max(0, int(item["full_x1"]))
+                bx2 = min(img_w, int(item["full_x2"]) + 1)
+                by1 = max(0, int(item["full_y1"] - cuts[target_k]))
+                by2 = min(new_h, int(item["full_y2"] - cuts[target_k]) + 1)
+                if bx2 - bx1 >= 12 and by2 - by1 >= 12:
+                    full_poly = DetectorMixin._extract_rtdetr_bubble_poly(
+                        np.array(new_images[target_k]), bx1, by1, bx2, by2
+                    )
+                    if full_poly is not None and DetectorMixin._mask_covers_box(
+                        full_poly, r.x, r.y, r.x + r.w, r.y + r.h
+                    ):
+                        r.mask_pts = full_poly.astype(int).tolist()
+            except Exception:
+                pass
         regions_by_chunk[target_k].append(r)
 
     total_kept = 0
