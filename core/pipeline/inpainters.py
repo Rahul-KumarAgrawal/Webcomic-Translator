@@ -163,6 +163,7 @@ class InpaintMixin:
 
         img_h, img_w = image.height, image.width
         mask = np.zeros((img_h, img_w), dtype=np.uint8)
+        img_np_full = None
         for r in regions:
             if r.mask_pts is not None and len(r.mask_pts) >= 3:
                 pts = np.asarray(r.mask_pts, dtype=np.int32).reshape(-1, 2)
@@ -200,7 +201,14 @@ class InpaintMixin:
             x2 = min(img_w, r.x + r.w)
             y2 = min(img_h, r.y + r.h)
             if x2 > x1 and y2 > y1:
-                mask[y1:y2, x1:x2] = 255
+                if img_np_full is None:
+                    img_np_full = np.array(image)
+                patch_np = img_np_full[y1:y2, x1:x2]
+                _, constrained_mask = self._extract_constrained_bubble_fill(patch_np, img_np_full, r)
+                if constrained_mask is not None and np.max(constrained_mask) > 0:
+                    mask[y1:y2, x1:x2] = cv2.bitwise_or(mask[y1:y2, x1:x2], constrained_mask)
+                else:
+                    mask[y1:y2, x1:x2] = 255
 
         if dilate_px > 0 and np.max(mask) > 0:
             kernel = np.ones((dilate_px, dilate_px), np.uint8)
@@ -534,11 +542,23 @@ class InpaintMixin:
                             np.abs(r_patch.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
                             axis=2,
                         )
-                        # Clean contrasting text strokes (and their 2px neighborhood) inside uncovered text box
-                        stroke_mask = (uncovered & (r_dist > 35)).astype(np.uint8) * 255
+                        # Only clean uncovered strokes that sit inside the connected bubble interior
+                        # (never paint over dark outlines or background outside spiky/concave bubbles).
+                        bg_like_box = (r_dist <= 55).astype(np.uint8) * 255
+                        seed_union = ((covered_box > 0) | (bg_like_box > 0)).astype(np.uint8) * 255
+                        n_u, lbl_u = cv2.connectedComponents(seed_union, connectivity=8)
+                        safe_interior = np.zeros_like(covered_box)
+                        if n_u > 1 and np.any(covered_box > 0):
+                            touching = set(int(l) for l in np.unique(lbl_u[covered_box > 0]) if l > 0)
+                            if touching:
+                                comp_u = np.isin(lbl_u, list(touching)).astype(np.uint8) * 255
+                                u_contours, _ = cv2.findContours(comp_u, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                                if u_contours:
+                                    cv2.drawContours(safe_interior, u_contours, -1, 255, cv2.FILLED)
+                        stroke_mask = (uncovered & (safe_interior > 0) & (r_dist > 35)).astype(np.uint8) * 255
                         if np.any(stroke_mask):
                             stroke_mask = cv2.dilate(stroke_mask, np.ones((5, 5), np.uint8))
-                            stroke_mask[~uncovered] = 0
+                            stroke_mask[~(uncovered & (safe_interior > 0))] = 0
                             r_patch[stroke_mask > 0] = bg_color
                 return
 
@@ -588,26 +608,118 @@ class InpaintMixin:
         if patch_w <= 0 or patch_h <= 0:
             return
 
-        bg_color = self._sample_bg_color_np(img_np, region)
+        patch_np_u8 = img_np[fy1:fy2, fx1:fx2]
 
         if use_segmentation and global_mask is not None:
+            bg_color = self._sample_bg_color_np(img_np, region)
             patch_mask_np = global_mask[fy1:fy2, fx1:fx2].astype(np.float32)
             mask_np = cv2.GaussianBlur(patch_mask_np, (3, 3), 0)
         else:
-            mask_np = np.full((patch_h, patch_w), 255.0, dtype=np.float32)
-            feather = min(6, patch_w // 2, patch_h // 2)
-            for i in range(feather):
-                alpha_val = 255.0 * (i / 6.0)
-                mask_np[i, i : patch_w - i] = alpha_val
-                mask_np[patch_h - 1 - i, i : patch_w - i] = alpha_val
-                mask_np[i : patch_h - i, i] = alpha_val
-                mask_np[i : patch_h - i, patch_w - 1 - i] = alpha_val
-            mask_np = cv2.GaussianBlur(mask_np, (5, 5), 0)
+            bg_color, constrained_mask = self._extract_constrained_bubble_fill(patch_np_u8, img_np, region)
+            if constrained_mask is not None:
+                blurred = cv2.GaussianBlur(constrained_mask.astype(np.float32), (3, 3), 0)
+                mask_np = np.where(constrained_mask > 0, np.clip(blurred, 0, 255), 0.0)
+            else:
+                mask_np = np.full((patch_h, patch_w), 255.0, dtype=np.float32)
+                feather = min(6, patch_w // 2, patch_h // 2)
+                for i in range(feather):
+                    alpha_val = 255.0 * (i / 6.0)
+                    mask_np[i, i : patch_w - i] = alpha_val
+                    mask_np[patch_h - 1 - i, i : patch_w - i] = alpha_val
+                    mask_np[i : patch_h - i, i] = alpha_val
+                    mask_np[i : patch_h - i, patch_w - 1 - i] = alpha_val
+                mask_np = cv2.GaussianBlur(mask_np, (5, 5), 0)
 
         alpha = (np.clip(mask_np, 0, 255) / 255.0)[:, :, np.newaxis]
         bg_arr = np.array(bg_color, dtype=np.float32).reshape(1, 1, 3)
-        patch_np = img_np[fy1:fy2, fx1:fx2].astype(np.float32)
+        patch_np = patch_np_u8.astype(np.float32)
         img_np[fy1:fy2, fx1:fx2] = np.clip(patch_np * (1.0 - alpha) + bg_arr * alpha, 0, 255).astype(np.uint8)
+
+    def _extract_constrained_bubble_fill(
+        self, patch_np: np.ndarray, full_img_np: np.ndarray, region: BubbleRegion
+    ) -> tuple:
+        """
+        When *mask_pts* is missing on a spiky, jagged, or open-edge bubble, detect if
+        *patch_np* crosses a bubble outline / contrasting exterior background and return
+        ``(bg_color, interior_mask)`` stopping cleanly inside the bubble border.
+        Returns ``(edge_bg, None)`` for normal uniform free-floating patches.
+        """
+        import cv2
+
+        edge_bg = self._sample_bg_color_np(full_img_np, region)
+        ph, pw = patch_np.shape[:2]
+        if ph < 8 or pw < 8:
+            return edge_bg, None
+
+        border_mask = np.zeros((ph, pw), dtype=bool)
+        b = min(2, ph // 2, pw // 2)
+        if b > 0:
+            border_mask[:b, :] = True
+            border_mask[-b:, :] = True
+            border_mask[:, :b] = True
+            border_mask[:, -b:] = True
+
+        cy1, cy2 = int(ph * 0.2), max(int(ph * 0.2) + 1, int(ph * 0.8))
+        cx1, cx2 = int(pw * 0.2), max(int(pw * 0.2) + 1, int(pw * 0.8))
+        core = patch_np[cy1:cy2, cx1:cx2]
+        core_bg = tuple(int(c) for c in np.median(core.reshape(-1, 3), axis=0))
+
+        # Fast check: if both the outer border and interior core share the same uniform
+        # background (e.g. normal free-floating text on sky/solid background), keep normal feathered patch.
+        edge_dist = np.max(
+            np.abs(patch_np.astype(np.int16) - np.array(edge_bg, dtype=np.int16)),
+            axis=2,
+        )
+        edge_border_diff = float(np.mean(edge_dist[border_mask] > 55)) if np.any(border_mask) else 0.0
+        core_edge_diff = max(abs(core_bg[c] - edge_bg[c]) for c in range(3))
+        if getattr(region, "bubble_id", -1) == -1 and edge_border_diff < 0.10 and core_edge_diff <= 45:
+            return edge_bg, None
+
+        # Check outer 2px border contrast against the core background
+        color_dist = np.max(
+            np.abs(patch_np.astype(np.int16) - np.array(core_bg, dtype=np.int16)),
+            axis=2,
+        )
+        border_diff_ratio = float(np.mean(color_dist[border_mask] > 55)) if np.any(border_mask) else 0.0
+
+        if getattr(region, "bubble_id", -1) == -1 and border_diff_ratio < 0.10:
+            return edge_bg, None
+
+        bg_like = (color_dist <= 55).astype(np.uint8) * 255
+        n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(bg_like, connectivity=8)
+        if n_lbl <= 1:
+            return edge_bg, None
+
+        core_lbls = lbls[cy1:cy2, cx1:cx2]
+        min_comp_area = max(16, int(0.08 * ph * pw))
+        kept_lbls = [
+            int(l) for l in np.unique(core_lbls)
+            if l > 0 and int(stats[int(l), cv2.CC_STAT_AREA]) >= min_comp_area
+        ]
+        if not kept_lbls:
+            return edge_bg, None
+
+        comp_mask = np.isin(lbls, kept_lbls).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return edge_bg, None
+
+        filled = np.zeros((ph, pw), dtype=np.uint8)
+        cv2.drawContours(filled, contours, -1, 255, cv2.FILLED)
+
+        filled_ratio = float(np.mean(filled > 0))
+        if filled_ratio < 0.18:
+            return edge_bg, None
+
+        # If the bubble interior fills nearly the whole box (no outside leak), normal box is fine
+        if filled_ratio > 0.94 and border_diff_ratio < 0.08:
+            return core_bg, None
+
+        # Trim 1px off the outer rim so anti-aliased dark outlines stay crisp
+        eroded = cv2.erode(filled, np.ones((3, 3), np.uint8), iterations=1)
+        if np.max(eroded) == 0:
+            eroded = filled
+        return core_bg, eroded
 
     def _sample_bg_color(self, image: Image.Image, region: BubbleRegion) -> tuple:
         """Sample dominant background RGB from region edges."""

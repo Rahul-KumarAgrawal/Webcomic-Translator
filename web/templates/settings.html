@@ -337,8 +337,21 @@
                                     <span class="toggle-slider"></span>
                                 </label>
                                 <span class="toggle-label">
-                                    <strong>Compress Output CBZs</strong>
-                                    <small class="text-muted" style="display:block">Shrinks rendered &amp; re-rendered CBZs by ~80–90% instead of raw PNGs</small>
+                                    <strong>Compress at Render Time (Initial Translation)</strong>
+                                    <small class="text-muted" style="display:block">Shrinks CBZs right after initial translation instead of outputting raw PNGs</small>
+                                </span>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <div class="toggle-row">
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="compress_on_rerender" name="compress_on_rerender" value="on" {% if
+                                        cfg.get('compress_on_rerender', cfg.get('compress_output', False)) %}checked{% endif %}>
+                                    <span class="toggle-slider"></span>
+                                </label>
+                                <span class="toggle-label">
+                                    <strong>Compress at Re-render Time</strong>
+                                    <small class="text-muted" style="display:block">Automatically compresses CBZs when re-rendering after review (disable initial render compression above to compress only on re-render)</small>
                                 </span>
                             </div>
                         </div>

@@ -209,9 +209,10 @@
                         {% endif %}
                         <span class="badge badge-queued">{{ bubbles|length }} bubbles</span>
                         {% if bubbles %}
+                        {% set _rerender_comp = cfg.get('compress_on_rerender', cfg.get('compress_output', False)) if cfg else False %}
                         <select id="review-rerender-compress" title="Compression for this re-render"
                             style="width:auto; padding:5px 10px; font-size:0.78rem; background:var(--bg-elevated); border:1px solid var(--border);">
-                            <option value="default">🗜️ Global ({% if cfg and cfg.get('compress_output') %}{{ cfg.get('output_format','webp')|upper }} {{ cfg.get('output_quality',85) }}%{% else %}Off{% endif %})</option>
+                            <option value="default">🗜️ Global ({% if _rerender_comp %}{{ cfg.get('output_format','webp')|upper }} {{ cfg.get('output_quality',85) }}%{% else %}Off{% endif %})</option>
                             <option value="webp:85">🗜️ WebP 85% (Balanced)</option>
                             <option value="webp:75">🗜️ WebP 75% (Compact)</option>
                             <option value="webp:92">🗜️ WebP 92% (High)</option>

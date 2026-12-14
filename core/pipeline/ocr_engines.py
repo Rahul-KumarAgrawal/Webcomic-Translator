@@ -412,10 +412,11 @@ class OCRMixin:
             region.confidence = 0.92 if joined else 0.0
         return regions
 
-    def run_hayai_ocr_batch(self, items: list) -> None:
+    def run_hayai_ocr_batch(self, items: list, progress_callback=None) -> None:
         """
-        Run Hayai OCR v2.7 globally across [(image, regions), ...] in large GPU batches.
-        Groups short regions (max_new_tokens=128) separately from huge regions (256).
+        Run Hayai OCR v2.7 globally across [(image, regions), ...] in GPU batches.
+        Groups short regions (max_new_tokens=128) separately from huge regions (256),
+        and reports smooth crop-level progress if *progress_callback* is provided.
         """
         if not items:
             return
@@ -432,6 +433,8 @@ class OCRMixin:
                 tok = 256 if (max(region.w, region.h) > 350 and not getattr(region, "_prose_lines", None)) else 128
                 buckets[tok].append((region, reg_crops))
 
+        prepared_buckets = []
+        total_crops = 0
         for tok_limit, entries in buckets.items():
             if not entries:
                 continue
@@ -441,8 +444,27 @@ class OCRMixin:
                 s_i = len(flat_crops)
                 flat_crops.extend(reg_crops)
                 entry_slices.append((region, s_i, len(flat_crops)))
+            if flat_crops:
+                prepared_buckets.append((tok_limit, flat_crops, entry_slices))
+                total_crops += len(flat_crops)
 
-            norm_texts = self._run_hayai_batch_crops(flat_crops, max_tokens=tok_limit)
+        if not total_crops:
+            return
+
+        done_crops = 0
+        chunk_size = 32
+        if progress_callback:
+            progress_callback(0, total_crops)
+
+        for tok_limit, flat_crops, entry_slices in prepared_buckets:
+            norm_texts = []
+            for start in range(0, len(flat_crops), chunk_size):
+                chunk = flat_crops[start : start + chunk_size]
+                norm_texts.extend(self._run_hayai_batch_crops(chunk, max_tokens=tok_limit))
+                done_crops += len(chunk)
+                if progress_callback:
+                    progress_callback(done_crops, total_crops)
+
             for region, s_i, e_i in entry_slices:
                 joined = self._join_prose_lines(norm_texts[s_i:e_i])
                 region.source_text = joined
@@ -546,7 +568,7 @@ class OCRMixin:
 
         return False
 
-    def run_qwen_vl_batch(self, page_items: List[tuple]) -> None:
+    def run_qwen_vl_batch(self, page_items: List[tuple], progress_callback=None) -> None:
         """
         Run Qwen3-VL-2B-Instruct (4-bit BNB NF4) globally across [(image, regions), ...]
         sorted by crop area for maximum GPU speed and ~1.7GB VRAM usage.
@@ -609,6 +631,10 @@ class OCRMixin:
         batches = [small_items[s : s + batch_size] for s in range(0, len(small_items), batch_size)]
         batches.extend([[item] for item in large_items])
         model_device = next(model.parameters()).device
+        total_crops = len(flat_entries)
+        done_crops = 0
+        if progress_callback and total_crops > 0:
+            progress_callback(0, total_crops)
 
         for batch in batches:
             batch_indices = [idx for idx, _ in batch]
@@ -672,6 +698,9 @@ class OCRMixin:
                 _im, region = flat_entries[flat_idx]
                 region.source_text = txt
                 region.confidence = 0.94 if txt else 0.0
+            done_crops += len(batch)
+            if progress_callback and total_crops > 0:
+                progress_callback(done_crops, total_crops)
 
     def _run_qwen3_vl_ocr(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
         """Qwen3-VL-2B-Instruct (4-bit BNB NF4) — Fast context-aware multilingual comic OCR."""

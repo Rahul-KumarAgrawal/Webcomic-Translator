@@ -422,7 +422,7 @@ class TranslationQueue:
         self._broadcast({"type": "deleted", "cbz_name": cbz_name})
 
     def subscribe(self) -> queue.Queue:
-        q = queue.Queue(maxsize=100)
+        q = queue.Queue(maxsize=500)
         self._listeners.append(q)
         return q
 
@@ -626,9 +626,7 @@ def index():
     cfg = _load_cfg()
     jobs = _tq.jobs()
     series_list = _get_series_list()
-    rerender_names = {j.get("cbz_name") for j in jobs if j.get("translation_engine") == "Rerender"}
-    output_files = [f for f in _list_output_cbzs(cfg) if f["cbz_name"] not in rerender_names]
-    return render_template("index.html", jobs=jobs, series_list=series_list, cfg=cfg, output_files=output_files, SUPPORTED_LANGUAGES=SUPPORTED_LANGUAGES)
+    return render_template("index.html", jobs=jobs, series_list=series_list, cfg=cfg, SUPPORTED_LANGUAGES=SUPPORTED_LANGUAGES)
 
 
 @app.route("/upload", methods=["POST"])
@@ -762,6 +760,7 @@ def list_outputs():
         "rerender_names": rerender_names,
         "compression": {
             "compress_output": bool(cfg.get("compress_output", False)),
+            "compress_on_rerender": bool(cfg.get("compress_on_rerender", cfg.get("compress_output", False))),
             "output_format": cfg.get("output_format", "webp"),
             "output_quality": int(cfg.get("output_quality", 85)),
         },
@@ -777,6 +776,8 @@ def save_compression_settings():
     cfg = _load_cfg()
     if "compress_output" in data:
         cfg["compress_output"] = bool(data["compress_output"])
+    if "compress_on_rerender" in data:
+        cfg["compress_on_rerender"] = bool(data["compress_on_rerender"])
     if "output_format" in data:
         fmt = str(data["output_format"]).strip().lower()
         if fmt == "jpg":
@@ -792,6 +793,7 @@ def save_compression_settings():
     return jsonify({
         "ok": True,
         "compress_output": bool(cfg.get("compress_output", False)),
+        "compress_on_rerender": bool(cfg.get("compress_on_rerender", cfg.get("compress_output", False))),
         "output_format": cfg.get("output_format", "webp"),
         "output_quality": int(cfg.get("output_quality", 85)),
     })
@@ -858,7 +860,7 @@ def compress_all_outputs():
             return jsonify({"error": "Select a compression format (WebP, JPEG, or PNG) to compress."}), 400
 
         if data.get("save_as_default"):
-            cfg["compress_output"] = True
+            cfg["compress_on_rerender"] = True
             cfg["output_format"] = fmt
             cfg["output_quality"] = quality
             _save_cfg(cfg)
@@ -1622,8 +1624,9 @@ def rerender_cbz(cbz_name: str):
             # Remove old output if exists
             if os.path.exists(output_cbz):
                 os.remove(output_cbz)
+            rerender_compress_default = bool(cfg.get("compress_on_rerender", cfg.get("compress_output", False)))
             compress_fmt, compress_q = normalize_compression_options(
-                compress_output=bool(cfg.get("compress_output", False)) if req_compress_output is None else bool(req_compress_output),
+                compress_output=rerender_compress_default if req_compress_output is None else bool(req_compress_output),
                 output_format=req_output_format or cfg.get("output_format", "webp"),
                 output_quality=req_output_quality if req_output_quality is not None else cfg.get("output_quality", 85),
                 preset=compression_preset,
@@ -1731,6 +1734,7 @@ def settings_save():
 
     # Output Compression Defaults
     cfg["compress_output"] = request.form.get("compress_output") == "on"
+    cfg["compress_on_rerender"] = request.form.get("compress_on_rerender") == "on"
     fmt_val = request.form.get("output_format", "webp").strip().lower()
     cfg["output_format"] = fmt_val if fmt_val in ("webp", "jpeg", "png") else "webp"
     try:

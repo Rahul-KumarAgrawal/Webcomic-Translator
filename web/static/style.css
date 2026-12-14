@@ -256,8 +256,7 @@ body {
 
 /* Nested item cards inside queue / output lists */
 #queue-list .card,
-#completed-list .card,
-#output-files-list .card {
+#completed-list .card {
   background: rgba(22, 27, 40, 0.78);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -266,8 +265,7 @@ body {
 }
 
 #queue-list .card:hover,
-#completed-list .card:hover,
-#output-files-list .card:hover {
+#completed-list .card:hover {
   border-color: var(--border-light);
   background: rgba(26, 33, 49, 0.9);
 }
@@ -291,10 +289,6 @@ body {
 
 #completed-list:empty::after {
   content: "No active re-renders in this session yet.";
-}
-
-#completed-list:empty:has(+ #output-files-section:not([style*="display: none"]):not([style*="display:none"])) {
-  display: none;
 }
 
 /* ── Studio Option Grid & Sub-Panels ─────────────────────── */

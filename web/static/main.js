@@ -110,7 +110,6 @@ function initQueueSSE() {
       if (ql) ql.innerHTML = '';
       if (cl) cl.innerHTML = '';
       data.jobs.forEach(job => upsertJobCard(job));
-      refreshOutputFilesList();
     } else if (data.type === "queued") {
       upsertJobCard(data);
     } else if (data.type === "update") {
@@ -138,9 +137,6 @@ function initQueueSSE() {
         const card = btn.closest(".card");
         if (card) card.remove();
       }
-      refreshOutputFilesList();
-    } else if (data.type === "outputs_updated") {
-      refreshOutputFilesList();
     } else if (data.type === "compress_all") {
       updateCompressAllUI(data);
     }
@@ -189,25 +185,27 @@ function upsertJobCard(job) {
   }
   card.dataset.cbz = job.cbz_name || "";
 
-  // Deduplicate: if this CBZ is now in Completed Final Renderings, hide it from Output Folder list
-  if (job.translation_engine === "Rerender" && job.cbz_name) {
-    const outList = document.getElementById("output-files-list");
-    const outSection = document.getElementById("output-files-section");
-    if (outList) {
-      outList.querySelectorAll(`.output-file-card[data-cbz="${CSS.escape(job.cbz_name)}"]`).forEach(el => el.remove());
-      if (outSection && outList.children.length === 0) {
-        outSection.style.display = "none";
-      }
-    }
-  }
-
   let badgeClass = "badge-processing";
   if (job.status === "done") badgeClass = "badge-done";
   if (job.status === "error") badgeClass = "badge-error";
   if (job.status === "cancelled") badgeClass = "badge-cancelled";
 
-  const pct = job.total > 0 ? Math.round((job.progress / job.total) * 100) : 0;
+  const pct = job.total > 0 ? Math.min(100, Math.round((job.progress / job.total) * 100)) : 0;
   const sizeLabel = formatSizeMB(job.output_size_bytes);
+  const progressLabel = job.progress_text
+    ? escHtml(job.progress_text)
+    : (job.total > 0 ? `Page ${job.progress} / ${job.total}` : "");
+
+  // Update progress bar in-place so CSS width transition animates smoothly without rebuilding DOM
+  const existingFill = card.querySelector(".progress-bar-fill");
+  const existingText = card.querySelector(".job-progress-label");
+  const existingPct = card.querySelector(".job-progress-pct");
+  if (job.status === "processing" && existingFill && existingText) {
+    existingFill.style.width = `${pct}%`;
+    existingText.textContent = job.progress_text || (job.total > 0 ? `Page ${job.progress} / ${job.total}` : "");
+    if (existingPct) existingPct.textContent = `${pct}%`;
+    return;
+  }
 
   card.innerHTML = `
     <div class="flex-between" style="flex-wrap:wrap; gap:8px;">
@@ -244,8 +242,9 @@ function upsertJobCard(job) {
       <div class="progress-bar-wrap mt-8">
         <div class="progress-bar-fill active" style="width:${pct}%"></div>
       </div>
-      <div class="text-sm text-muted mt-8">
-        ${job.progress_text ? escHtml(job.progress_text) : (job.total > 0 ? `Page ${job.progress} / ${job.total}` : "")}
+      <div class="flex-between text-sm text-muted mt-8" style="gap:8px;">
+        <span class="job-progress-label">${progressLabel}</span>
+        <span class="font-mono job-progress-pct">${pct}%</span>
       </div>
     ` : ""}
   `;
@@ -334,11 +333,16 @@ function initDropZone() {
 
   // Output compression toggle visibility
   const compressToggle = document.getElementById("compress-output-toggle");
+  const compressRerenderToggle = document.getElementById("compress-rerender-toggle");
   const compressOpts = document.getElementById("compress-options");
-  if (compressToggle && compressOpts) {
-    compressToggle.addEventListener("change", () => {
-      compressOpts.style.display = compressToggle.checked ? "" : "none";
-    });
+  if (compressOpts) {
+    const syncOptsVisibility = () => {
+      const renderOn = compressToggle ? compressToggle.checked : false;
+      const rerenderOn = compressRerenderToggle ? compressRerenderToggle.checked : false;
+      compressOpts.style.display = (renderOn || rerenderOn) ? "" : "none";
+    };
+    if (compressToggle) compressToggle.addEventListener("change", syncOptsVisibility);
+    if (compressRerenderToggle) compressRerenderToggle.addEventListener("change", syncOptsVisibility);
   }
 
   zone.addEventListener("click", () => fileInput.click());
@@ -1013,7 +1017,6 @@ async function compressSingleCBZ(cbzName, btn) {
       const beforeMB = formatSizeMB(data.before_bytes);
       const afterMB = formatSizeMB(data.after_bytes);
       showToast(`🗜️ ${cbzName}: ${beforeMB} → ${afterMB} (-${data.saved_pct}%)`, "success");
-      refreshOutputFilesList();
     } else {
       showToast(`❌ Compress error: ${data.error}`, "error");
     }
@@ -1067,122 +1070,112 @@ function updateCompressAllUI(state) {
   }
 }
 
-async function refreshOutputFilesList() {
-  const section = document.getElementById("output-files-section");
-  const list = document.getElementById("output-files-list");
-  if (!section || !list) return;
-
-  try {
-    const resp = await fetch("/outputs/list");
-    if (!resp.ok) return;
-    const data = await resp.json();
-    const completedNames = new Set(data.rerender_names || []);
-    document.querySelectorAll("#completed-list > .card[data-cbz]").forEach(c => {
-      if (c.dataset.cbz) completedNames.add(c.dataset.cbz);
-    });
-    const files = (data.files || []).filter(f => !completedNames.has(f.cbz_name));
-
-    const prevSelections = {};
-    list.querySelectorAll(".rerender-compress-select").forEach(sel => {
-      if (sel.dataset.cbz) prevSelections[sel.dataset.cbz] = sel.value;
-    });
-
-    if (files.length === 0) {
-      section.style.display = "none";
-      list.innerHTML = "";
-      return;
-    }
-
-    section.style.display = "";
-    list.innerHTML = files.map(f => {
-      const sizeLabel = formatSizeMB(f.size_bytes);
-      const hasSession = Boolean(f.has_session);
-      return `
-        <div class="card mb-16 output-file-card" data-cbz="${escAttr(f.cbz_name)}" style="border-left: 3px solid var(--accent-blue);">
-          <div class="flex-between" style="flex-wrap:wrap; gap:8px;">
-            <div class="flex-gap-8">
-              <span style="font-weight:600">${escHtml(f.cbz_name)}</span>
-              <span class="badge badge-queued font-mono output-size-badge">${sizeLabel}</span>
-            </div>
-            <div class="flex-gap-8" style="flex-wrap:wrap; align-items:center;">
-              ${hasSession ? `<a class="btn btn-outline btn-sm" href="/review/${encodeURIComponent(f.cbz_name)}">Review →</a>` : ""}
-              <select class="rerender-compress-select" data-cbz="${escAttr(f.cbz_name)}" title="Compression for this manga" style="width:auto; padding:5px 10px; font-size:0.78rem;">
-                ${renderPresetOptionsHtml(hasSession)}
-              </select>
-              ${hasSession ? `<button class="btn btn-success btn-sm" onclick="rerenderFromCard(this)" data-cbz="${escAttr(f.cbz_name)}">🔄 Re-render</button>` : ""}
-              <button class="btn btn-outline btn-sm" onclick="compressSingleCBZ('${escAttr(f.cbz_name)}', this)" title="Compress this output CBZ now">🗜️ Compress</button>
-              <button class="btn btn-success btn-sm" onclick="downloadCBZ('${escAttr(f.cbz_name)}', this)">⬇️ Download</button>
-              <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="${escAttr(f.cbz_name)}" title="Delete output & session data">🗑️ Delete</button>
-            </div>
-          </div>
-        </div>
-      `;
-    }).join("");
-
-    list.querySelectorAll(".rerender-compress-select").forEach(sel => {
-      if (prevSelections[sel.dataset.cbz]) {
-        sel.value = prevSelections[sel.dataset.cbz];
-      }
-    });
-
-    initDeleteOutput();
-  } catch (err) {
-    console.warn("Failed to refresh output files list:", err);
-  }
-}
-
 function initCompressionControls() {
+  const renderToggle = document.getElementById("compress-output-toggle");
+  const rerenderToggle = document.getElementById("compress-rerender-toggle");
+  const uploadOpts = document.getElementById("compress-options");
+  const uploadFmt = document.getElementById("output-format-select");
+  const uploadQ = document.getElementById("output-quality-select");
   const globalToggle = document.getElementById("global-compress-toggle");
   const globalPreset = document.getElementById("global-compress-preset");
   const compressAllBtn = document.getElementById("compress-all-btn");
-  if (!globalToggle && !compressAllBtn) return;
+  if (!renderToggle && !rerenderToggle && !globalToggle && !compressAllBtn) return;
 
-  async function persistGlobalCompression() {
-    const enabled = globalToggle ? globalToggle.checked : false;
-    const preset = globalPreset ? globalPreset.value : "webp:85";
-    const [fmt, qStr] = preset.split(":");
+  function _readPresetFromUpload() {
+    const fmt = uploadFmt ? uploadFmt.value : "webp";
+    const quality = fmt === "png" ? 85 : parseInt(uploadQ ? uploadQ.value : "85", 10);
+    return { fmt, quality };
+  }
+
+  function _syncUploadOptsVisibility() {
+    if (!uploadOpts) return;
+    const renderOn = renderToggle ? renderToggle.checked : false;
+    const rerenderOn = (rerenderToggle ? rerenderToggle.checked : false)
+      || (globalToggle ? globalToggle.checked : false);
+    uploadOpts.style.display = (renderOn || rerenderOn) ? "" : "none";
+  }
+
+  function _syncGlobalPresetFromUpload() {
+    if (!globalPreset) return;
+    const { fmt, quality } = _readPresetFromUpload();
+    const pVal = fmt === "png" ? "png:9" : `${fmt}:${quality}`;
+    if ([...globalPreset.options].some(o => o.value === pVal)) {
+      globalPreset.value = pVal;
+    }
+  }
+
+  function _syncUploadPresetFromGlobal() {
+    if (!globalPreset) return;
+    const [fmt, qStr] = globalPreset.value.split(":");
     const quality = fmt === "png" ? 85 : parseInt(qStr || "85", 10);
-
-    // Sync the Upload card compression controls on the same page
-    const uploadToggle = document.getElementById("compress-output-toggle");
-    const uploadOpts = document.getElementById("compress-options");
-    const uploadFmt = document.getElementById("output-format-select");
-    const uploadQ = document.getElementById("output-quality-select");
-    if (uploadToggle) uploadToggle.checked = enabled;
-    if (uploadOpts) uploadOpts.style.display = enabled ? "" : "none";
     if (uploadFmt && fmt) uploadFmt.value = fmt;
     if (uploadQ && fmt !== "png") uploadQ.value = String(quality);
+  }
 
+  async function saveCompression(payload, toastMsg) {
     try {
       const resp = await fetch("/settings/compression", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          compress_output: enabled,
-          output_format: fmt || "webp",
-          output_quality: quality,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await resp.json();
-      if (data.ok) {
-        showToast(
-          enabled
-            ? `🗜️ Auto-compression ON (${(fmt || "webp").toUpperCase()} ${quality}%) for all translations & re-renders`
-            : "🗜️ Auto-compression turned OFF (raw PNG)",
-          "success"
-        );
+      if (data.ok && toastMsg) {
+        showToast(toastMsg, "success");
       }
     } catch (err) {
       showToast(`Failed to save compression setting: ${err.message}`, "error");
     }
   }
 
-  if (globalToggle) globalToggle.addEventListener("change", persistGlobalCompression);
+  if (renderToggle) {
+    renderToggle.addEventListener("change", () => {
+      const enabled = renderToggle.checked;
+      const { fmt, quality } = _readPresetFromUpload();
+      _syncUploadOptsVisibility();
+      saveCompression(
+        { compress_output: enabled, output_format: fmt, output_quality: quality },
+        enabled
+          ? `🗜️ Render-time compression ON (${fmt.toUpperCase()} ${quality}%)`
+          : "🗜️ Render-time compression OFF (initial CBZ stays raw PNG)"
+      );
+    });
+  }
+
+  async function handleRerenderToggle(enabled) {
+    if (rerenderToggle) rerenderToggle.checked = enabled;
+    if (globalToggle) globalToggle.checked = enabled;
+    _syncUploadOptsVisibility();
+    const { fmt, quality } = _readPresetFromUpload();
+    await saveCompression(
+      { compress_on_rerender: enabled, output_format: fmt, output_quality: quality },
+      enabled
+        ? `🔄 Re-render compression ON (${fmt.toUpperCase()} ${quality}%)`
+        : "🔄 Re-render compression turned OFF (raw PNG)"
+    );
+  }
+
+  if (rerenderToggle) {
+    rerenderToggle.addEventListener("change", () => handleRerenderToggle(rerenderToggle.checked));
+  }
+  if (globalToggle) {
+    globalToggle.addEventListener("change", () => handleRerenderToggle(globalToggle.checked));
+  }
+
+  [uploadFmt, uploadQ].forEach(el => {
+    if (!el) return;
+    el.addEventListener("change", () => {
+      _syncGlobalPresetFromUpload();
+      const { fmt, quality } = _readPresetFromUpload();
+      saveCompression({ output_format: fmt, output_quality: quality });
+    });
+  });
+
   if (globalPreset) {
     globalPreset.addEventListener("change", () => {
-      if (globalToggle && globalToggle.checked) {
-        persistGlobalCompression();
-      }
+      _syncUploadPresetFromGlobal();
+      const { fmt, quality } = _readPresetFromUpload();
+      saveCompression({ output_format: fmt, output_quality: quality });
     });
   }
 
@@ -1219,8 +1212,6 @@ function initCompressionControls() {
       }
     });
   }
-
-  refreshOutputFilesList();
 }
 
 // ── Delete Output ─────────────────────────────────────────────────────────────
@@ -1875,17 +1866,20 @@ async function initHomeDefaults() {
 
     // Output compression
     const compToggle = document.getElementById("compress-output-toggle");
+    const compRerenderToggle = document.getElementById("compress-rerender-toggle");
     const compOpts = document.getElementById("compress-options");
-    if (compToggle && cfg.compress_output !== undefined) {
-      compToggle.checked = Boolean(cfg.compress_output);
-      if (compOpts) compOpts.style.display = compToggle.checked ? "" : "none";
-    }
+    const renderOn = cfg.compress_output !== undefined ? Boolean(cfg.compress_output) : (compToggle ? compToggle.checked : false);
+    const rerenderVal = cfg.compress_on_rerender !== undefined ? cfg.compress_on_rerender : cfg.compress_output;
+    const rerenderOn = rerenderVal !== undefined ? Boolean(rerenderVal) : (compRerenderToggle ? compRerenderToggle.checked : false);
+    if (compToggle && cfg.compress_output !== undefined) compToggle.checked = renderOn;
+    if (compRerenderToggle && rerenderVal !== undefined) compRerenderToggle.checked = rerenderOn;
+    if (compOpts) compOpts.style.display = (renderOn || rerenderOn) ? "" : "none";
     setById("output-format-select", cfg.output_format);
     if (cfg.output_quality !== undefined) setById("output-quality-select", String(cfg.output_quality));
 
     const globalCompToggle = document.getElementById("global-compress-toggle");
-    if (globalCompToggle && cfg.compress_output !== undefined) {
-      globalCompToggle.checked = Boolean(cfg.compress_output);
+    if (globalCompToggle && rerenderVal !== undefined) {
+      globalCompToggle.checked = rerenderOn;
     }
     const globalPreset = document.getElementById("global-compress-preset");
     if (globalPreset && cfg.output_format) {

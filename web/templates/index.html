@@ -113,21 +113,37 @@
         <div class="options-grid">
           <!-- Panel 1: Output Compression -->
           <div class="option-panel" style="border-left: 3px solid var(--accent-green);">
+            {% set _comp_render = cfg.get('compress_output', False) %}
+            {% set _comp_rerender = cfg.get('compress_on_rerender', cfg.get('compress_output', False)) %}
             <div class="form-group">
               <div class="toggle-row">
                 <label class="toggle-switch" style="width:40px;height:22px">
-                  <input type="checkbox" id="compress-output-toggle" {% if cfg.get('compress_output', False) %}checked{% endif %}>
+                  <input type="checkbox" id="compress-output-toggle" {% if _comp_render %}checked{% endif %}>
                   <span class="toggle-slider" style="--slider-size:16px"></span>
                 </label>
                 <span class="toggle-label">
-                  <strong>🗜️ Compress Output CBZ</strong>
+                  <strong>🗜️ Compress at Render Time</strong>
                   <small class="text-muted d-block mt-4">
-                    Shrinks output &amp; re-rendered CBZ sizes by ~80–90% using WebP or JPEG
+                    Compress CBZ right after initial translation (turn off to compress only at re-render)
                   </small>
                 </span>
               </div>
             </div>
-            <div id="compress-options" class="form-row" style="{% if not cfg.get('compress_output', False) %}display:none;{% endif %}">
+            <div class="form-group" style="margin-top:10px;">
+              <div class="toggle-row">
+                <label class="toggle-switch" style="width:40px;height:22px">
+                  <input type="checkbox" id="compress-rerender-toggle" {% if _comp_rerender %}checked{% endif %}>
+                  <span class="toggle-slider" style="--slider-size:16px"></span>
+                </label>
+                <span class="toggle-label">
+                  <strong>🔄 Compress at Re-render Time</strong>
+                  <small class="text-muted d-block mt-4">
+                    Automatically compress final CBZs when re-rendering after review
+                  </small>
+                </span>
+              </div>
+            </div>
+            <div id="compress-options" class="form-row" style="{% if not (_comp_render or _comp_rerender) %}display:none;{% endif %}">
               <div class="form-group">
                 <label for="output-format-select">Format</label>
                 <select id="output-format-select">
@@ -294,14 +310,15 @@
       <!-- Completed Final Renderings & Output CBZs Card -->
       <div class="card">
         <div class="flex-between mb-16" style="flex-wrap:wrap; gap:10px;">
-          <div class="card-title" style="margin:0; color:var(--accent-green);">✅ Completed Final Renderings &amp; Output CBZs</div>
+          <div class="card-title" style="margin:0; color:var(--accent-green);">✅ Completed Final Renderings</div>
         </div>
 
         <div class="compression-toolbar">
+          {% set _comp_rerender_tb = cfg.get('compress_on_rerender', cfg.get('compress_output', False)) %}
           <label style="display:inline-flex; align-items:center; gap:8px; margin:0; font-size:0.84rem; color:var(--text-primary); cursor:pointer;"
-                 title="Automatically compress every future translation and re-render">
-            <input type="checkbox" id="global-compress-toggle" style="width:auto; accent-color:var(--accent-green);" {% if cfg.get('compress_output', False) %}checked{% endif %}>
-            <span>Auto-compress all future translations &amp; re-renders</span>
+                 title="Automatically compress CBZs when re-rendering (leave Compress at Render Time off if you only want to compress on re-render)">
+            <input type="checkbox" id="global-compress-toggle" style="width:auto; accent-color:var(--accent-green);" {% if _comp_rerender_tb %}checked{% endif %}>
+            <span>Auto-compress on re-render</span>
           </label>
           <div class="compression-toolbar-controls">
             {% set _cur_fmt = cfg.get('output_format', 'webp') %}
@@ -386,44 +403,6 @@
           </div>
           {% endif %}
           {% endfor %}
-        </div>
-
-        <!-- Existing Output CBZ Files -->
-        <div id="output-files-section" style="margin-top: 16px; {% if not output_files %}display:none;{% endif %}">
-          <div class="card-title" style="margin-bottom: 10px;">📦 Files in Output Folder</div>
-          <div id="output-files-list">
-            {% for f in output_files %}
-            <div class="card mb-16 output-file-card" data-cbz="{{ f.cbz_name }}" style="border-left: 3px solid var(--accent-blue);">
-              <div class="flex-between" style="flex-wrap:wrap; gap:8px;">
-                <div class="flex-gap-8">
-                  <span style="font-weight:600">{{ f.cbz_name }}</span>
-                  <span class="badge badge-queued font-mono output-size-badge">{{ "%.1f MB"|format(f.size_bytes / 1000000) }}</span>
-                </div>
-                <div class="flex-gap-8" style="flex-wrap:wrap; align-items:center;">
-                  {% if f.has_session %}
-                  <a class="btn btn-outline btn-sm" href="/review/{{ f.cbz_name }}">Review →</a>
-                  {% endif %}
-                  <select class="rerender-compress-select" data-cbz="{{ f.cbz_name }}" title="Compression for this manga"
-                          style="width:auto; padding:5px 10px; font-size:0.78rem;">
-                    <option value="default">🗜️ Global</option>
-                    <option value="webp:85">WebP 85%</option>
-                    <option value="webp:75">WebP 75%</option>
-                    <option value="webp:92">WebP 92%</option>
-                    <option value="jpeg:85">JPEG 85%</option>
-                    <option value="png:9">PNG Lossless</option>
-                    {% if f.has_session %}<option value="none">No Compress</option>{% endif %}
-                  </select>
-                  {% if f.has_session %}
-                  <button class="btn btn-success btn-sm" onclick="rerenderFromCard(this)" data-cbz="{{ f.cbz_name }}">🔄 Re-render</button>
-                  {% endif %}
-                  <button class="btn btn-outline btn-sm" onclick="compressSingleCBZ('{{ f.cbz_name }}', this)" title="Compress this output CBZ now">🗜️ Compress</button>
-                  <button class="btn btn-success btn-sm" onclick="downloadCBZ('{{ f.cbz_name }}', this)">⬇️ Download</button>
-                  <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="{{ f.cbz_name }}" title="Delete output &amp; session data">🗑️ Delete</button>
-                </div>
-              </div>
-            </div>
-            {% endfor %}
-          </div>
         </div>
       </div>
     </main>

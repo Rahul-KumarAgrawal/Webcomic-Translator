@@ -523,6 +523,8 @@ def process_cbz(
 
         # 5. Reassemble chunks: trim overlap so output has no duplicated content
         if chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0:
+            if progress_callback:
+                progress_callback(960, 1000, text="Trimming chunk overlaps...")
             _reassemble_chunks(output_tmp, chunk_meta, logger, all_bubble_results)
 
         # 6. Repack translated images into output CBZ (with optional compression)
@@ -536,8 +538,12 @@ def process_cbz(
         if compress_fmt != "none":
             logger.info("  Compressing output images (%s, quality=%d)...", compress_fmt, compress_q)
             if progress_callback:
-                progress_callback(total_pages, total_pages, text=f"Compressing output ({compress_fmt.upper()})...")
+                progress_callback(975, 1000, text=f"Compressing output ({compress_fmt.upper()})...")
+        elif progress_callback:
+            progress_callback(980, 1000, text="Repacking CBZ...")
         repack_cbz(output_tmp, output_cbz, compress_format=compress_fmt, compress_quality=compress_q)
+        if progress_callback:
+            progress_callback(1000, 1000, text="Finalizing...")
         logger.info("  ✓ Output CBZ: %s (%.2f MB)", output_cbz, os.path.getsize(output_cbz) / 1e6)
 
         # 6. Save session bubble data for review page
@@ -926,7 +932,8 @@ def _process_pages_standard(
                     logger.error("  Detection Error on page %d: %s", page_num, e)
                     detected_pages.append((page_idx, page_num, img_path, None, []))
                 if progress_callback:
-                    progress_callback(page_idx + 1, total_pages * 2, text=f"Detecting Page {page_num}/{total_pages}")
+                    pct_prog = int(350 * (page_idx + 1) / max(1, total_pages))
+                    progress_callback(pct_prog, 1000, text=f"Detecting Page {page_num}/{total_pages}")
 
             inpainter.unload_detectors()
             try:
@@ -935,14 +942,19 @@ def _process_pages_standard(
             except ImportError:
                 pass
 
-            # Sub-phase 1b: Run global batched OCR across all pages
+            # Sub-phase 1b: Run global batched OCR across all pages (35% -> 68%)
             if is_batch_hayai:
                 hayai_items = [(im, regs) for _pi, _pn, _ip, im, regs in detected_pages if im is not None and regs]
                 try:
                     if hayai_items:
-                        if progress_callback:
-                            progress_callback(total_pages, total_pages * 2, text=f"Running Hayai OCR batch ({len(hayai_items)} pages)...")
-                        inpainter.run_hayai_ocr_batch(hayai_items)
+                        def _hayai_prog(done_c, total_c):
+                            if progress_callback and total_c > 0:
+                                pct_prog = 350 + int(330 * done_c / total_c)
+                                progress_callback(
+                                    pct_prog, 1000,
+                                    text=f"Hayai OCR: {done_c}/{total_c} text crops ({len(hayai_items)} pages)...",
+                                )
+                        inpainter.run_hayai_ocr_batch(hayai_items, progress_callback=_hayai_prog)
                 except Exception as e:
                     logger.warning("  [Hayai OCR] Global batch failed (%s); falling back to per-page OCR.", e)
             else:
@@ -965,7 +977,14 @@ def _process_pages_standard(
 
                 try:
                     if vlm_items:
-                        inpainter.run_qwen_vl_batch(vlm_items)
+                        def _qwen_prog(done_c, total_c):
+                            if progress_callback and total_c > 0:
+                                pct_prog = 350 + int(330 * done_c / total_c)
+                                progress_callback(
+                                    pct_prog, 1000,
+                                    text=f"Qwen3-VL OCR: {done_c}/{total_c} crops...",
+                                )
+                        inpainter.run_qwen_vl_batch(vlm_items, progress_callback=_qwen_prog)
                 except Exception as e:
                     logger.warning("  [Qwen3-VL] Global batch failed (%s); falling back to per-page OCR.", e)
 
@@ -1000,8 +1019,9 @@ def _process_pages_standard(
                 except Exception as e:
                     logger.error("  OCR Error on page %d: %s", page_num, e)
                     page_data_list.append({"page_num": page_num, "img_path": img_path, "regions": [], "valid_regions": [], "image": None})
-                if progress_callback:
-                    progress_callback(total_pages + page_idx + 1, total_pages * 2, text=f"{ocr_label} Page {page_num}/{total_pages}")
+                if progress_callback and ((page_idx + 1) % 5 == 0 or page_idx + 1 == total_pages):
+                    pct_prog = 680 + int(40 * (page_idx + 1) / max(1, total_pages))
+                    progress_callback(pct_prog, 1000, text=f"{ocr_label} Filtering Page {page_num}/{total_pages}")
         else:
             for page_idx, img_path in enumerate(images):
                 page_num = page_idx + 1
@@ -1037,7 +1057,8 @@ def _process_pages_standard(
                     page_data_list.append({"page_num": page_num, "img_path": img_path, "regions": [], "valid_regions": [], "image": None})
 
                 if progress_callback:
-                    progress_callback(page_idx + 1, total_pages, text=f"Scanning Page {page_num}/{total_pages}")
+                    pct_prog = int(720 * (page_idx + 1) / max(1, total_pages))
+                    progress_callback(pct_prog, 1000, text=f"Scanning Page {page_num}/{total_pages}")
     finally:
         prefetch_pool.shutdown(wait=False)
 
@@ -1089,19 +1110,24 @@ def _process_pages_standard(
 
         if all_texts_to_translate:
             logger.info("━━━ Phase 2: Translating (%s) batch of %d bubbles...", cfg.get("translation_engine", "nllb"), len(all_texts_to_translate))
+            total_trans = len(all_texts_to_translate)
             if progress_callback:
-                progress_callback(1, 1, text=f"Translating {len(all_texts_to_translate)} bubbles...")
+                progress_callback(720, 1000, text=f"Translating {total_trans} bubbles...")
 
             # We translate in large chunks (e.g., 100 bubbles) to avoid hitting Gemini output limits
             # but still provide massive context.
             CHUNK_SIZE = 100
             all_translated_results = []
             
-            for i in range(0, len(all_texts_to_translate), CHUNK_SIZE):
+            for i in range(0, total_trans, CHUNK_SIZE):
                 chunk = all_texts_to_translate[i : i + CHUNK_SIZE]
-                logger.info("  Translating batch chunk %d-%d/%d...", i+1, min(i+CHUNK_SIZE, len(all_texts_to_translate)), len(all_texts_to_translate))
+                done_t = min(i + CHUNK_SIZE, total_trans)
+                logger.info("  Translating batch chunk %d-%d/%d...", i+1, done_t, total_trans)
                 chunk_results = translator.translate_batch(chunk)
                 all_translated_results.extend(chunk_results)
+                if progress_callback:
+                    pct_prog = 720 + int(100 * done_t / max(1, total_trans))
+                    progress_callback(pct_prog, 1000, text=f"Translating {done_t}/{total_trans} bubbles...")
 
             # Apply results back to regions
             for (p_idx, r_idx), result in zip(region_map, all_translated_results):
@@ -1111,9 +1137,8 @@ def _process_pages_standard(
         else:
             logger.info("━━━ Phase 2: No text found to translate.")
 
-        # Scale 100% for Phase 2
         if progress_callback:
-            progress_callback(1, 1, text="Translation complete.")
+            progress_callback(820, 1000, text="Translation complete.")
 
     # Unload translation model to free VRAM for inpainting
     translator.unload()
@@ -1201,7 +1226,8 @@ def _process_pages_standard(
                 per_page[p_idx] = p_res
                 done_count += 1
                 if progress_callback:
-                    progress_callback(done_count, total_pages, text=f"Rendering Page {p_num}/{total_pages}")
+                    pct_prog = 820 + int(140 * done_count / max(1, total_pages))
+                    progress_callback(pct_prog, 1000, text=f"Rendering Page {done_count}/{total_pages}")
         for idx in sorted(per_page):
             all_bubble_results.extend(per_page[idx])
     else:
@@ -1210,7 +1236,8 @@ def _process_pages_standard(
             _, p_num, p_res = _render_one_page(page_idx, p_data)
             all_bubble_results.extend(p_res)
             if progress_callback:
-                progress_callback(page_idx + 1, total_pages, text=f"Rendering Page {p_num}/{total_pages}")
+                pct_prog = 820 + int(140 * (page_idx + 1) / max(1, total_pages))
+                progress_callback(pct_prog, 1000, text=f"Rendering Page {p_num}/{total_pages}")
 
     inpainter.unload_models()
     translator.unload_model()

@@ -69,9 +69,15 @@ class DetectorMixin:
         import cv2
 
         patch = img_np[by1:by2, bx1:bx2]
+        img_h, img_w = img_np.shape[:2]
         bh, bw = patch.shape[:2]
         if bw < 12 or bh < 12:
             return None
+
+        touches_top = by1 <= 4
+        touches_bottom = by2 >= img_h - 4
+        touches_left = bx1 <= 4
+        touches_right = bx2 >= img_w - 4
 
         cy1, cy2 = int(bh * 0.25), max(int(bh * 0.25) + 1, int(bh * 0.75))
         cx1, cx2 = int(bw * 0.25), max(int(bw * 0.25) + 1, int(bw * 0.75))
@@ -98,15 +104,24 @@ class DetectorMixin:
                     continue
                 vals, counts = np.unique(pos, return_counts=True)
                 best_l = int(vals[np.argmax(counts)])
-                if int(stats[best_l, cv2.CC_STAT_AREA]) < 0.18 * bw * bh:
+                if int(stats[best_l, cv2.CC_STAT_AREA]) < 0.12 * bw * bh:
                     continue
 
-                corners = sum(
+                unclipped_corners = 0
+                if not (touches_top or touches_left) and lbls[0, 0] == best_l:
+                    unclipped_corners += 1
+                if not (touches_top or touches_right) and lbls[0, bw - 1] == best_l:
+                    unclipped_corners += 1
+                if not (touches_bottom or touches_left) and lbls[bh - 1, 0] == best_l:
+                    unclipped_corners += 1
+                if not (touches_bottom or touches_right) and lbls[bh - 1, bw - 1] == best_l:
+                    unclipped_corners += 1
+                total_corners = sum(
                     1
                     for sy, sx in ((0, 0), (0, bw - 1), (bh - 1, 0), (bh - 1, bw - 1))
                     if lbls[sy, sx] == best_l
                 )
-                if corners >= 2:
+                if unclipped_corners >= 2 or total_corners >= 3:
                     continue
 
                 comp = (lbls == best_l).astype(np.uint8) * 255
@@ -117,7 +132,7 @@ class DetectorMixin:
                     continue
                 cnt = max(contours, key=cv2.contourArea)
                 area = cv2.contourArea(cnt)
-                if 0.22 * bw * bh <= area <= 0.86 * bw * bh:
+                if 0.14 * bw * bh <= area <= 0.88 * bw * bh:
                     best_cnt = cnt
                     break
             if best_cnt is not None:
