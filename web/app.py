@@ -144,7 +144,16 @@ CORS(app, origins=[
     "https://*.vercel.app",
     "https://*.trycloudflare.com",
     "https://*.ngrok-free.dev",
-], supports_credentials=True)
+    "https://*.ngrok-free.app",
+    "https://*.ngrok.app",
+    "https://*.ngrok.io",
+], supports_credentials=True, allow_headers=[
+    "Content-Type",
+    "X-Auth-Token",
+    "ngrok-skip-browser-warning",
+    "Cache-Control",
+    "Accept",
+])
 
 import secrets
 from functools import wraps
@@ -183,8 +192,9 @@ def require_auth(f):
 @app.context_processor
 def inject_tunnel_config():
     cfg = _load_cfg()
+    # Local/direct backend serves same-origin API routes directly without bouncing through tunnel_url.
     return {
-        "tunnel_url": cfg.get("tunnel_url", ""),
+        "tunnel_url": "",
         "tunnel_auth_token": cfg.get("tunnel_auth_token", ""),
     }
 
@@ -341,6 +351,13 @@ def _list_output_cbzs(cfg: dict = None) -> list:
     return files
 
 
+def _normalize_floating_text_style(val: str) -> str:
+    style = str(val or "default").strip().lower()
+    if style in ("default", "box_border", "opencv_outline", "lama_outline", "aot_outline"):
+        return style
+    return "default"
+
+
 def _save_cfg(cfg: dict) -> None:
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
@@ -370,7 +387,8 @@ class TranslationQueue:
             global_upscale_impl: str = "none",
             compress_output: bool = False,
             output_format: str = "webp",
-            output_quality: int = 85) -> str:
+            output_quality: int = 85,
+            floating_text_style: str = "default") -> str:
         job_id = f"{cbz_name}_{int(time.time())}"
         job = {
             "id":          job_id,
@@ -392,6 +410,7 @@ class TranslationQueue:
             "compress_output": compress_output,
             "output_format": output_format,
             "output_quality": output_quality,
+            "floating_text_style": _normalize_floating_text_style(floating_text_style),
             "output_size_bytes": 0,
             "status":      "queued",
             "progress":    0,
@@ -561,6 +580,8 @@ def _run_job(job: dict):
         cfg["output_format"] = job["output_format"]
     if job.get("output_quality") is not None:
         cfg["output_quality"] = int(job["output_quality"])
+    if "floating_text_style" in job:
+        cfg["floating_text_style"] = _normalize_floating_text_style(job["floating_text_style"])
 
     cbz_path   = os.path.join(_ROOT, "input", job["cbz_name"])
     output_dir = cfg.get("output_folder", "./output")
@@ -668,6 +689,9 @@ def upload():
         output_quality = int(request.form.get("output_quality", cfg_defaults.get("output_quality", 85)))
     except (TypeError, ValueError):
         output_quality = int(cfg_defaults.get("output_quality", 85))
+    floating_text_style = _normalize_floating_text_style(
+        request.form.get("floating_text_style") or cfg_defaults.get("floating_text_style", "default")
+    )
 
     if not f.filename.lower().endswith(".cbz"):
         return jsonify({"error": "Only .cbz files are accepted"}), 400
@@ -704,6 +728,7 @@ def upload():
         compress_output=compress_output,
         output_format=output_format,
         output_quality=output_quality,
+        floating_text_style=floating_text_style,
     )
     logger.info(
         "Queued: %s (series=%s, src=%s, tgt=%s, engine=%s, det=%s, ocr=%s, inpaint=%s, force=%s, chunk=%d/%d, job=%s)",
@@ -766,6 +791,18 @@ def list_outputs():
         },
         "compress_all": dict(_compress_all_state),
     })
+
+
+@app.route("/settings/floating_style", methods=["POST"])
+@require_auth
+def save_floating_style_setting():
+    """Persist floating text/SFX rendering style quickly from the home UI."""
+    data = request.get_json(silent=True) or {}
+    cfg = _load_cfg()
+    style = _normalize_floating_text_style(data.get("floating_text_style", "default"))
+    cfg["floating_text_style"] = style
+    _save_cfg(cfg)
+    return jsonify({"ok": True, "floating_text_style": style})
 
 
 @app.route("/settings/compression", methods=["POST"])
@@ -1320,6 +1357,7 @@ def rerender_cbz(cbz_name: str):
     req_compress_output = payload.get("compress_output")
     req_output_format = payload.get("output_format")
     req_output_quality = payload.get("output_quality")
+    req_floating_style = payload.get("floating_text_style") or request.form.get("floating_text_style")
 
     # Create a new job in the SSE queue for tracking
     with open(session_path, "r", encoding="utf-8") as f:
@@ -1353,6 +1391,10 @@ def rerender_cbz(cbz_name: str):
             _tq.update(jid, status="processing", progress=0, total=estimated_total, progress_text="Extracting images...")
 
             cfg = _load_cfg()
+            floating_style = _normalize_floating_text_style(
+                req_floating_style or cfg.get("floating_text_style", "default")
+            )
+            cfg["floating_text_style"] = floating_style
             inpainter = Inpainter(cfg=cfg)
             font_cfg = {
                 **(cfg.get("default_font") or {"family": None, "color": "auto", "size": "auto"}),
@@ -1363,6 +1405,14 @@ def rerender_cbz(cbz_name: str):
             bg_cache_dir = os.path.join(SESSIONS_DIR, "bg_cache", cbz_name.replace(".cbz", ""))
             cached_bg_pages = sorted(Path(bg_cache_dir).glob("page_*.png")) if os.path.isdir(bg_cache_dir) else []
             has_cache = len(cached_bg_pages) > 0
+            cached_floating_style = "default"
+            fs_marker_path = os.path.join(bg_cache_dir, ".floating_style")
+            if os.path.exists(fs_marker_path):
+                try:
+                    with open(fs_marker_path, "r", encoding="utf-8") as _fsf:
+                        cached_floating_style = _normalize_floating_text_style(_fsf.read())
+                except OSError:
+                    pass
 
             # Group bubbles by page_num early so we know if original pixels are needed
             session_bubbles = session.get("bubbles", [])
@@ -1370,7 +1420,11 @@ def rerender_cbz(cbz_name: str):
             for b in session_bubbles:
                 pg = b.get("page_num", 0)
                 bubbles_by_page.setdefault(pg, []).append(b)
-            needs_orig = any(b.get("skip_inpaint") for b in session_bubbles)
+            has_floating_bubbles = any(
+                b.get("mask_pts") is None and not b.get("skip_inpaint") for b in session_bubbles
+            )
+            reclean_floating = (floating_style != cached_floating_style) and has_floating_bubbles
+            needs_orig = any(b.get("skip_inpaint") for b in session_bubbles) or reclean_floating
 
             # Skip re-extracting/re-stitching the original CBZ whenever bg_cache
             # already holds all pages/chunks and no bubble needs restore-from-original.
@@ -1515,6 +1569,11 @@ def rerender_cbz(cbz_name: str):
                     else:
                         regions.append(br)
                     page_regions.append((None, br, page_num, ""))
+
+                if reclean_floating and tmp_dir is not None and os.path.exists(img_path):
+                    if orig_img is None:
+                        orig_img = Image.open(img_path).convert("RGB")
+                    inpainted_image = inpainter._clean_floating_regions_only(inpainted_image, orig_img, regions)
 
                 final = inpainter.render_text(inpainted_image, regions)
                 if bounds:
@@ -1663,6 +1722,7 @@ def settings_page():
 
 
 @app.route("/settings/data")
+@require_auth
 def settings_data():
     """Return the current config as JSON so the Vercel UI shell can populate the settings form."""
     cfg = _load_cfg()
@@ -1695,6 +1755,7 @@ def settings_save():
     except ValueError:
         pass
     cfg["font_detection_engine"] = request.form.get("font_detection_engine", "default").strip()
+    cfg["floating_text_style"] = _normalize_floating_text_style(request.form.get("floating_text_style", "default"))
     
     # Default font
     cfg.setdefault("default_font", {})

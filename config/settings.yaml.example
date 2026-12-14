@@ -8,8 +8,10 @@ baidu_secret_key: ''
 chunk_height: 2500
 chunk_overlap: 250
 compress_output: false
+compress_on_rerender: false
 output_format: webp
 output_quality: 85
+floating_text_style: default
 deepl_api_key: ''          # Get from: https://www.deepl.com/pro-api
 default_font:
   color: auto

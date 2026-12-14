@@ -32,33 +32,12 @@ We use **ngrok** to create a secure tunnel from the public internet directly to 
 
 ---
 
-## Step 2: Connect the Frontend to Your Tunnel
-The Vercel UI needs to know the address of your specific ngrok tunnel so it can send translation requests to your PC.
-
-1. Open the file located at: `deploy\vercel_deploy\web\static\main.js`
-2. At the very top of the file, find the `BACKEND_API_BASE` variable.
-3. Change it to match your exact ngrok domain:
-   ```javascript
-   const BACKEND_API_BASE = "https://your-name.ngrok-free.dev";
-   ```
-*(Do not put a trailing slash `/` at the end of the URL).*
-
----
-
-## Step 3: Deploy to Vercel
-Now you will upload the frontend UI code to Vercel.
-
-1. Open a terminal or command prompt inside the `deploy\vercel_deploy` folder.
-2. Log into Vercel via the CLI:
-   ```bash
-   npx vercel login
-   ```
-3. Deploy the application to production:
-   ```bash
-   npx vercel --prod
-   ```
-4. Follow the on-screen prompts (accept the defaults by pressing Enter).
-5. Vercel will give you a live Production URL (e.g., `https://my-comic-translator.vercel.app`).
+## Step 2: Connect & Deploy to Vercel
+You can run the 1-click wizard **`deploy\deploy_cloud.bat`** (which calls `scripts/deploy_cloud.py`) to automatically:
+1. Update `run_web.bat` and `config/settings.yaml` (`tunnel_url` + `tunnel_auth_token`).
+2. Sync the latest `web/static` and `web/templates` files into `deploy\vercel_deploy\web`.
+3. Set `TUNNEL_URL` (`https://your-name.ngrok-free.dev`) and `TUNNEL_AUTH_TOKEN` in Vercel environment variables (`production` and `preview`).
+4. Deploy `deploy\vercel_deploy` to production (`npx vercel --prod --yes`).
 
 ---
 

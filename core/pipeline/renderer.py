@@ -72,6 +72,7 @@ class RendererMixin:
                     logger.debug("[Yuzumarker] Region style: %s", detected_style)
 
         active_regions = [r for r in regions if r.translated_text]
+        floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
         for region in regions:
             if not region.translated_text:
                 continue
@@ -91,17 +92,42 @@ class RendererMixin:
             )
 
             bg_color = self._detect_bubble_bg_color(result, region)
+            is_floating = getattr(region, "bubble_id", -1) == -1 and region.mask_pts is None
+            if is_floating and floating_style == "box_border":
+                cleaned_info = getattr(region, "_box_border_cleaned", None)
+                if cleaned_info is not None:
+                    bg_color = cleaned_info[4]
+                elif min(bg_color) >= 195:
+                    bg_color = (255, 255, 255)
+                elif max(bg_color) <= 45:
+                    bg_color = (0, 0, 0)
+
             if color == "auto":
                 color = "#FFFFFF" if self._is_dark_background(bg_color) else "#000000"
 
             if region.bubble_id != -1:
                 outline_color = f"#{bg_color[0]:02X}{bg_color[1]:02X}{bg_color[2]:02X}"
+                stroke_w = 1
             else:
                 outline_color = "#000000" if color.upper() in ("#FFFFFF", "#FFF", "WHITE") else "#FFFFFF"
+                if is_floating and floating_style in ("opencv_outline", "lama_outline", "aot_outline"):
+                    stroke_w = max(2, min(4, int(round(font_size * 0.14))))
+                else:
+                    stroke_w = 1
 
             font = self._load_font(font_path, font_size)
             self._draw_text_in_bubble(
-                draw, region, region.translated_text, font, color, outline_color, row_spans=row_spans
+                draw,
+                region,
+                region.translated_text,
+                font,
+                color,
+                outline_color,
+                row_spans=row_spans,
+                stroke_width=stroke_w,
+                box_border=(is_floating and floating_style == "box_border"),
+                box_bg_color=bg_color,
+                img_size=result.size,
             )
 
         return result
@@ -185,9 +211,10 @@ class RendererMixin:
     ) -> Optional[dict]:
         """Compute eroded interior (left_x, right_x) spans per local row y inside region.mask_pts."""
         if region.mask_pts is None or len(region.mask_pts) < 3 or region.w <= 8 or region.h <= 8:
-            # Allow tall narrow mask-less vertical Japanese text columns (e.g. dark-bg whispers)
+            # Allow tall narrow mask-less vertical Japanese text columns (e.g. dark-bg whispers & SFX)
             # to expand horizontally instead of forcing single-word horizontal English into 55px.
-            if region.mask_pts is None and region.h >= region.w * 1.8 and region.w < 120:
+            min_aspect = 1.35 if getattr(region, "bubble_id", -1) == -1 else 1.8
+            if region.mask_pts is None and region.h >= region.w * min_aspect and region.w < 120:
                 target_w = min(max(region.w * 2, 140), int(region.h * 0.72))
                 cx = region.x + region.w * 0.5
                 lx = int(round(cx - target_w * 0.5))
@@ -699,7 +726,29 @@ class RendererMixin:
         emoji_font: ImageFont.FreeTypeFont,
         color: str,
         outline_color: str,
+        stroke_width: int = 1,
     ) -> None:
+        if stroke_width > 1:
+            if not any(ord(c) > 126 or self._is_emoji(c) for c in line):
+                draw.text(
+                    (x, y), line, font=primary_font, fill=color, stroke_width=stroke_width, stroke_fill=outline_color
+                )
+                return
+
+            current_x = x
+            for char in line:
+                font = emoji_font if self._needs_emoji_font(char, primary_font) else primary_font
+                draw.text(
+                    (current_x, y),
+                    char,
+                    font=font,
+                    fill=color,
+                    stroke_width=stroke_width,
+                    stroke_fill=outline_color,
+                )
+                current_x += int(draw.textlength(char, font=font))
+            return
+
         if not any(ord(c) > 126 or self._is_emoji(c) for c in line):
             for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
                 draw.text((x + dx, y + dy), line, font=primary_font, fill=outline_color)
@@ -738,6 +787,10 @@ class RendererMixin:
         color: str,
         outline_color: str = None,
         row_spans: Optional[dict] = None,
+        stroke_width: int = 1,
+        box_border: bool = False,
+        box_bg_color: tuple = (255, 255, 255),
+        img_size: Optional[tuple] = None,
     ) -> None:
         font_size = font.size if hasattr(font, "size") else 12
         emoji_font = self._load_emoji_font(font_size)
@@ -759,8 +812,50 @@ class RendererMixin:
                     region, text, font, emoji_font, draw, row_spans=None, force_all=True
                 )
 
+        if img_size is not None and placements:
+            img_w, img_h = img_size
+            clamped = []
+            for line, lx, ly in placements:
+                lw = int(self._get_mixed_textlength(line, font, emoji_font, draw))
+                lx = max(6, min(lx, max(6, img_w - lw - 6)))
+                ly = max(4, min(ly, max(4, img_h - font_size - 6)))
+                clamped.append((line, lx, ly))
+            placements = clamped
+
+        if box_border and placements:
+            line_h = max(font_size + 2, int(round(font_size * 1.12)))
+            min_tx = min(px for _, px, _ in placements)
+            min_ty = min(py for _, _, py in placements)
+            max_tx = max(px + int(self._get_mixed_textlength(line, font, emoji_font, draw)) for line, px, _ in placements)
+            max_ty = max(py + line_h for _, _, py in placements)
+
+            cleaned_info = getattr(region, "_box_border_cleaned", None)
+            if cleaned_info is not None:
+                cx1, cy1, cx2, cy2, fill_tuple = cleaned_info
+            else:
+                cx1, cy1, cx2, cy2 = region.x - 4, region.y - 4, region.x + region.w + 4, region.y + region.h + 4
+                fill_tuple = box_bg_color
+
+            bx1 = min(cx1, min_tx - 7)
+            by1 = min(cy1, min_ty - 6)
+            bx2 = max(cx2, max_tx + 7)
+            by2 = max(cy2, max_ty + 6)
+            if img_size is not None:
+                img_w, img_h = img_size
+                bx1 = max(1, bx1)
+                by1 = max(1, by1)
+                bx2 = min(img_w - 2, bx2)
+                by2 = min(img_h - 2, by2)
+            fill_hex = f"#{fill_tuple[0]:02X}{fill_tuple[1]:02X}{fill_tuple[2]:02X}"
+            border_hex = "#FFFFFF" if self._is_dark_background(fill_tuple) else "#111111"
+            draw.rounded_rectangle([bx1, by1, bx2, by2], radius=8, fill=fill_hex, outline=border_hex, width=2)
+            outline_color = fill_hex
+            stroke_width = 1
+
         if outline_color is None:
             outline_color = "#000000" if color.upper() in ("#FFFFFF", "#FFF", "WHITE") else "#FFFFFF"
 
         for line, x, y in placements:
-            self._draw_mixed_line(draw, x, y, line, font, emoji_font, color, outline_color)
+            self._draw_mixed_line(
+                draw, x, y, line, font, emoji_font, color, outline_color, stroke_width=stroke_width
+            )

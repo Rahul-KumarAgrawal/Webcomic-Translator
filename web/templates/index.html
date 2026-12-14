@@ -229,8 +229,8 @@
             </div>
           </div>
 
-          <!-- Panel 4: Force Re-translate -->
-          <div class="option-panel">
+          <!-- Panel 4: Force Re-translate & Floating Text / SFX Style -->
+          <div class="option-panel" style="border-left: 3px solid var(--accent-purple);">
             <div class="form-group">
               <div class="toggle-row">
                 <label class="toggle-switch" style="width:40px;height:22px">
@@ -244,6 +244,20 @@
                   </small>
                 </span>
               </div>
+            </div>
+            <div class="form-group" style="margin-top:12px;">
+              <label for="floating-text-style-select">✨ Floating Text Style (Outside Bubbles)</label>
+              {% set _fts = cfg.get('floating_text_style', 'default') %}
+              <select id="floating-text-style-select" name="floating_text_style">
+                <option value="default" {% if _fts == 'default' %}selected{% endif %}>📦 Standard Box (Default Solid)</option>
+                <option value="box_border" {% if _fts == 'box_border' %}selected{% endif %}>🔲 Option 1 · Box + Full Border Boundary</option>
+                <option value="opencv_outline" {% if _fts == 'opencv_outline' %}selected{% endif %}>✨ Option 2 · Fast Stroke Clean + Outline (No LaMa)</option>
+                <option value="lama_outline" {% if _fts == 'lama_outline' %}selected{% endif %}>🪄 Option 3 · Smart LaMa (Floating Text) + Outline</option>
+                <option value="aot_outline" {% if _fts == 'aot_outline' %}selected{% endif %}>⚡ Option 4 · Smart AOT (Fast 22MB, Floating Text) + Outline</option>
+              </select>
+              <small id="floating-style-hint" class="text-muted d-block mt-4">
+                Controls how floating text outside bubbles is cleaned and outlined.
+              </small>
             </div>
           </div>
         </div>

@@ -1,94 +1,135 @@
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 
-def prompt_domain():
-    print("\n" + "="*50)
+import yaml
+
+
+def prompt_domain(default_domain: str = ""):
+    print("\n" + "=" * 54)
     print(" ☁️  CBZ Translator - Cloud Deployment Wizard ")
-    print("="*50)
-    print("\nTo deploy the UI to Vercel, you need an ngrok static domain.")
-    print("If you don't have one, get a free static domain from: https://dashboard.ngrok.com/cloud-edge/domains")
-    print("\nEnter your exact ngrok domain (e.g., cod-concave-glucose.ngrok-free.dev).")
+    print("=" * 54)
+    print("\nEnter your static ngrok domain (e.g., cod-concave-glucose.ngrok-free.dev).")
     print("Do NOT include 'https://' or trailing slashes.")
-    
-    domain = input("\nNgrok Domain: ").strip()
-    
-    # Clean up user input just in case they added https://
+    prompt_lbl = f"\nNgrok Domain [{default_domain}]: " if default_domain else "\nNgrok Domain: "
+    domain = input(prompt_lbl).strip() or default_domain
     domain = domain.replace("https://", "").replace("http://", "").split("/")[0]
-    
     if not domain or "ngrok" not in domain:
         print("\n[!] Warning: This doesn't look like a standard ngrok domain.")
-        confirm = input("Are you sure you want to use '%s'? (y/n): " % domain)
-        if confirm.lower() != 'y':
+        confirm = input(f"Are you sure you want to use '{domain}'? (y/n): ")
+        if confirm.lower() != "y":
             sys.exit(1)
-            
     return domain
 
-def update_file(filepath, pattern, replacement, success_msg):
+
+def update_file(filepath: str, pattern: str, replacement: str, success_msg: str) -> bool:
     if not os.path.exists(filepath):
         print(f"[!] Error: Could not find {filepath}")
         return False
-        
     with open(filepath, "r", encoding="utf-8") as f:
         content = f.read()
-        
     new_content, count = re.subn(pattern, replacement, content)
-    
     if count > 0:
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(new_content)
         print(f"[OK] {success_msg}")
         return True
-    else:
-        print(f"[!] Warning: Pattern not found in {filepath}. It might already be updated.")
-        return False
+    print(f"[!] Already up to date or pattern missing in {filepath}")
+    return False
+
+
+def sync_vercel_assets(root_dir: str, vercel_dir: str) -> None:
+    """Mirror local web/static and web/templates into deploy/vercel_deploy/web."""
+    for sub in ("static", "templates"):
+        src_dir = os.path.join(root_dir, "web", sub)
+        dst_dir = os.path.join(vercel_dir, "web", sub)
+        os.makedirs(dst_dir, exist_ok=True)
+        for fname in os.listdir(src_dir):
+            src_f = os.path.join(src_dir, fname)
+            dst_f = os.path.join(dst_dir, fname)
+            if os.path.isfile(src_f):
+                shutil.copy2(src_f, dst_f)
+    print("[OK] Synced web/static and web/templates -> deploy/vercel_deploy/web")
+
+
+def update_settings_yaml(root_dir: str, backend_url: str) -> str:
+    cfg_path = os.path.join(root_dir, "config", "settings.yaml")
+    cfg = {}
+    if os.path.exists(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    cfg["tunnel_url"] = backend_url
+    if not cfg.get("tunnel_auth_token"):
+        cfg["tunnel_auth_token"] = secrets.token_urlsafe(32)
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
+    print(f"[OK] Updated config/settings.yaml tunnel_url -> {backend_url}")
+    return cfg["tunnel_auth_token"]
+
+
+def set_vercel_env(vercel_dir: str, name: str, value: str) -> None:
+    for env in ("production", "preview"):
+        subprocess.run(
+            ["npx", "vercel", "env", "rm", name, env, "--yes"],
+            cwd=vercel_dir,
+            shell=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["npx", "vercel", "env", "add", name, env],
+            input=value.encode("utf-8"),
+            cwd=vercel_dir,
+            shell=True,
+            check=True,
+        )
+    print(f"[OK] Set Vercel env {name} (production, preview)")
+
 
 def main():
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     vercel_dir = os.path.join(root_dir, "deploy", "vercel_deploy")
 
-    domain = prompt_domain()
+    cfg_path = os.path.join(root_dir, "config", "settings.yaml")
+    default_domain = ""
+    if os.path.exists(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cur_url = (yaml.safe_load(f) or {}).get("tunnel_url", "")
+            default_domain = cur_url.replace("https://", "").replace("http://", "").split("/")[0]
+
+    domain = prompt_domain(default_domain=default_domain)
     backend_url = f"https://{domain}"
-    
-    print("\n[1/3] Injecting your ngrok domain into configuration files...")
-    
-    # 1. Update run_web.bat
+
+    print("\n[1/4] Updating run_web.bat, settings.yaml, and syncing Vercel UI...")
     update_file(
         os.path.join(root_dir, "run_web.bat"),
         r'npx ngrok http 5000 --domain=[^\s"]+',
-        f'npx ngrok http 5000 --domain={domain}',
-        "Updated local backend ngrok tunnel (run_web.bat)"
+        f"npx ngrok http 5000 --domain={domain}",
+        "Updated local backend ngrok tunnel (run_web.bat)",
     )
-    
-    # 2. Update main.js (both local and deploy/vercel_deploy copies)
-    js_pattern = r'const BACKEND_API_BASE\s*=\s*"[^"]+";'
-    js_replacement = f'const BACKEND_API_BASE = "{backend_url}";'
-    
-    update_file(os.path.join(root_dir, "web", "static", "main.js"), js_pattern, js_replacement, "Updated local UI JavaScript (web/static/main.js)")
-    update_file(os.path.join(vercel_dir, "web", "static", "main.js"), js_pattern, js_replacement, "Updated Vercel UI JavaScript (deploy/vercel_deploy/web/static/main.js)")
-    
-    print("\n[2/3] Authenticating with Vercel...")
-    print("If you are not logged in, Vercel will open a browser window to authenticate.")
-    try:
+    auth_token = update_settings_yaml(root_dir, backend_url)
+    sync_vercel_assets(root_dir, vercel_dir)
+
+    print("\n[2/4] Checking Vercel CLI authentication...")
+    who = subprocess.run(["npx", "vercel", "whoami"], cwd=vercel_dir, shell=True)
+    if who.returncode != 0:
         subprocess.run(["npx", "vercel", "login"], check=True, cwd=vercel_dir, shell=True)
-    except subprocess.CalledProcessError:
-        print("\n[!] Vercel login failed or was cancelled. Exiting.")
-        sys.exit(1)
-        
-    print("\n[3/3] Deploying to Vercel Production...")
-    print("This will take about 30-60 seconds. Please wait...")
-    try:
-        subprocess.run(["npx", "vercel", "--prod", "--yes"], check=True, cwd=vercel_dir, shell=True)
-        print("\n" + "="*50)
-        print(" 🎉 Deployment Complete!")
-        print("="*50)
-        print("\nYour website is live! You can now access it from any device.")
-        print("IMPORTANT: Leave 'run_web.bat' running on your PC so the website can communicate with your GPU.")
-        print("\nPress any key to exit.")
-    except subprocess.CalledProcessError:
-        print("\n[!] Deployment failed. Check the errors above.")
-        sys.exit(1)
+
+    print("\n[3/4] Updating Vercel environment variables (TUNNEL_URL, TUNNEL_AUTH_TOKEN)...")
+    set_vercel_env(vercel_dir, "TUNNEL_URL", backend_url)
+    set_vercel_env(vercel_dir, "TUNNEL_AUTH_TOKEN", auth_token)
+
+    print("\n[4/4] Deploying to Vercel Production...")
+    subprocess.run(["npx", "vercel", "--prod", "--yes"], check=True, cwd=vercel_dir, shell=True)
+    print("\n" + "=" * 54)
+    print(" 🎉 Deployment Complete!")
+    print("=" * 54)
+    print(f"Backend Tunnel: {backend_url}")
+    print("Leave 'run_web.bat' running on your PC so Vercel can talk to your GPU.")
+
 
 if __name__ == "__main__":
     main()

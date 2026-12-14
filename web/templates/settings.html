@@ -116,6 +116,20 @@
                                 </select>
                             </div>
                         </div>
+                        <div class="form-group">
+                            <label for="floating_text_style">✨ Floating Text Style (Outside Bubbles)</label>
+                            {% set _fts = cfg.get('floating_text_style', 'default') %}
+                            <select id="floating_text_style" name="floating_text_style">
+                                <option value="default" {% if _fts=='default' %}selected{% endif %}>📦 Standard Box (Default)</option>
+                                <option value="box_border" {% if _fts=='box_border' %}selected{% endif %}>🔲 Option 1 · Box + Full Border Boundary</option>
+                                <option value="opencv_outline" {% if _fts=='opencv_outline' %}selected{% endif %}>✨ Option 2 · Fast Stroke Clean + Outline (No LaMa)</option>
+                                <option value="lama_outline" {% if _fts=='lama_outline' %}selected{% endif %}>🪄 Option 3 · Smart LaMa (Floating Text) + Outline</option>
+                                <option value="aot_outline" {% if _fts=='aot_outline' %}selected{% endif %}>⚡ Option 4 · Smart AOT (Fast 22MB, Floating Text) + Outline</option>
+                            </select>
+                            <small class="text-muted d-block mt-4">
+                                <strong>Opt 1:</strong> Clean box with full border · <strong>Opt 2:</strong> Fast CPU stroke erase + thick text outline · <strong>Opt 3 / 4:</strong> LaMa (197MB) or fast AOT (22MB) on floating text over art + thick outline (bubbles stay fast Solid).
+                            </small>
+                        </div>
                         <div class="form-row">
                             <div class="form-group">
                                 <label for="source-lang-select">Default Source</label>

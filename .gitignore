@@ -39,6 +39,8 @@ config/*.json
 autodetect/config.json
 .env
 .env.*
+ngrok.yml
+*.log
 
 # Translation Memory Databases (Personal Data)
 memory/series/
@@ -48,8 +50,10 @@ memory/global/*.json
 
 # Vercel Build / Local Link State
 .vercel/
+**/.vercel/
 deploy/.vercel/
 deploy/vercel_deploy/
+deploy/vercel_deploy/config/*.yaml
 node_modules/
 
 # AI / Editor Scratch

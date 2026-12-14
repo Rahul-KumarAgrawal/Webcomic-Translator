@@ -1239,6 +1239,14 @@ def _process_pages_standard(
                 pct_prog = 820 + int(140 * (page_idx + 1) / max(1, total_pages))
                 progress_callback(pct_prog, 1000, text=f"Rendering Page {p_num}/{total_pages}")
 
+    try:
+        bg_cache_root = os.path.join(_ROOT, "web", "sessions", "bg_cache", cbz_name.replace(".cbz", ""))
+        os.makedirs(bg_cache_root, exist_ok=True)
+        with open(os.path.join(bg_cache_root, ".floating_style"), "w", encoding="utf-8") as _fsf:
+            _fsf.write(str(cfg.get("floating_text_style", "default") or "default").strip().lower())
+    except OSError:
+        pass
+
     inpainter.unload_models()
     translator.unload_model()
     return all_bubble_results

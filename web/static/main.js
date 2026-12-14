@@ -12,7 +12,13 @@
 // Tunnel URL and auth token are injected by Flask templates via window.__CBZ_CONFIG__
 // When accessing locally (localhost:5000), no tunnel is needed — requests go to same origin.
 const _cbzCfg = window.__CBZ_CONFIG__ || {};
-const BACKEND_API_BASE = _cbzCfg.tunnelUrl || "";
+const _rawTunnelUrl = (_cbzCfg.tunnelUrl || "").replace(/\/+$/, "");
+const _isLocalOrigin = (
+  window.location.hostname === "localhost"
+  || window.location.hostname === "127.0.0.1"
+  || window.location.origin === _rawTunnelUrl
+);
+const BACKEND_API_BASE = (_rawTunnelUrl && !_isLocalOrigin) ? _rawTunnelUrl : "";
 const _AUTH_TOKEN = _cbzCfg.authToken || "";
 
 // Automatically route relative fetch calls to our backend (tunnel or same-origin)
@@ -386,6 +392,9 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
   const globalUpscaleModeSelect = document.getElementById("global-upscale-mode");
   const globalUpscaleMode = globalUpscaleModeSelect ? globalUpscaleModeSelect.value : "none";
 
+  const floatingStyleSel = document.getElementById("floating-text-style-select");
+  const floatingTextStyle = floatingStyleSel ? floatingStyleSel.value : "default";
+
   // Output compression
   const compressToggle = document.getElementById("compress-output-toggle");
   const compressEnabled = compressToggle ? compressToggle.checked : false;
@@ -480,6 +489,7 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
     fd.append("compress_output", compressEnabled ? "true" : "false");
     fd.append("output_format", outputFormat);
     fd.append("output_quality", outputQuality);
+    fd.append("floating_text_style", floatingTextStyle);
 
     try {
       const resp = await fetch("/upload", { method: "POST", body: fd });
@@ -1214,6 +1224,33 @@ function initCompressionControls() {
   }
 }
 
+function initFloatingStyleControl() {
+  const sel = document.getElementById("floating-text-style-select");
+  if (!sel) return;
+  const labels = {
+    default: "Standard Box",
+    box_border: "Option 1 · Box + Full Border",
+    opencv_outline: "Option 2 · Fast Stroke Clean + Outline",
+    lama_outline: "Option 3 · Smart LaMa (Floating Text) + Outline",
+    aot_outline: "Option 4 · Smart AOT (Fast 22MB, Floating Text) + Outline",
+  };
+  sel.addEventListener("change", async () => {
+    try {
+      const resp = await fetch("/settings/floating_style", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ floating_text_style: sel.value }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        showToast(`✨ Floating text style: ${labels[data.floating_text_style] || data.floating_text_style}`, "success");
+      }
+    } catch (err) {
+      showToast(`Failed to save floating text style: ${err.message}`, "error");
+    }
+  });
+}
+
 // ── Delete Output ─────────────────────────────────────────────────────────────
 function initDeleteOutput() {
   document.querySelectorAll(".delete-output-btn").forEach(btn => {
@@ -1790,6 +1827,7 @@ async function initSettingsLoader() {
 
     // Font settings
     setSelect("font_detection_engine", cfg.font_detection_engine);
+    setSelect("floating_text_style", cfg.floating_text_style);
     if (cfg.default_font) {
       setSelect("font_family", cfg.default_font.family);
       setSelect("font_color", cfg.default_font.color);
@@ -1816,8 +1854,11 @@ async function initSettingsLoader() {
 
     // Output compression
     setInput("compress_output", cfg.compress_output);
+    const rerenderVal = cfg.compress_on_rerender !== undefined ? cfg.compress_on_rerender : cfg.compress_output;
+    setInput("compress_on_rerender", rerenderVal);
     setSelect("output_format", cfg.output_format);
     if (cfg.output_quality !== undefined) setSelect("output_quality", cfg.output_quality);
+    if (cfg.tunnel_url !== undefined) setInput("tunnel_url", cfg.tunnel_url);
 
   } catch (err) {
     console.warn("[Settings] Could not load config from backend:", err.message);
@@ -1850,11 +1891,13 @@ async function initHomeDefaults() {
     setById("ocr-engine-select", cfg.ocr_engine);
     setById("detection-engine-select", cfg.detection_engine);
     setById("inpaint-engine-select", cfg.inpaint_engine);
+    setById("floating-text-style-select", cfg.floating_text_style);
     setById("engine-select", cfg.translation_engine);
     setById("source-lang-select", cfg.source_lang);
     setById("target-lang-select", cfg.target_lang);
     setById("ocr-upscale-factor-select",
       cfg.ocr_upscale_factor !== undefined ? String(cfg.ocr_upscale_factor) : undefined);
+    setById("global-upscale-mode", cfg.global_upscale_impl);
 
     // Inputs
     setById("chunk-height-input", cfg.chunk_height);
@@ -2089,6 +2132,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initFontUpload();
   initRerender();
   initCompressionControls();
+  initFloatingStyleControl();
   initBulkLLMTranslator();
   initSearchableSelects();
   initAutodetect();
