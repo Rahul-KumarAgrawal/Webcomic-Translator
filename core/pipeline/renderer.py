@@ -73,6 +73,11 @@ class RendererMixin:
 
         active_regions = [r for r in regions if r.translated_text]
         floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
+        img_gray_arr = (
+            np.mean(np.asarray(result).astype(np.float32), axis=2)
+            if floating_style == "box_border"
+            else None
+        )
         for region in regions:
             if not region.translated_text:
                 continue
@@ -115,6 +120,11 @@ class RendererMixin:
                 else:
                     stroke_w = 1
 
+            draw_box_border = is_floating and floating_style == "box_border"
+            if draw_box_border and img_gray_arr is not None:
+                if self._has_enclosing_box_border(img_gray_arr, region.x, region.y, region.x + region.w, region.y + region.h):
+                    draw_box_border = False
+
             font = self._load_font(font_path, font_size)
             self._draw_text_in_bubble(
                 draw,
@@ -125,12 +135,38 @@ class RendererMixin:
                 outline_color,
                 row_spans=row_spans,
                 stroke_width=stroke_w,
-                box_border=(is_floating and floating_style == "box_border"),
+                box_border=draw_box_border,
                 box_bg_color=bg_color,
                 img_size=result.size,
             )
 
         return result
+
+    @staticmethod
+    def _has_enclosing_box_border(gray: np.ndarray, rx1: int, ry1: int, rx2: int, ry2: int) -> bool:
+        """Return True when at least 3 sides of an existing dark rectangular border already frame the box."""
+        img_h, img_w = gray.shape[:2]
+        if rx2 - rx1 < 12 or ry2 - ry1 < 12:
+            return False
+        reach = 48
+        sides = 0
+        # Top horizontal line across [rx1:rx2]
+        ty0, ty1 = max(0, ry1 - reach), max(0, ry1)
+        if ty1 - ty0 >= 2 and float(np.max(np.mean(gray[ty0:ty1, max(0, rx1) : min(img_w, rx2)] < 105, axis=1))) >= 0.80:
+            sides += 1
+        # Bottom horizontal line across [rx1:rx2]
+        by0, by1 = min(img_h, ry2), min(img_h, ry2 + reach)
+        if by1 - by0 >= 2 and float(np.max(np.mean(gray[by0:by1, max(0, rx1) : min(img_w, rx2)] < 105, axis=1))) >= 0.80:
+            sides += 1
+        # Left vertical line across [ry1:ry2]
+        lx0, lx1 = max(0, rx1 - reach), max(0, rx1)
+        if lx1 - lx0 >= 2 and float(np.max(np.mean(gray[max(0, ry1) : min(img_h, ry2), lx0:lx1] < 105, axis=0))) >= 0.80:
+            sides += 1
+        # Right vertical line across [ry1:ry2]
+        rx0, rx1_b = min(img_w, rx2), min(img_w, rx2 + reach)
+        if rx1_b - rx0 >= 2 and float(np.max(np.mean(gray[max(0, ry1) : min(img_h, ry2), rx0:rx1_b] < 105, axis=0))) >= 0.80:
+            sides += 1
+        return sides >= 3
 
     def _detect_bubble_bg_color(self, image: Image.Image, region: BubbleRegion) -> tuple:
         """Detect the dominant RGB inside an already-inpainted bubble region."""

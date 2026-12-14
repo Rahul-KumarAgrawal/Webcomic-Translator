@@ -1098,7 +1098,7 @@ def run_paddle_gap_filling(
     except (TypeError, ValueError):
         user_conf = 0.25
     clean_min_score = max(0.22, min(0.50, 0.22 + 0.50 * user_conf))
-    busy_min_score = max(0.38, min(0.70, 0.38 + 0.60 * user_conf))
+    busy_min_score = max(0.38, min(0.70, 0.38 + 0.55 * user_conf))
 
     new_regions = []
     for line in result[0]:
@@ -1121,8 +1121,10 @@ def run_paddle_gap_filling(
 
         # Adaptive threshold scaled with detection_confidence: stricter on busy/artwork backgrounds
         try:
-            cx1, cy1 = max(0, x1), max(0, y1)
-            cx2, cy2 = min(img_w, x2), min(img_h, y2)
+            inset_x = min(3, max(0, (x2 - x1) // 6))
+            inset_y = min(3, max(0, (y2 - y1) // 6))
+            cx1, cy1 = max(0, x1 + inset_x), max(0, y1 + inset_y)
+            cx2, cy2 = min(img_w, x2 - inset_x), min(img_h, y2 - inset_y)
             variance = float(np.std(img_np[cy1:cy2, cx1:cx2])) if (cx2 > cx1 and cy2 > cy1) else 50.0
             min_score = clean_min_score if variance < 40 else busy_min_score
         except Exception:
@@ -1199,7 +1201,12 @@ def run_paddle_gap_filling(
             min_h = min(ha, hb)
             max_h = max(ha, hb)
             max_v_gap = min(14, max(5, int(0.8 * min_h)))
-            if max_h <= 2.0 * max(1, min_h) and overlap_x >= 0.35 * min(wa, wb) and -0.35 * min_h <= v_gap <= max_v_gap:
+            cy_diff = abs((ay1 + ay2) * 0.5 - (by1 + by2) * 0.5)
+            same_or_stacked = (
+                (-0.35 * min_h <= v_gap <= max_v_gap)
+                or (-0.65 * min_h <= v_gap < -0.35 * min_h and cy_diff >= 0.35 * min_h)
+            )
+            if max_h <= 2.0 * max(1, min_h) and overlap_x >= 0.35 * min(wa, wb) and same_or_stacked:
                 merged_pair = True
         elif a_vert and b_vert:
             min_w = min(wa, wb)

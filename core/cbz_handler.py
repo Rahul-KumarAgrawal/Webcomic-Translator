@@ -31,7 +31,8 @@ def _is_image(name: str) -> bool:
 
 
 def extract_cbz(cbz_path: str, webtoon_strip_height: int = 0,
-                 chunk_height: int = 0, chunk_overlap: int = 0) -> Tuple[str, List[str]]:
+                 chunk_height: int = 0, chunk_overlap: int = 0,
+                 chunk_specs_override: list = None) -> Tuple[str, List[str]]:
     """
     Extract all images from *cbz_path* into a temporary directory.
 
@@ -67,13 +68,14 @@ def extract_cbz(cbz_path: str, webtoon_strip_height: int = 0,
 
             # Priority 1: Overlapping chunk mode — stream directly from CBZ without
             # extracting every raw page to disk first.
-            if chunk_height > 0:
+            if chunk_height > 0 or chunk_specs_override:
                 logger.info(
                     "Stitch-and-chunk mode: chunk_height=%d, overlap=%d",
                     chunk_height, chunk_overlap,
                 )
                 images = _stitch_and_chunk_from_zip(
-                    tmp_dir, cbz_path, image_members, chunk_height, chunk_overlap
+                    tmp_dir, cbz_path, image_members, chunk_height, chunk_overlap,
+                    chunk_specs_override=chunk_specs_override,
                 )
                 logger.info("Extracted %d images (after any merging)", len(images))
                 return tmp_dir, images
@@ -111,6 +113,7 @@ def _stitch_and_chunk_from_zip(
     image_members: List[str],
     chunk_height: int,
     chunk_overlap: int,
+    chunk_specs_override: list = None,
 ) -> List[str]:
     """Stream-decode pages directly from *cbz_path* and slice into overlapping chunks."""
     tl = threading.local()
@@ -148,6 +151,7 @@ def _stitch_and_chunk_from_zip(
             chunk_height=chunk_height,
             chunk_overlap=chunk_overlap,
             on_no_chunking_fn=_fallback_extract,
+            chunk_specs_override=chunk_specs_override,
         )
     finally:
         for zf in opened_zips:
@@ -201,6 +205,7 @@ def _run_stitch_and_chunk(
     chunk_height: int,
     chunk_overlap: int,
     on_no_chunking_fn: Callable[[List[str]], List[str]],
+    chunk_specs_override: list = None,
 ) -> List[str]:
     """
     Core parallel stitch-and-chunk implementation.
@@ -250,7 +255,7 @@ def _run_stitch_and_chunk(
         page_y_offsets.append((page_idx, total_height, total_height + scaled_h, w, src))
         total_height += scaled_h
 
-    if total_height <= chunk_height:
+    if not chunk_specs_override and total_height <= chunk_height:
         logger.info("Total height %dpx ≤ chunk_height %dpx — no chunking needed.",
                     total_height, chunk_height)
         return on_no_chunking_fn([src for _, _, src in page_dims])
@@ -258,33 +263,46 @@ def _run_stitch_and_chunk(
     # ── Precompute chunk boundaries and two-pointer overlap mapping ─────────
     chunk_specs = []  # (chunk_idx, chunk_y, chunk_y_end, actual_height, overlapping_pages)
     ref_counts = [0] * len(page_y_offsets)
-    chunk_idx = 0
-    chunk_y = 0
-    page_cursor = 0
     num_pages = len(page_y_offsets)
 
-    while chunk_y < total_height:
-        chunk_y_end = min(chunk_y + chunk_height, total_height)
-        actual_height = chunk_y_end - chunk_y
+    if chunk_specs_override:
+        for c_idx, cinfo in enumerate(chunk_specs_override):
+            chunk_y = max(0, min(total_height, int(cinfo.get("y_start", 0))))
+            chunk_y_end = max(chunk_y + 1, min(total_height, int(cinfo.get("y_end", total_height))))
+            actual_height = chunk_y_end - chunk_y
+            overlapping = []
+            for p_info in page_y_offsets:
+                if max(chunk_y, p_info[1]) < min(chunk_y_end, p_info[2]):
+                    overlapping.append(p_info)
+                    ref_counts[p_info[0]] += 1
+            chunk_specs.append((c_idx, chunk_y, chunk_y_end, actual_height, overlapping))
+    else:
+        chunk_idx = 0
+        chunk_y = 0
+        page_cursor = 0
 
-        while page_cursor < num_pages and page_y_offsets[page_cursor][2] <= chunk_y:
-            page_cursor += 1
+        while chunk_y < total_height:
+            chunk_y_end = min(chunk_y + chunk_height, total_height)
+            actual_height = chunk_y_end - chunk_y
 
-        overlapping = []
-        scan = page_cursor
-        while scan < num_pages and page_y_offsets[scan][1] < chunk_y_end:
-            p_info = page_y_offsets[scan]
-            if max(chunk_y, p_info[1]) < min(chunk_y_end, p_info[2]):
-                overlapping.append(p_info)
-                ref_counts[p_info[0]] += 1
-            scan += 1
+            while page_cursor < num_pages and page_y_offsets[page_cursor][2] <= chunk_y:
+                page_cursor += 1
 
-        chunk_specs.append((chunk_idx, chunk_y, chunk_y_end, actual_height, overlapping))
+            overlapping = []
+            scan = page_cursor
+            while scan < num_pages and page_y_offsets[scan][1] < chunk_y_end:
+                p_info = page_y_offsets[scan]
+                if max(chunk_y, p_info[1]) < min(chunk_y_end, p_info[2]):
+                    overlapping.append(p_info)
+                    ref_counts[p_info[0]] += 1
+                scan += 1
 
-        chunk_idx += 1
-        chunk_y += stride
-        if chunk_y + chunk_overlap >= total_height:
-            break
+            chunk_specs.append((chunk_idx, chunk_y, chunk_y_end, actual_height, overlapping))
+
+            chunk_idx += 1
+            chunk_y += stride
+            if chunk_y + chunk_overlap >= total_height:
+                break
 
     # ── Pass 2: bounded-prefetch decode/resize + parallel PNG encode ───────
     decode_workers = min(8, cpu_count, max(1, num_pages))

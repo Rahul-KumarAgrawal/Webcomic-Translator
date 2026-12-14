@@ -384,6 +384,7 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
   const chunkEnabled = chunkToggle ? chunkToggle.checked : false;
   const chunkHeight = chunkEnabled ? parseInt(document.getElementById("chunk-height-input")?.value || "0", 10) : 0;
   const chunkOverlap = chunkEnabled ? parseInt(document.getElementById("chunk-overlap-input")?.value || "0", 10) : 0;
+  const dynamicPageCut = document.getElementById("dynamic-page-cut-toggle")?.checked ?? true;
 
   // OCR Quality
   const superResToggle = document.getElementById("ocr-super-res-toggle");
@@ -483,6 +484,7 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
     fd.append("force_retranslate", forceRetranslate ? "true" : "false");
     fd.append("chunk_height", chunkHeight.toString());
     fd.append("chunk_overlap", chunkOverlap.toString());
+    fd.append("dynamic_page_cut", dynamicPageCut ? "true" : "false");
     fd.append("ocr_super_res", superResEnabled ? "true" : "false");
     fd.append("ocr_upscale_factor", upscaleFactor);
     fd.append("global_upscale_mode", globalUpscaleMode);
@@ -1851,6 +1853,7 @@ async function initSettingsLoader() {
     // Manhwa chunking
     setInput("chunk_height", cfg.chunk_height);
     setInput("chunk_overlap", cfg.chunk_overlap);
+    setInput("dynamic_page_cut", cfg.dynamic_page_cut !== undefined ? cfg.dynamic_page_cut : true);
 
     // Output compression
     setInput("compress_output", cfg.compress_output);
@@ -1902,6 +1905,15 @@ async function initHomeDefaults() {
     // Inputs
     setById("chunk-height-input", cfg.chunk_height);
     setById("chunk-overlap-input", cfg.chunk_overlap);
+    const chunkEnableToggle = document.getElementById("chunk-enable-toggle");
+    const chunkOptsDiv = document.getElementById("chunk-options");
+    if (chunkEnableToggle && cfg.chunk_height !== undefined) {
+      const chOn = Number(cfg.chunk_height) > 0;
+      chunkEnableToggle.checked = chOn;
+      if (chunkOptsDiv) chunkOptsDiv.style.display = chOn ? "" : "none";
+    }
+    const dynCutToggle = document.getElementById("dynamic-page-cut-toggle");
+    if (dynCutToggle && cfg.dynamic_page_cut !== undefined) dynCutToggle.checked = Boolean(cfg.dynamic_page_cut);
 
     // Toggles
     const superRes = document.getElementById("ocr-super-res-toggle");

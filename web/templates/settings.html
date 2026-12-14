@@ -338,6 +338,19 @@
                                 <small class="text-muted d-block mt-4">Ensures bubbles at boundaries aren't cut.</small>
                             </div>
                         </div>
+                        <div class="form-group mt-10">
+                            <div class="toggle-row">
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="dynamic_page_cut" name="dynamic_page_cut" value="on" {% if
+                                        cfg.get('dynamic_page_cut', True) %}checked{% endif %}>
+                                    <span class="toggle-slider"></span>
+                                </label>
+                                <span class="toggle-label">
+                                    <strong>Dynamic Page Cut</strong>
+                                    <small class="text-muted d-block mt-4">Automatically shifts page cuts around speech bubbles &amp; detected SFX so they stay whole on the upper or lower page instead of being split.</small>
+                                </span>
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Output CBZ Compression -->

@@ -47,6 +47,7 @@ class InpaintMixin:
         if floating_style in ("opencv_outline", "lama_outline", "aot_outline"):
             sfx_regions = []
             for r in regions:
+                self._strip_partial_mask(img_np, r)
                 if getattr(r, "bubble_id", -1) == -1 and r.mask_pts is None:
                     sfx_regions.append(r)
                 else:
@@ -63,36 +64,181 @@ class InpaintMixin:
             self._clean_region_np(img_np, r, use_segmentation=use_segmentation, global_mask=global_mask)
         return Image.fromarray(img_np)
 
+    @staticmethod
+    def _mask_covers_region(mask_pts, region: BubbleRegion, min_span: float = 0.78) -> bool:
+        """Return True only when *mask_pts* spans enough of *region.bbox* to cover all text lines."""
+        import cv2
+
+        if mask_pts is None or region.w <= 0 or region.h <= 0:
+            return False
+        pts = np.asarray(mask_pts, dtype=np.float32)
+        if pts.ndim != 2 or len(pts) < 3:
+            return False
+        x1, y1, x2, y2 = region.bbox
+        mx1, my1 = float(pts[:, 0].min()), float(pts[:, 1].min())
+        mx2, my2 = float(pts[:, 0].max()), float(pts[:, 1].max())
+        if max(0.0, min(x2, mx2) - max(x1, mx1)) < min_span * region.w:
+            return False
+        if max(0.0, min(y2, my2) - max(y1, my1)) < min_span * region.h:
+            return False
+
+        sw, sh = min(64, region.w), min(64, region.h)
+        scaled = pts - np.array([x1, y1], dtype=np.float32)
+        scaled[:, 0] *= sw / float(region.w)
+        scaled[:, 1] *= sh / float(region.h)
+        m = np.zeros((sh, sw), dtype=np.uint8)
+        cv2.fillPoly(m, [np.round(scaled).astype(np.int32)], 255)
+        ys = np.where(np.any(m > 0, axis=1))[0]
+        xs = np.where(np.any(m > 0, axis=0))[0]
+        if len(ys) == 0 or len(xs) == 0:
+            return False
+        cov_h = (ys.max() - ys.min() + 1) / float(sh)
+        cov_w = (xs.max() - xs.min() + 1) / float(sw)
+        if cov_w < min_span or cov_h < min_span or float(np.mean(m > 0)) < 0.35:
+            return False
+        b15_y = max(1, int(sh * 0.15))
+        b15_x = max(1, int(sw * 0.15))
+        min_edge = min(
+            float(np.mean(m[:b15_y, :] > 0)),
+            float(np.mean(m[-b15_y:, :] > 0)),
+            float(np.mean(m[:, :b15_x] > 0)),
+            float(np.mean(m[:, -b15_x:] > 0)),
+        )
+        return min_edge >= 0.25
+
+    @staticmethod
+    def _is_jagged_mask(mask_pts) -> bool:
+        """Return True when polygon circularity is low (<0.30), typical of spiky bubbles or false artwork."""
+        import cv2
+
+        if mask_pts is None or len(mask_pts) < 3:
+            return False
+        pts = np.asarray(mask_pts, dtype=np.int32).reshape(-1, 2)
+        if len(pts) < 3:
+            return False
+        area = abs(cv2.contourArea(pts))
+        perim = max(1.0, cv2.arcLength(pts, True))
+        return (4.0 * np.pi * area) / (perim * perim) < 0.30
+
+    @staticmethod
+    def _is_fake_artwork_mask(img_np: np.ndarray, mask_pts) -> bool:
+        """Return True when a jagged (<0.30 circularity) mask encloses non-uniform colored artwork."""
+        import cv2
+
+        if not InpaintMixin._is_jagged_mask(mask_pts):
+            return False
+        img_h, img_w = img_np.shape[:2]
+        pts = np.asarray(mask_pts, dtype=np.int32).reshape(-1, 2)
+        px1 = max(0, int(pts[:, 0].min()))
+        py1 = max(0, int(pts[:, 1].min()))
+        px2 = min(img_w, int(pts[:, 0].max()) + 1)
+        py2 = min(img_h, int(pts[:, 1].max()) + 1)
+        if px2 - px1 < 8 or py2 - py1 < 8:
+            return False
+        m = np.zeros((py2 - py1, px2 - px1), dtype=np.uint8)
+        cv2.fillPoly(m, [pts - np.array([px1, py1], dtype=np.int32)], 255)
+        er = cv2.erode(m, np.ones((7, 7), np.uint8))
+        if np.max(er) == 0:
+            er = m
+        in_px = img_np[py1:py2, px1:px2][er > 0]
+        if len(in_px) < 20:
+            return False
+        bg = np.median(in_px, axis=0)
+        luma = np.mean(in_px, axis=1)
+        non_ink = in_px[luma > 100] if float(np.mean(bg)) > 120.0 else in_px[luma < 150]
+        if len(non_ink) < 20:
+            return False
+        ni_dist = np.max(np.abs(non_ink.astype(np.int16) - bg.astype(np.int16)), axis=1)
+        return float(np.mean(ni_dist > 28)) > 0.22
+
+    def _strip_partial_mask(self, img_np: np.ndarray, region: BubbleRegion) -> None:
+        """Clear partial, fake-artwork, or maskless mixed-artwork bubble claims."""
+        img_h, img_w = img_np.shape[:2]
+        x1, y1 = max(0, region.x), max(0, region.y)
+        x2, y2 = min(img_w, region.x + region.w), min(img_h, region.y + region.h)
+
+        if region.mask_pts is None:
+            if getattr(region, "bubble_id", -1) == -1 and not getattr(region, "is_bubble_text", False):
+                return
+            if x2 > x1 and y2 > y1:
+                patch_np = img_np[y1:y2, x1:x2]
+                edge_bg = self._sample_bg_color_np(img_np, region)
+                if self._is_floating_patch_uniform(patch_np, img_np, region, edge_bg):
+                    return
+                _, cmask = self._extract_constrained_bubble_fill(patch_np, img_np, region)
+                if cmask is not None:
+                    return
+            region.bubble_id = -1
+            region.is_bubble_text = False
+            return
+
+        is_bad = (not self._mask_covers_region(region.mask_pts, region)) or self._is_fake_artwork_mask(
+            img_np, region.mask_pts
+        )
+        if not is_bad:
+            return
+        is_uniform_bubble = False
+        if (
+            x2 > x1
+            and y2 > y1
+            and (getattr(region, "is_bubble_text", False) or getattr(region, "bubble_id", -1) != -1)
+        ):
+            edge_bg = self._sample_bg_color_np(img_np, region)
+            is_uniform_bubble = self._is_floating_patch_uniform(
+                img_np[y1:y2, x1:x2], img_np, region, edge_bg
+            )
+        region.mask_pts = None
+        if is_uniform_bubble:
+            region.bubble_id = max(0, getattr(region, "bubble_id", 0))
+            region.is_bubble_text = True
+        else:
+            region.bubble_id = -1
+            region.is_bubble_text = False
+
     def _clean_floating_regions_only(
         self,
         cached_image: Image.Image,
         orig_image: Image.Image,
         regions: List[BubbleRegion],
+        include_regions: List[BubbleRegion] = None,
     ) -> Image.Image:
-        """Re-clean only free-floating regions from *orig_image* onto *cached_image* for re-renders."""
+        """Re-clean free-floating (or repaired) regions from *orig_image* onto *cached_image*."""
+        target_ids = {id(r) for r in include_regions} if include_regions else set()
         floating_regions = [
-            r for r in regions if getattr(r, "bubble_id", -1) == -1 and getattr(r, "mask_pts", None) is None
+            r
+            for r in regions
+            if (getattr(r, "bubble_id", -1) == -1 and getattr(r, "mask_pts", None) is None)
+            or id(r) in target_ids
         ]
         if not floating_regions:
             return cached_image
+
+        floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
+        is_outline = floating_style in ("opencv_outline", "lama_outline", "aot_outline")
 
         img_np = np.array(cached_image).copy()
         orig_np = np.array(orig_image)
         img_h, img_w = img_np.shape[:2]
         for r in floating_regions:
-            x1 = max(0, r.x - 8)
-            y1 = max(0, r.y - 8)
-            x2 = min(img_w, r.x + r.w + 8)
-            y2 = min(img_h, r.y + r.h + 8)
+            pad = 6 if (is_outline and getattr(r, "bubble_id", -1) == -1 and r.mask_pts is None) else 4
+            x1 = max(0, r.x - pad)
+            y1 = max(0, r.y - pad)
+            x2 = min(img_w, r.x + r.w + pad)
+            y2 = min(img_h, r.y + r.h + pad)
             if x2 > x1 and y2 > y1:
                 img_np[y1:y2, x1:x2] = orig_np[y1:y2, x1:x2]
 
-        floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
-        if floating_style in ("opencv_outline", "lama_outline", "aot_outline"):
+        if is_outline:
             ai_engine = "lama" if floating_style == "lama_outline" else ("aot" if floating_style == "aot_outline" else "none")
-            return self._apply_floating_stroke_clean(
-                Image.fromarray(img_np), floating_regions, ai_engine=ai_engine
-            )
+            sfx_list = [r for r in floating_regions if getattr(r, "bubble_id", -1) == -1 and r.mask_pts is None]
+            other_list = [r for r in floating_regions if r not in sfx_list]
+            for r in other_list:
+                self._clean_region_np(img_np, r)
+            if sfx_list:
+                return self._apply_floating_stroke_clean(
+                    Image.fromarray(img_np), sfx_list, ai_engine=ai_engine
+                )
+            return Image.fromarray(img_np)
         for r in floating_regions:
             self._clean_region_np(img_np, r)
         return Image.fromarray(img_np)
@@ -336,7 +482,7 @@ class InpaintMixin:
         mask = np.zeros((img_h, img_w), dtype=np.uint8)
         img_np_full = None
         for r in regions:
-            if r.mask_pts is not None and len(r.mask_pts) >= 3:
+            if r.mask_pts is not None and len(r.mask_pts) >= 3 and self._mask_covers_region(r.mask_pts, r):
                 pts = np.asarray(r.mask_pts, dtype=np.int32).reshape(-1, 2)
                 bx1 = max(0, int(np.min(pts[:, 0])))
                 by1 = max(0, int(np.min(pts[:, 1])))
@@ -616,6 +762,8 @@ class InpaintMixin:
 
         img_h, img_w = img_np.shape[:2]
 
+        self._strip_partial_mask(img_np, region)
+
         if region.mask_pts is not None and len(region.mask_pts) >= 3:
             pts = np.asarray(region.mask_pts, dtype=np.int32).reshape(-1, 2)
             bx1 = max(0, int(np.min(pts[:, 0])))
@@ -709,20 +857,23 @@ class InpaintMixin:
                             fill_mask[iy1 - by1 : iy2 - by1, ix1 - bx1 : ix2 - bx1] > 0
                         ).astype(np.uint8) * 255
                     uncovered = covered_box == 0
-                    if int(np.sum(uncovered)) > max(16, int(0.08 * (rx2 - rx1) * (ry2 - ry1))):
+                    if int(np.sum(uncovered)) > 16:
                         r_patch = img_np[ry1:ry2, rx1:rx2]
                         r_dist = np.max(
                             np.abs(r_patch.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
                             axis=2,
                         )
-                        # Only clean uncovered strokes that sit inside the connected bubble interior
-                        # (never paint over dark outlines or background outside spiky/concave bubbles).
+                        # Only clean uncovered strokes that sit inside the connected bubble interior,
+                        # bridging across <=6px horizontal chunk seams or panel lines into bg_color lobes
+                        # while never touching contrasting exterior backgrounds.
                         bg_like_box = (r_dist <= 55).astype(np.uint8) * 255
-                        seed_union = ((covered_box > 0) | (bg_like_box > 0)).astype(np.uint8) * 255
+                        covered_bridge = cv2.dilate(covered_box, np.ones((15, 5), np.uint8)) if np.any(covered_box > 0) else covered_box
+                        bridge_seeds = (covered_box > 0) | ((covered_bridge > 0) & (bg_like_box > 0))
+                        seed_union = (bridge_seeds | (bg_like_box > 0)).astype(np.uint8) * 255
                         n_u, lbl_u = cv2.connectedComponents(seed_union, connectivity=8)
                         safe_interior = np.zeros_like(covered_box)
-                        if n_u > 1 and np.any(covered_box > 0):
-                            touching = set(int(l) for l in np.unique(lbl_u[covered_box > 0]) if l > 0)
+                        if n_u > 1 and np.any(bridge_seeds):
+                            touching = set(int(l) for l in np.unique(lbl_u[bridge_seeds]) if l > 0)
                             if touching:
                                 comp_u = np.isin(lbl_u, list(touching)).astype(np.uint8) * 255
                                 u_contours, _ = cv2.findContours(comp_u, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -734,6 +885,24 @@ class InpaintMixin:
                             stroke_mask[~(uncovered & (safe_interior > 0))] = 0
                             r_patch[stroke_mask > 0] = bg_color
                 return
+
+        floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
+        if floating_style == "box_border" and getattr(region, "bubble_id", -1) == -1 and region.mask_pts is None:
+            x1, y1, x2, y2 = region.bbox
+            pad = 4
+            fx1 = max(0, x1 - pad)
+            fy1 = max(0, y1 - pad)
+            fx2 = min(img_w, x2 + pad)
+            fy2 = min(img_h, y2 + pad)
+            if fx2 > fx1 and fy2 > fy1:
+                edge_bg = self._sample_bg_color_np(img_np, region)
+                if min(edge_bg) >= 195:
+                    edge_bg = (255, 255, 255)
+                elif max(edge_bg) <= 45:
+                    edge_bg = (0, 0, 0)
+                img_np[fy1:fy2, fx1:fx2] = np.array(edge_bg, dtype=np.uint8).reshape(1, 1, 3)
+                region._box_border_cleaned = (fx1, fy1, fx2, fy2, edge_bg)
+            return
 
         # If no bubble polygon is attached (free-floating or unsegmented angled bubble),
         # use the oriented text segmentation polygon only when it covers the full region box.
@@ -782,17 +951,6 @@ class InpaintMixin:
             return
 
         patch_np_u8 = img_np[fy1:fy2, fx1:fx2]
-
-        floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
-        if floating_style == "box_border" and getattr(region, "bubble_id", -1) == -1 and region.mask_pts is None:
-            edge_bg = self._sample_bg_color_np(img_np, region)
-            if min(edge_bg) >= 195:
-                edge_bg = (255, 255, 255)
-            elif max(edge_bg) <= 45:
-                edge_bg = (0, 0, 0)
-            img_np[fy1:fy2, fx1:fx2] = np.array(edge_bg, dtype=np.uint8).reshape(1, 1, 3)
-            region._box_border_cleaned = (fx1, fy1, fx2, fy2, edge_bg)
-            return
 
         if use_segmentation and global_mask is not None:
             bg_color = self._sample_bg_color_np(img_np, region)
@@ -894,6 +1052,31 @@ class InpaintMixin:
         filled_ratio = float(np.mean(filled > 0))
         if filled_ratio < 0.18:
             return edge_bg, None
+
+        f_ys = np.where(np.any(filled > 0, axis=1))[0]
+        f_xs = np.where(np.any(filled > 0, axis=0))[0]
+        if len(f_ys) == 0 or len(f_xs) == 0:
+            return edge_bg, None
+        span_h = (f_ys.max() - f_ys.min() + 1) / float(max(1, ph))
+        span_w = (f_xs.max() - f_xs.min() + 1) / float(max(1, pw))
+        if span_h < 0.80 or span_w < 0.80:
+            return edge_bg, None
+        # Reject if contrasting text glyphs remain unmasked inside the inner region
+        if ph > 12 and pw > 12:
+            core_luma = 0.299 * core_bg[0] + 0.587 * core_bg[1] + 0.114 * core_bg[2]
+            patch_gray = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY)
+            fg_mask = (patch_gray < 80) if core_luma >= 120 else (patch_gray > 180)
+            uncov = np.zeros((ph, pw), dtype=np.uint8)
+            uncov[4:-4, 4:-4] = ((filled[4:-4, 4:-4] == 0) & fg_mask[4:-4, 4:-4]).astype(np.uint8) * 255
+            n_g, _, g_stats, _ = cv2.connectedComponentsWithStats(uncov, connectivity=8)
+            glyph_cnt = 0
+            for gi in range(1, n_g):
+                gx, gy, gw, gh, ga = g_stats[gi]
+                touches_rim = gx <= 5 or gy <= 5 or (gx + gw) >= (pw - 5) or (gy + gh) >= (ph - 5)
+                if not touches_rim and 12 <= ga <= 0.05 * ph * pw:
+                    glyph_cnt += 1
+                    if glyph_cnt >= 2:
+                        return edge_bg, None
 
         # If the bubble interior fills nearly the whole box (no outside leak), normal box is fine
         if filled_ratio > 0.94 and border_diff_ratio < 0.08:

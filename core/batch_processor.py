@@ -430,6 +430,10 @@ def process_cbz(
         webtoon_strip_height = int(cfg.get("webtoon_strip_height", 0))
         chunk_height = int(cfg.get("chunk_height", 0))
         chunk_overlap = int(cfg.get("chunk_overlap", 0))
+        dynamic_cut_enabled = bool(cfg.get("dynamic_page_cut", True))
+        if chunk_height > 0 and chunk_overlap <= 0 and dynamic_cut_enabled:
+            # Ensure boundary bubbles/SFX are seen whole by Phase 1 before dynamic cutting
+            chunk_overlap = min(400, max(150, chunk_height // 6))
         tmp_dir, images = extract_cbz(
             cbz_path,
             webtoon_strip_height=webtoon_strip_height,
@@ -698,6 +702,258 @@ def _region_in_kept_range(region, idx: int, num_chunks: int, keep_top: int, keep
     return keep_top <= cy < keep_bottom
 
 
+def _dedup_global_regions(page_data_list: list, chunks_info: list) -> list:
+    """Collect and deduplicate detected bubbles/SFX across overlapping initial chunks in global coords."""
+    num_chunks = len(chunks_info)
+    candidates = []
+
+    for c_idx, p_data in enumerate(page_data_list):
+        cinfo = chunks_info[c_idx]
+        y_off = int(cinfo["y_start"])
+        c_h = max(1, int(cinfo["y_end"]) - y_off)
+        for r in p_data.get("valid_regions", []):
+            gy1 = y_off + int(r.y)
+            gy2 = gy1 + int(r.h)
+            full_y1, full_y2 = gy1, gy2
+            for attr in ("mask_pts", "text_mask_pts"):
+                pts = getattr(r, attr, None)
+                if pts is not None and len(pts) >= 3:
+                    ys = [int(p[1]) + y_off for p in pts]
+                    full_y1 = min(full_y1, min(ys))
+                    full_y2 = max(full_y2, max(ys))
+            was_clipped = (c_idx > 0 and r.y <= 6) or (c_idx < num_chunks - 1 and (r.y + r.h) >= c_h - 6)
+            score = (
+                not was_clipped,
+                1 if getattr(r, "mask_pts", None) is not None else 0,
+                int(r.w) * int(r.h),
+                len((r.source_text or "").strip()),
+                float(getattr(r, "confidence", 0.0) or 0.0),
+            )
+            candidates.append({
+                "c_idx": c_idx,
+                "y_off": y_off,
+                "region": r,
+                "gx1": int(r.x),
+                "gy1": gy1,
+                "gx2": int(r.x + r.w),
+                "gy2": gy2,
+                "full_y1": full_y1,
+                "full_y2": full_y2,
+                "score": score,
+            })
+
+    candidates.sort(key=lambda item: item["score"], reverse=True)
+    kept = []
+    for cand in candidates:
+        c_area = max(1, (cand["gx2"] - cand["gx1"]) * (cand["gy2"] - cand["gy1"]))
+        is_dup = False
+        for prev in kept:
+            if prev["c_idx"] == cand["c_idx"]:
+                continue
+            ix1 = max(cand["gx1"], prev["gx1"])
+            iy1 = max(cand["gy1"], prev["gy1"])
+            ix2 = min(cand["gx2"], prev["gx2"])
+            iy2 = min(cand["gy2"], prev["gy2"])
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            if inter <= 0:
+                continue
+            p_area = max(1, (prev["gx2"] - prev["gx1"]) * (prev["gy2"] - prev["gy1"]))
+            union = c_area + p_area - inter
+            if (inter / max(1, union)) > 0.35 or inter > 0.55 * min(c_area, p_area):
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append(cand)
+    return kept
+
+
+def _compute_dynamic_page_cuts(chunk_meta: dict, global_items: list) -> list:
+    """
+    Compute global Y cut coordinates [0, G_0, ..., total_height] that never split
+    a bubble or detected SFX across two pages (moving cuts up or down when needed).
+    """
+    chunks_info = chunk_meta.get("chunks", [])
+    num_chunks = len(chunks_info)
+    total_height = int(chunk_meta.get("total_stitched_height") or chunks_info[-1]["y_end"])
+    if num_chunks <= 1:
+        return [0, total_height]
+
+    chunk_h = max(400, int(chunk_meta.get("chunk_height") or (chunks_info[0]["y_end"] - chunks_info[0]["y_start"])))
+    overlap = max(0, int(chunk_meta.get("chunk_overlap", 0)))
+    min_page_h = max(350, int(chunk_h * 0.30))
+    search_radius = max(overlap, min(1400, max(700, int(chunk_h * 0.55))))
+
+    def _find_clean_cut(lo: int, hi: int, ov_start: int, ov_end: int, nominal: int) -> int:
+        if lo >= hi:
+            return int(nominal)
+        for use_full in (True, False):
+            for padding in (30, 15, 6, 0):
+                intervals = []
+                for item in global_items:
+                    y1 = (item["full_y1"] if use_full else item["gy1"]) - padding
+                    y2 = (item["full_y2"] if use_full else item["gy2"]) + padding
+                    if y2 > lo and y1 < hi:
+                        intervals.append([max(lo, y1), min(hi, y2)])
+
+                if not intervals:
+                    if lo <= nominal <= hi:
+                        return int(nominal)
+                    return int(max(lo, min(hi, nominal)))
+
+                intervals.sort(key=lambda iv: iv[0])
+                merged = []
+                for iv in intervals:
+                    if not merged or iv[0] > merged[-1][1]:
+                        merged.append(iv)
+                    else:
+                        merged[-1][1] = max(merged[-1][1], iv[1])
+
+                gaps = []
+                if merged[0][0] > lo:
+                    gaps.append((lo, merged[0][0]))
+                for i in range(len(merged) - 1):
+                    if merged[i + 1][0] > merged[i][1]:
+                        gaps.append((merged[i][1], merged[i + 1][0]))
+                if merged[-1][1] < hi:
+                    gaps.append((merged[-1][1], hi))
+
+                if not gaps:
+                    continue
+
+                # Prefer a clean gap inside the original overlap window first
+                if ov_end > ov_start:
+                    ov_gaps = []
+                    for g1, g2 in gaps:
+                        og1, og2 = max(g1, ov_start), min(g2, ov_end)
+                        if og2 > og1:
+                            ov_gaps.append((og1, og2))
+                    if ov_gaps:
+                        best_ov = max(ov_gaps, key=lambda g: g[1] - g[0])
+                        return int((best_ov[0] + best_ov[1]) // 2)
+
+                # Otherwise shift cut to the nearest bubble-free / SFX-free gap (up or down page)
+                best_cand = None
+                best_dist = float("inf")
+                best_width = -1
+                for g1, g2 in gaps:
+                    pad_keep = min(24, (g2 - g1) // 2)
+                    if g2 <= nominal:
+                        cand = g2 - pad_keep
+                    elif g1 >= nominal:
+                        cand = g1 + pad_keep
+                    else:
+                        cand = max(g1 + pad_keep, min(g2 - pad_keep, nominal))
+                    dist = abs(cand - nominal)
+                    width = g2 - g1
+                    if dist < best_dist or (dist == best_dist and width > best_width):
+                        best_dist = dist
+                        best_width = width
+                        best_cand = cand
+                if best_cand is not None:
+                    return int(best_cand)
+        return int(max(lo, min(hi, nominal)))
+
+    cuts = [0]
+    for idx in range(num_chunks - 1):
+        c_A = chunks_info[idx]
+        c_B = chunks_info[idx + 1]
+        ov_start = int(c_B["y_start"])
+        ov_end = int(c_A["y_end"])
+        nominal = (ov_start + ov_end) // 2 if ov_end > ov_start else ov_end
+        lo = max(cuts[-1] + min_page_h, nominal - search_radius)
+        hi = min(total_height - (num_chunks - 1 - idx) * min_page_h, nominal + search_radius)
+        cuts.append(_find_clean_cut(lo, hi, ov_start, ov_end, nominal))
+    cuts.append(total_height)
+    return cuts
+
+
+def _shift_region_y(region, shift_y: int, max_h: int) -> None:
+    """Translate a region's vertical coordinates and polygons by *shift_y* inside a cut page."""
+    region.y = max(0, int(round(region.y + shift_y)))
+    if region.y + region.h > max_h and region.y < max_h:
+        region.h = max(1, min(region.h, max_h - region.y))
+    for attr in ("mask_pts", "text_mask_pts"):
+        pts = getattr(region, attr, None)
+        if pts is None or len(pts) < 3:
+            continue
+        shifted = []
+        for p in pts:
+            sy = max(0, min(max_h - 1, int(round(p[1] + shift_y))))
+            shifted.append([int(p[0]), sy])
+        setattr(region, attr, shifted)
+    region._seam_y_range = None
+
+
+def _apply_dynamic_page_cuts(page_data_list: list, chunk_meta: dict, logger: logging.Logger) -> None:
+    """Re-slice in-memory chunks at bubble-free & SFX-free cuts and reassign deduplicated regions."""
+    from PIL import Image
+
+    chunks_info = chunk_meta.get("chunks", [])
+    num_chunks = len(chunks_info)
+    if num_chunks <= 1 or len(page_data_list) != num_chunks:
+        return
+    if any(p.get("image") is None for p in page_data_list):
+        return
+
+    global_items = _dedup_global_regions(page_data_list, chunks_info)
+    cuts = _compute_dynamic_page_cuts(chunk_meta, global_items)
+
+    orig_slices = [
+        (int(cinfo["y_start"]), int(cinfo["y_end"]), p_data["image"])
+        for cinfo, p_data in zip(chunks_info, page_data_list)
+    ]
+    img_w = orig_slices[0][2].width
+
+    new_images = []
+    for k in range(num_chunks):
+        y1, y2 = cuts[k], cuts[k + 1]
+        new_h = max(1, y2 - y1)
+        oy1, oy2, oimg = orig_slices[k]
+        if oy1 <= y1 and y2 <= oy2:
+            new_img = oimg.crop((0, y1 - oy1, img_w, y2 - oy1))
+        else:
+            new_img = Image.new("RGB", (img_w, new_h), (0, 0, 0))
+            for sy1, sy2, simg in orig_slices:
+                iy1, iy2 = max(y1, sy1), min(y2, sy2)
+                if iy2 > iy1:
+                    strip = simg.crop((0, iy1 - sy1, img_w, iy2 - sy1))
+                    new_img.paste(strip, (0, iy1 - y1))
+        new_images.append(new_img)
+
+    regions_by_chunk = [[] for _ in range(num_chunks)]
+    for item in global_items:
+        gcy = (item["gy1"] + item["gy2"]) * 0.5
+        target_k = num_chunks - 1
+        for k in range(num_chunks - 1):
+            if gcy < cuts[k + 1]:
+                target_k = k
+                break
+        r = item["region"]
+        new_h = max(1, cuts[target_k + 1] - cuts[target_k])
+        _shift_region_y(r, item["y_off"] - cuts[target_k], new_h)
+        regions_by_chunk[target_k].append(r)
+
+    total_kept = 0
+    for k in range(num_chunks):
+        regs = sorted(regions_by_chunk[k], key=lambda r: (r.y, r.x))
+        valid_regs = [r for r in regs if not (not (r.source_text or "").strip() and r.bubble_id == -1)]
+        page_data_list[k]["image"] = new_images[k]
+        page_data_list[k]["regions"] = regs
+        page_data_list[k]["valid_regions"] = valid_regs
+        chunks_info[k]["y_start"] = cuts[k]
+        chunks_info[k]["y_end"] = cuts[k + 1]
+        chunks_info[k]["height"] = cuts[k + 1] - cuts[k]
+        total_kept += len(valid_regs)
+
+    chunk_meta["seams"] = [0] * (num_chunks - 1)
+    chunk_meta["dynamic_cut_applied"] = True
+    chunk_meta["already_trimmed"] = True
+    logger.info(
+        "  [Dynamic Page Cut] Adjusted %d chunk boundaries cleanly (%d bubbles/SFX assigned, 0 split cuts).",
+        num_chunks - 1, total_kept,
+    )
+
+
 def _reassemble_chunks(output_dir: str, chunk_meta: dict, logger: logging.Logger, all_bubble_results: list = None):
     """
     After translating overlapping chunks, trim the overlap regions so the
@@ -715,7 +971,7 @@ def _reassemble_chunks(output_dir: str, chunk_meta: dict, logger: logging.Logger
     chunks_info = chunk_meta.get("chunks", [])
     num_chunks = len(chunks_info)
 
-    if num_chunks <= 1 or overlap <= 0:
+    if num_chunks <= 1 or overlap <= 0 or chunk_meta.get("already_trimmed"):
         return
 
     # Map bubbles to chunks
@@ -1072,26 +1328,29 @@ def _process_pages_standard(
     except ImportError:
         pass
 
-    # ── Seam-based Chunk Deduplication (before Phase 2/3 & session save) ─────
+    # ── Seam-based Chunk Deduplication / Dynamic Page Cut (before Phase 2/3 & session save) ──
     if chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0 and len(page_data_list) > 1:
         num_chunks = len(chunk_meta.get("chunks", []))
         if num_chunks == len(page_data_list):
-            bubbles_by_chunk = {i: p["valid_regions"] for i, p in enumerate(page_data_list)}
-            seams = _compute_chunk_seams(chunk_meta, bubbles_by_chunk)
-            chunk_meta["seams"] = seams
-            pruned_count = 0
-            for idx, p_data in enumerate(page_data_list):
-                keep_top, keep_bottom = _chunk_kept_y_range(idx, chunk_meta, seams)
-                kept = [
-                    r for r in p_data["valid_regions"]
-                    if _region_in_kept_range(r, idx, num_chunks, keep_top, keep_bottom)
-                ]
-                for r in kept:
-                    r._seam_y_range = (keep_top, keep_bottom)
-                pruned_count += len(p_data["valid_regions"]) - len(kept)
-                p_data["valid_regions"] = kept
-            if pruned_count:
-                logger.info("  Seam dedup: pruned %d overlap-duplicate bubble(s) outside kept seams.", pruned_count)
+            if cfg.get("dynamic_page_cut", True):
+                _apply_dynamic_page_cuts(page_data_list, chunk_meta, logger)
+            else:
+                bubbles_by_chunk = {i: p["valid_regions"] for i, p in enumerate(page_data_list)}
+                seams = _compute_chunk_seams(chunk_meta, bubbles_by_chunk)
+                chunk_meta["seams"] = seams
+                pruned_count = 0
+                for idx, p_data in enumerate(page_data_list):
+                    keep_top, keep_bottom = _chunk_kept_y_range(idx, chunk_meta, seams)
+                    kept = [
+                        r for r in p_data["valid_regions"]
+                        if _region_in_kept_range(r, idx, num_chunks, keep_top, keep_bottom)
+                    ]
+                    for r in kept:
+                        r._seam_y_range = (keep_top, keep_bottom)
+                    pruned_count += len(p_data["valid_regions"]) - len(kept)
+                    p_data["valid_regions"] = kept
+                if pruned_count:
+                    logger.info("  Seam dedup: pruned %d overlap-duplicate bubble(s) outside kept seams.", pruned_count)
 
     # ── Phase 2: Chapter-Wide Batch Translation ──────────────────────────────
     if cfg.get("translation_engine") == "manual":
@@ -1280,6 +1539,7 @@ def _save_session_data(cbz_name: str, bubble_results, series: str, chunk_meta: d
             "h":               region.h,
             "mask_pts":        getattr(region, "mask_pts", None),
             "text_mask_pts":   getattr(region, "text_mask_pts", None),
+            "is_bubble":       bool(getattr(region, "bubble_id", -1) != -1 or getattr(region, "is_bubble_text", False)),
             # All bubbles detected by bubble detector are treated as "in bubble"
             # Use conservative threshold. If no metadata, assume it's real content.
             "is_in_bubble":    True,

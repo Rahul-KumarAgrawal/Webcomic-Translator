@@ -7,6 +7,7 @@ baidu_app_id: ''
 baidu_secret_key: ''
 chunk_height: 2500
 chunk_overlap: 250
+dynamic_page_cut: true
 compress_output: false
 compress_on_rerender: false
 output_format: webp

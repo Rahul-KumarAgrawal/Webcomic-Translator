@@ -381,6 +381,7 @@ class TranslationQueue:
             force_retranslate: bool = False,
             chunk_height: int = 0,
             chunk_overlap: int = 0,
+            dynamic_page_cut: bool = True,
             ocr_super_res: bool = True,
             ocr_upscale_factor: str = "2",
             global_upscale: bool = False,
@@ -403,6 +404,7 @@ class TranslationQueue:
             "force_retranslate": force_retranslate,
             "chunk_height": chunk_height,
             "chunk_overlap": chunk_overlap,
+            "dynamic_page_cut": dynamic_page_cut,
             "ocr_super_res": ocr_super_res,
             "ocr_upscale_factor": ocr_upscale_factor,
             "global_upscale": global_upscale,
@@ -555,6 +557,7 @@ def _run_job(job: dict):
     # Manhwa chunking
     cfg["chunk_height"] = job.get("chunk_height", 0)
     cfg["chunk_overlap"] = job.get("chunk_overlap", 0)
+    cfg["dynamic_page_cut"] = bool(job.get("dynamic_page_cut", True))
 
     # OCR Quality
     val_sr = job.get("ocr_super_res", True)
@@ -670,6 +673,11 @@ def upload():
     # Manhwa chunking params
     chunk_height = int(request.form.get("chunk_height", "0").strip() or 0)
     chunk_overlap = int(request.form.get("chunk_overlap", "0").strip() or 0)
+    cfg_defaults = _load_cfg()
+    if "dynamic_page_cut" in request.form:
+        dynamic_page_cut = request.form.get("dynamic_page_cut", "true").strip().lower() in ("true", "1", "on", "yes")
+    else:
+        dynamic_page_cut = bool(cfg_defaults.get("dynamic_page_cut", True))
 
     # OCR Quality params
     ocr_super_res_str = request.form.get("ocr_super_res", "true").strip().lower()
@@ -679,7 +687,6 @@ def upload():
     global_upscale_impl = request.form.get("global_upscale_mode", "none").strip().lower()
     global_upscale = global_upscale_impl != "none"
 
-    cfg_defaults = _load_cfg()
     if "compress_output" in request.form:
         compress_output = request.form.get("compress_output", "false").strip().lower() in ("true", "1", "on", "yes")
     else:
@@ -721,6 +728,7 @@ def upload():
         force_retranslate=force_retranslate,
         chunk_height=chunk_height,
         chunk_overlap=chunk_overlap,
+        dynamic_page_cut=dynamic_page_cut,
         ocr_super_res=ocr_super_res,
         ocr_upscale_factor=ocr_upscale_factor,
         global_upscale=global_upscale,
@@ -1423,8 +1431,25 @@ def rerender_cbz(cbz_name: str):
             has_floating_bubbles = any(
                 b.get("mask_pts") is None and not b.get("skip_inpaint") for b in session_bubbles
             )
+            has_partial_masks = any(
+                not b.get("skip_inpaint")
+                and (
+                    (
+                        b.get("mask_pts")
+                        and (
+                            not inpainter._mask_covers_region(
+                                b.get("mask_pts"),
+                                BubbleRegion(x=b.get("x", 0), y=b.get("y", 0), w=b.get("w", 0), h=b.get("h", 0), source_text=""),
+                            )
+                            or inpainter._is_jagged_mask(b.get("mask_pts"))
+                        )
+                    )
+                    or (b.get("is_bubble") and not b.get("mask_pts"))
+                )
+                for b in session_bubbles
+            )
             reclean_floating = (floating_style != cached_floating_style) and has_floating_bubbles
-            needs_orig = any(b.get("skip_inpaint") for b in session_bubbles) or reclean_floating
+            needs_orig = any(b.get("skip_inpaint") for b in session_bubbles) or reclean_floating or has_partial_masks
 
             # Skip re-extracting/re-stitching the original CBZ whenever bg_cache
             # already holds all pages/chunks and no bubble needs restore-from-original.
@@ -1451,11 +1476,17 @@ def rerender_cbz(cbz_name: str):
                     chunk_height = 0
                     chunk_overlap = 0
 
+                chunk_specs_override = (
+                    chunk_meta.get("chunks")
+                    if chunk_meta and chunk_meta.get("dynamic_cut_applied")
+                    else None
+                )
                 tmp_dir, images = extract_cbz(
                     cbz_path,
                     webtoon_strip_height=webtoon_strip_height,
                     chunk_height=chunk_height,
                     chunk_overlap=chunk_overlap,
+                    chunk_specs_override=chunk_specs_override,
                 )
             elif has_cache:
                 logger.warning("Re-render: original CBZ not found at %s; using bg_cache (%d pages).", cbz_path, len(cached_bg_pages))
@@ -1473,22 +1504,34 @@ def rerender_cbz(cbz_name: str):
             if has_cache:
                 logger.info("Re-render: found instant bg_cache for %s", cbz_name)
 
-            # Reload chunk_meta from tmp_dir if extraction produced a fresh one
+            # Reload chunk_meta from tmp_dir if extraction produced a fresh one,
+            # preserving saved seams & dynamic cut flags so re-render matches cached pages.
             chunk_meta_path = os.path.join(tmp_dir, "chunk_metadata.json") if tmp_dir else None
             if chunk_meta_path and os.path.exists(chunk_meta_path):
+                prev_meta = chunk_meta if isinstance(chunk_meta, dict) else {}
+                saved_seams = prev_meta.get("seams")
+                was_dynamic = bool(prev_meta.get("dynamic_cut_applied"))
+                was_trimmed = bool(prev_meta.get("already_trimmed"))
                 with open(chunk_meta_path, "r", encoding="utf-8") as _f:
                     chunk_meta = json.load(_f)
+                expected_seam_cnt = max(0, len(chunk_meta.get("chunks", [])) - 1)
+                if isinstance(saved_seams, list) and len(saved_seams) == expected_seam_cnt:
+                    chunk_meta["seams"] = saved_seams
+                if was_dynamic:
+                    chunk_meta["dynamic_cut_applied"] = True
+                if was_trimmed:
+                    chunk_meta["already_trimmed"] = True
 
             # Precompute per-chunk crop bounds so _render_cached_page can trim
             # overlaps in memory before saving (avoids a second PNG decode/encode pass).
             trim_bounds = {}
-            if has_cache and chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0:
+            if has_cache and chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0 and not chunk_meta.get("already_trimmed"):
                 chunks_info = chunk_meta.get("chunks", [])
                 if len(chunks_info) == len(images) and len(chunks_info) > 1:
                     from types import SimpleNamespace
                     from core.batch_processor import _compute_chunk_seams, _chunk_kept_y_range
                     bubbles_by_chunk = {
-                        i: [SimpleNamespace(x=b.get("x", 0), y=b.get("y", 0), w=b.get("w", 0), h=b.get("h", 0))
+                        i: [SimpleNamespace(x=b.get("x", 0), y=b.get("y", 0), w=b.get("w", 0), h=b.get("h", 0), mask_pts=b.get("mask_pts"))
                             for b in bubbles_by_page.get(i + 1, [])]
                         for i in range(len(chunks_info))
                     }
@@ -1529,6 +1572,7 @@ def rerender_cbz(cbz_name: str):
                     return page_num, page_regions
 
                 from PIL import Image
+                import numpy as np
                 out_page = os.path.join(output_tmp, Path(img_path).stem + ".png")
                 cached_bg_path = os.path.join(bg_cache_dir, f"page_{page_num:04d}.png")
                 if not os.path.exists(cached_bg_path):
@@ -1540,7 +1584,9 @@ def rerender_cbz(cbz_name: str):
 
                 inpainted_image = Image.open(cached_bg_path).convert("RGB")
                 orig_img = None
+                ref_np = None
                 regions = []
+                repaired_regions = []
                 for sb in page_bubbles:
                     x = sb.get("x", 0)
                     y = sb.get("y", 0)
@@ -1548,15 +1594,46 @@ def rerender_cbz(cbz_name: str):
                     h = sb.get("h", 0)
                     sb_mask = sb.get("mask_pts")
                     sb_text_mask = sb.get("text_mask_pts")
+                    needs_mask_check = (
+                        not sb.get("skip_inpaint")
+                        and (
+                            (
+                                bool(sb_mask)
+                                and (
+                                    not inpainter._mask_covers_region(
+                                        sb_mask, BubbleRegion(x=x, y=y, w=w, h=h, source_text="")
+                                    )
+                                    or inpainter._is_jagged_mask(sb_mask)
+                                )
+                            )
+                            or (bool(sb.get("is_bubble")) and not sb_mask)
+                        )
+                    )
                     br = BubbleRegion(
                         x=x, y=y, w=w, h=h,
                         source_text=sb.get("source_text", ""),
                         translated_text=sb.get("translated_text", "") if not sb.get("skip_inpaint") else "",
                         font_cfg=font_cfg,
-                        bubble_id=0 if sb_mask else -1,
+                        bubble_id=0 if (sb_mask or sb.get("is_bubble")) else -1,
                         mask_pts=sb_mask,
                         text_mask_pts=sb_text_mask,
+                        is_bubble_text=bool(sb.get("is_bubble")),
                     )
+                    is_partial = False
+                    if needs_mask_check:
+                        if ref_np is None:
+                            if tmp_dir is not None and os.path.exists(img_path):
+                                if orig_img is None:
+                                    orig_img = Image.open(img_path).convert("RGB")
+                                ref_np = np.array(orig_img)
+                            else:
+                                ref_np = np.array(inpainted_image)
+                        prev_bid = br.bubble_id
+                        prev_mask = br.mask_pts
+                        inpainter._strip_partial_mask(ref_np, br)
+                        is_partial = (prev_mask is not None and br.mask_pts is None) or (
+                            prev_bid != -1 and br.bubble_id == -1
+                        )
                     if bounds:
                         kt, kb, expected_h = bounds
                         if inpainted_image.height == expected_h:
@@ -1568,12 +1645,21 @@ def rerender_cbz(cbz_name: str):
                             _restore_ignored_bubble(inpainted_image, orig_img, sb)
                     else:
                         regions.append(br)
+                        if is_partial:
+                            repaired_regions.append(br)
                     page_regions.append((None, br, page_num, ""))
 
-                if reclean_floating and tmp_dir is not None and os.path.exists(img_path):
+                if (reclean_floating or repaired_regions) and tmp_dir is not None and os.path.exists(img_path):
                     if orig_img is None:
                         orig_img = Image.open(img_path).convert("RGB")
-                    inpainted_image = inpainter._clean_floating_regions_only(inpainted_image, orig_img, regions)
+                    if reclean_floating:
+                        inpainted_image = inpainter._clean_floating_regions_only(
+                            inpainted_image, orig_img, regions, include_regions=repaired_regions
+                        )
+                    elif repaired_regions:
+                        inpainted_image = inpainter._clean_floating_regions_only(
+                            inpainted_image, orig_img, repaired_regions, include_regions=repaired_regions
+                        )
 
                 final = inpainter.render_text(inpainted_image, regions)
                 if bounds:
@@ -1674,7 +1760,7 @@ def rerender_cbz(cbz_name: str):
             output_cbz = os.path.join(output_dir, cbz_name)
 
             # Reassemble overlapping chunks if chunking was used (and not already trimmed inline)
-            if chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0 and (not inline_trimmed or trim_fallback_needed):
+            if chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0 and not chunk_meta.get("already_trimmed") and (not inline_trimmed or trim_fallback_needed):
                 from core.batch_processor import _reassemble_chunks
                 logger.info("Re-render: Trimming overlaps for %d chunks...", chunk_meta.get("num_chunks", 0))
                 _tq.update(jid, progress_text="Trimming overlaps...")
@@ -1792,6 +1878,7 @@ def settings_save():
         cfg["chunk_overlap"] = int(request.form.get("chunk_overlap", 250))
     except ValueError:
         pass
+    cfg["dynamic_page_cut"] = request.form.get("dynamic_page_cut") == "on"
 
     # Output Compression Defaults
     cfg["compress_output"] = request.form.get("compress_output") == "on"

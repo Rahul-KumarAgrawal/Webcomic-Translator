@@ -167,10 +167,11 @@
 
           <!-- Panel 2: Manhwa Chunking -->
           <div class="option-panel">
+            {% set _chunk_on = (cfg.get('chunk_height', 0)|int) > 0 %}
             <div class="form-group">
               <div class="toggle-row">
                 <label class="toggle-switch" style="width:40px;height:22px">
-                  <input type="checkbox" id="chunk-enable-toggle">
+                  <input type="checkbox" id="chunk-enable-toggle" {% if _chunk_on %}checked{% endif %}>
                   <span class="toggle-slider" style="--slider-size:16px"></span>
                 </label>
                 <span class="toggle-label">
@@ -181,14 +182,28 @@
                 </span>
               </div>
             </div>
-            <div id="chunk-options" class="form-row" style="display:none;">
-              <div class="form-group">
-                <label for="chunk-height-input">Chunk Height (px)</label>
-                <input type="number" id="chunk-height-input" value="{{ cfg.get('chunk_height', 2500) }}" min="1000" step="500" placeholder="2500">
+            <div id="chunk-options" style="{% if not _chunk_on %}display:none;{% endif %}">
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="chunk-height-input">Chunk Height (px)</label>
+                  <input type="number" id="chunk-height-input" value="{{ cfg.get('chunk_height', 2500) }}" min="1000" step="500" placeholder="2500">
+                </div>
+                <div class="form-group">
+                  <label for="chunk-overlap-input">Overlap (px)</label>
+                  <input type="number" id="chunk-overlap-input" value="{{ cfg.get('chunk_overlap', 250) }}" min="0" step="100" placeholder="250">
+                </div>
               </div>
-              <div class="form-group">
-                <label for="chunk-overlap-input">Overlap (px)</label>
-                <input type="number" id="chunk-overlap-input" value="{{ cfg.get('chunk_overlap', 250) }}" min="0" step="100" placeholder="250">
+              <div class="form-group mt-4">
+                <div class="toggle-row">
+                  <label class="toggle-switch" style="width:36px;height:20px">
+                    <input type="checkbox" id="dynamic-page-cut-toggle" {% if cfg.get('dynamic_page_cut', True) %}checked{% endif %}>
+                    <span class="toggle-slider" style="--slider-size:14px"></span>
+                  </label>
+                  <span class="toggle-label">
+                    <strong>Dynamic Page Cut</strong>
+                    <small class="text-muted d-block mt-4">Moves cuts up or down so bubbles &amp; SFX aren't split between pages</small>
+                  </span>
+                </div>
               </div>
             </div>
           </div>
