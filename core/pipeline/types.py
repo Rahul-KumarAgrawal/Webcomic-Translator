@@ -23,6 +23,7 @@ class BubbleRegion:
     text_mask_pts: Optional[np.ndarray] = None  # Tight text-shape polygon from text segmentation model
     skip_inpaint: bool = False    # True if the bubble should be ignored (keep original art)
     is_bubble_text: bool = False  # True if detector explicitly classified text as inside a speech bubble
+    is_sfx: bool = False          # True if detector explicitly classified text as free-floating SFX/onomatopoeia
 
     @property
     def bbox(self) -> Tuple[int, int, int, int]:

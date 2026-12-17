@@ -138,6 +138,7 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
                             confidence=float(d.get("confidence", 0.85)),
                             bubble_id=matched_bid,
                             mask_pts=matched_pts,
+                            is_bubble_text=(matched_bid != -1),
                         )
                         br._gap_fill_text = d["text"]
                         regions.append(br)

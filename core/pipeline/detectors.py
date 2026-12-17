@@ -19,25 +19,326 @@ class DetectorMixin:
     """Detection engines and region merge/dedup/SFX filters for Inpainter."""
 
     def _resolve_detection_thresholds(self, default_conf: float = 0.25) -> dict:
-        """Compute per-detector text/bubble thresholds across the full 0.05-0.90 slider range."""
+        """Compute per-detector text/bubble/SFX thresholds across confidence and sfx_strictness ranges."""
         try:
             raw_conf = float(self.cfg.get("detection_confidence", default_conf))
         except (TypeError, ValueError):
             raw_conf = default_conf
         user_conf = max(0.05, min(0.90, raw_conf))
+        try:
+            raw_sfx = float(self.cfg.get("sfx_strictness", 0.55))
+        except (TypeError, ValueError):
+            raw_sfx = 0.55
+        sfx_strictness = max(0.0, min(0.95, raw_sfx))
+
+        # Lower free-floating text thresholds when sfx_strictness is in Keep SFX range (0.00-0.35)
+        keep_sfx_boost = 0.12 * (1.0 - sfx_strictness / 0.35) if sfx_strictness <= 0.35 else 0.0
+        rtdetr_text_free = (
+            max(0.08, user_conf - keep_sfx_boost)
+            if sfx_strictness <= 0.35
+            else min(0.95, user_conf + 0.05)
+        )
+        stable_text_free = max(0.08, user_conf - keep_sfx_boost) if sfx_strictness <= 0.35 else user_conf
+        ctd_eff_conf = stable_text_free if sfx_strictness <= 0.35 else user_conf
+
         return {
             "user_conf": user_conf,
+            "sfx_strictness": sfx_strictness,
             "rtdetr_text_bubble": user_conf,
-            "rtdetr_text_free": min(0.95, user_conf + 0.05),
+            "rtdetr_text_free": rtdetr_text_free,
             "rtdetr_bubble": min(0.95, max(0.15, user_conf + 0.12)),
             "stable_text": user_conf,
+            "stable_text_free": stable_text_free,
             "stable_bubble": min(0.50, max(0.12, user_conf + 0.05)),
+            "ctd_text_thresh": max(0.16, min(0.55, 0.20 + 0.38 * ctd_eff_conf)),
+            "ctd_box_thresh": max(0.28, min(0.85, 0.38 + 0.52 * ctd_eff_conf)),
         }
 
+    @staticmethod
+    def _compute_strip_tiles(img_w: int, img_h: int) -> tuple:
+        """Compute overlapping vertical strip tile (tile_h, y_offsets) for tall webtoon pages."""
+        if img_h > img_w * 1.8:
+            tile_h = max(640, int(img_w * 1.5))
+            stride = max(400, int(tile_h * 0.75))
+            y_offsets = list(range(0, max(1, img_h - tile_h + 1), stride))
+            if y_offsets[-1] + tile_h < img_h:
+                y_offsets.append(max(0, img_h - tile_h))
+        else:
+            tile_h = img_h
+            y_offsets = [0]
+        return tile_h, y_offsets
+
+    def _append_yolo_bubble_masks(
+        self,
+        bubble_res,
+        y_off: int,
+        img_w: int,
+        ref_h: int,
+        all_bubbles: list,
+        bubble_bboxes: list,
+        bubble_scores: list = None,
+    ) -> None:
+        """Append deduplicated, non-full-page YOLOv8 bubble polygons from one tile."""
+        if not bubble_res:
+            return
+        for r in bubble_res:
+            if not getattr(r, "masks", None):
+                continue
+            boxes = getattr(r, "boxes", None)
+            for idx, m in enumerate(r.masks.xy):
+                if len(m) <= 2:
+                    continue
+                shifted = m.copy()
+                shifted[:, 1] += y_off
+                bb = (
+                    float(shifted[:, 0].min()),
+                    float(shifted[:, 1].min()),
+                    float(shifted[:, 0].max()),
+                    float(shifted[:, 1].max()),
+                )
+                bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+                if bw > 0.96 * img_w and bh > 0.92 * ref_h:
+                    continue
+                if not any(self._box_iou(bb, eb) > 0.6 for eb in bubble_bboxes):
+                    all_bubbles.append(shifted)
+                    bubble_bboxes.append(bb)
+                    if bubble_scores is not None:
+                        sc = 0.5
+                        if boxes is not None and idx < len(boxes) and boxes[idx].conf is not None:
+                            sc = float(boxes[idx].conf[0])
+                        bubble_scores.append(sc)
+
+    def _run_rtdetr_tiles(self, sess, img_np: np.ndarray, tile_h: int, y_offsets: list) -> list:
+        """Run batched RT-DETR ONNX inference over vertical strip tiles with single-tile fallback."""
+        import cv2
+
+        img_h = img_np.shape[0]
+        tile_inputs = []
+        tile_sizes = []
+        for y_off in y_offsets:
+            y_end = min(img_h, y_off + tile_h)
+            tile_np = img_np if (y_off == 0 and tile_h == img_h) else img_np[y_off:y_end]
+            th_orig, tw_orig = tile_np.shape[:2]
+            resized_np = cv2.resize(tile_np, (640, 640), interpolation=cv2.INTER_LINEAR)
+            arr = resized_np.astype(np.float32) * (1.0 / 255.0)
+            tile_inputs.append(np.transpose(arr, (2, 0, 1)))
+            tile_sizes.append([tw_orig, th_orig])
+
+        batched_inp = np.ascontiguousarray(np.stack(tile_inputs, axis=0))
+        batched_sizes = np.asarray(tile_sizes, dtype=np.int64)
+        try:
+            labels_out, boxes_out, scores_out = sess.run(
+                ["labels", "boxes", "scores"],
+                {"images": batched_inp, "orig_target_sizes": batched_sizes},
+            )
+            return list(zip(y_offsets, labels_out, boxes_out, scores_out))
+        except Exception:
+            tile_results = []
+            for idx_t, y_off in enumerate(y_offsets):
+                l_o, b_o, s_o = sess.run(
+                    ["labels", "boxes", "scores"],
+                    {
+                        "images": np.ascontiguousarray(batched_inp[idx_t : idx_t + 1]),
+                        "orig_target_sizes": batched_sizes[idx_t : idx_t + 1],
+                    },
+                )
+                tile_results.append((y_off, l_o[0], b_o[0], s_o[0]))
+            return tile_results
+
+    def _get_rtdetr_session(self, auto_download: bool = False):
+        """Return cached Ogkalu RT-DETR ONNX Runtime session, or None if unavailable."""
+        if getattr(self, "_ogkalu_rtdetr_sess", None) is not None:
+            return self._ogkalu_rtdetr_sess
+
+        model_path = detection_path("ogkalu-rtdetr", "detector.onnx")
+        if not model_path.exists():
+            alt_path = detection_path("ogkalu-rtdetr", "detector-v4-s_int8.onnx")
+            if alt_path.exists():
+                model_path = alt_path
+            elif auto_download:
+                try:
+                    from huggingface_hub import hf_hub_download
+
+                    logger.info("[Ogkalu RT-DETR] Downloading detector.onnx from HuggingFace...")
+                    downloaded = hf_hub_download(
+                        repo_id="ogkalu/comic-text-and-bubble-detector",
+                        filename="detector.onnx",
+                        local_dir=str(detection_path("ogkalu-rtdetr")),
+                    )
+                    model_path = Path(downloaded)
+                except Exception as e:
+                    logger.warning("[Ogkalu RT-DETR] Model missing and auto-download failed (%s).", e)
+                    return None
+            else:
+                return None
+
+        use_cuda = str(self.device).startswith("cuda") and torch.cuda.is_available()
+        if use_cuda:
+            self._ensure_onnx_cuda_dlls()
+        import onnxruntime as ort
+
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_cuda else ["CPUExecutionProvider"]
+        try:
+            sess = ort.InferenceSession(str(model_path), sess_options=so, providers=providers)
+        except Exception:
+            sess = ort.InferenceSession(str(model_path), sess_options=so, providers=["CPUExecutionProvider"])
+        self._ogkalu_rtdetr_sess = sess
+        logger.info("[Modular] [VRAM] Loaded Ogkalu RT-DETR (%s) providers=%s", model_path.name, sess.get_providers())
+        return sess
+
+    @staticmethod
+    def _is_noise_or_speedline_box(
+        img_np: np.ndarray,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        score: float,
+        is_bubble_text: bool = False,
+    ) -> bool:
+        """Return True when an unbubbled box is a skinny speedline, panel border, or edge sliver."""
+        if is_bubble_text:
+            return False
+        import cv2
+
+        img_h, img_w = img_np.shape[:2]
+        bw = max(1, x2 - x1)
+        bh = max(1, y2 - y1)
+        min_side = min(bw, bh)
+        max_side = max(bw, bh)
+        aspect = max_side / float(min_side)
+
+        # Ultra-thin strips (panel lines / speedlines) are never legible SFX
+        if min_side <= 28 and aspect >= 5.5:
+            return True
+
+        patch = img_np[max(0, y1) : min(img_h, y2), max(0, x1) : min(img_w, x2)]
+        if patch.size == 0:
+            return True
+        gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+        med = float(np.median(gray))
+        ink = (np.abs(gray.astype(np.float32) - med) > 35.0).astype(np.uint8) * 255
+        n_l, _lbl, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+
+        comp_cnt = 0
+        max_span = 0.0
+        span_axis = 1 if bh >= bw else 0  # 1->height, 0->width
+        for l_idx in range(1, n_l):
+            if int(stats[l_idx, cv2.CC_STAT_AREA]) >= 10:
+                comp_cnt += 1
+                c_dim = int(stats[l_idx, cv2.CC_STAT_HEIGHT if span_axis == 1 else cv2.CC_STAT_WIDTH])
+                max_span = max(max_span, c_dim / float(max(1, max_side)))
+
+        # Tall/wide speedlines or panel-line clusters with continuous lines or single-stroke strips
+        if min_side <= 76 and aspect >= 4.2:
+            dark = gray < max(80.0, med - 40.0)
+            line_cont = float(np.max(np.mean(dark, axis=0 if bh >= bw else 1))) if dark.size else 0.0
+            if (comp_cnt <= 2 and max_span >= 0.88) or line_cont >= 0.82:
+                return True
+
+        # Thin page-edge border slivers or low-score edge clutter
+        touches_edge = x1 <= 2 or x2 >= img_w - 2 or y1 <= 2 or y2 >= img_h - 2
+        if touches_edge and min_side <= 24 and (score < 0.55 or aspect >= 2.2):
+            if comp_cnt <= 1 and max_span >= 0.70:
+                return True
+        if touches_edge and score < 0.25 and max(bw, bh) <= 80:
+            return True
+
+        # Low-confidence single continuous hairline/border artifact anywhere on page
+        if score < 0.50 and min_side <= 40 and comp_cnt <= 1 and max_span >= 0.85:
+            return True
+
+        return False
+
+    def _detect_bubble_polygons(self, image: Image.Image, bubble_conf: float) -> list:
+        """Detect speech-bubble polygons via YOLOv8 bubble seg or RT-DETR bubble fallback."""
+        img_w, img_h = image.size
+        tile_h, y_offsets = self._compute_strip_tiles(img_w, img_h)
+        ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+        use_half = str(self.device).startswith("cuda")
+
+        bubble_path = detection_path("ogkalu-stable", "comic-speech-bubble-detector.pt")
+        if (not hasattr(self, "_ogkalu_bubble_model") or self._ogkalu_bubble_model is None) and bubble_path.exists():
+            try:
+                from ultralytics import YOLO
+
+                logger.info("[Modular] [VRAM] Loading Ogkalu Stable Bubble model...")
+                self._ogkalu_bubble_model = YOLO(str(bubble_path))
+            except Exception as e:
+                logger.error(f"[Bubble Detector] Failed to load YOLOv8 bubble model: {e}")
+                self._ogkalu_bubble_model = None
+
+        if getattr(self, "_ogkalu_bubble_model", None) is not None:
+            all_bubbles = []
+            bubble_bboxes = []
+            for y_off in y_offsets:
+                tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
+                try:
+                    bubble_res = self._ogkalu_bubble_model(
+                        tile, verbose=False, conf=bubble_conf, imgsz=640, device=self.device, half=use_half
+                    )
+                except Exception as e:
+                    logger.error(f"[Bubble Detector] YOLOv8 bubble inference failed: {e}")
+                    bubble_res = []
+                self._append_yolo_bubble_masks(bubble_res, y_off, img_w, ref_h, all_bubbles, bubble_bboxes)
+            return all_bubbles
+
+        # Fallback: extract bubble polygons from Ogkalu RT-DETR bubble class if ONNX exists
+        sess = self._get_rtdetr_session(auto_download=False)
+        if sess is None:
+            return []
+
+        try:
+            img_rgb = image if image.mode == "RGB" else image.convert("RGB")
+            img_np = np.asarray(img_rgb)
+            tile_results = self._run_rtdetr_tiles(sess, img_np, tile_h, y_offsets)
+            cand_bubbles = []
+            for y_off, labels_t, boxes_t, scores_t in tile_results:
+                y_end = min(img_h, y_off + tile_h)
+                for qi in np.flatnonzero((labels_t == 0) & (scores_t >= bubble_conf)):
+                    box = boxes_t[qi]
+                    x1 = max(0, min(img_w - 1, int(round(float(box[0])))))
+                    y1 = max(0, min(img_h - 1, int(round(float(box[1]) + y_off))))
+                    x2 = max(x1 + 1, min(img_w, int(round(float(box[2])))))
+                    y2 = max(y1 + 1, min(img_h, int(round(float(box[3]) + y_off))))
+                    if (x2 - x1) < 12 or (y2 - y1) < 12:
+                        continue
+                    is_clipped = (y_off > 0 and y1 <= y_off + 6) or (y_end < img_h and y2 >= y_end - 6)
+                    cand_bubbles.append((float(scores_t[qi]), is_clipped, (x1, y1, x2, y2)))
+
+            cand_bubbles.sort(key=lambda item: (not item[1], item[0]), reverse=True)
+            kept_boxes = []
+            all_bubbles = []
+            for _sc, _cl, bb in cand_bubbles:
+                if any(self._box_iou(bb, eb) > 0.55 for eb in kept_boxes):
+                    continue
+                kept_boxes.append(bb)
+                poly = self._extract_rtdetr_bubble_poly(img_np, *bb)
+                if poly is not None:
+                    all_bubbles.append(poly)
+            return all_bubbles
+        except Exception as e:
+            logger.debug(f"[Bubble Detector] RT-DETR bubble fallback skipped: {e}")
+            return []
+
     def _run_ogkalu_combine_detect(self, image: Image.Image) -> List[BubbleRegion]:
-        """Use the Ogkalu Combine ONNX detector (CTD engine)."""
+        """Use the Ogkalu Combine (CTD text + bubble polygon matching) detector."""
         logger.info("[Modular] Using Ogkalu Combine ONNX detector...")
-        return self._run_mit_detect("", image, force_det="ctd")
+        thresh = self._resolve_detection_thresholds(0.25)
+        regions = self._run_mit_detect("", image, force_det="ctd", skip_merge=True)
+        all_bubbles = self._detect_bubble_polygons(image, thresh["stable_bubble"])
+        self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
+        if all_bubbles:
+            for r in regions:
+                bubble_id, this_mask_pts = self._match_bubble_for_box(
+                    r.x, r.y, r.x + r.w, r.y + r.h, all_bubbles
+                )
+                r.bubble_id = bubble_id
+                r.mask_pts = this_mask_pts
+                r.is_bubble_text = (bubble_id != -1)
+        return regions
 
     @staticmethod
     def _ensure_onnx_cuda_dlls() -> None:
@@ -64,8 +365,19 @@ class DetectorMixin:
         DetectorMixin._onnx_cuda_dlls_ready = True
 
     @staticmethod
-    def _extract_rtdetr_bubble_poly(img_np: np.ndarray, bx1: int, by1: int, bx2: int, by2: int):
-        """Extract the uniform speech-bubble interior polygon inside a bubble bounding box."""
+    def _extract_rtdetr_bubble_poly(
+        img_np: np.ndarray,
+        bx1: int,
+        by1: int,
+        bx2: int,
+        by2: int,
+        text_box: tuple = None,
+    ):
+        """
+        Extract speech-bubble interior polygon inside a bubble bounding box.
+        Supports solid fills, translucent/faint bubbles bisected by body lines,
+        and two-tone semi-transparent bubbles via outline-barrier flood-fill & GrabCut.
+        """
         import cv2
 
         patch = img_np[by1:by2, bx1:bx2]
@@ -79,80 +391,182 @@ class DetectorMixin:
         touches_left = bx1 <= 4
         touches_right = bx2 >= img_w - 4
 
-        cy1, cy2 = int(bh * 0.25), max(int(bh * 0.25) + 1, int(bh * 0.75))
-        cx1, cx2 = int(bw * 0.25), max(int(bw * 0.25) + 1, int(bw * 0.75))
-        core = patch[cy1:cy2, cx1:cx2]
-        bg = np.median(core.reshape(-1, 3), axis=0)
-        diff = np.max(np.abs(patch.astype(np.int16) - bg.astype(np.int16)), axis=2)
+        if text_box is not None:
+            sx1 = max(0, min(bw - 2, int(text_box[0]) - bx1))
+            sy1 = max(0, min(bh - 2, int(text_box[1]) - by1))
+            sx2 = max(sx1 + 2, min(bw, int(text_box[2]) - bx1))
+            sy2 = max(sy1 + 2, min(bh, int(text_box[3]) - by1))
+        else:
+            sy1, sy2 = int(bh * 0.25), max(int(bh * 0.25) + 1, int(bh * 0.75))
+            sx1, sx2 = int(bw * 0.25), max(int(bw * 0.25) + 1, int(bw * 0.75))
 
-        # Avoid MORPH_CLOSE before connected components: closing bridges across thin
-        # 2-3px bubble outlines (white-on-white, black-on-black, or colored) and
-        # merges the interior with the surrounding background.
-        # Try standard diff<=24 first, then tighter (14) for faint outlines, then looser (38) for shaded/gradient fills.
-        best_cnt = None
-        for diff_thresh in (24, 14, 38):
-            base_mask = close_clipped_edge_bays(
-                (diff <= diff_thresh).astype(np.uint8) * 255,
-                touches_top,
-                touches_bottom,
-                touches_left,
-                touches_right,
+        def _unclipped_corner_count(bin_map: np.ndarray) -> int:
+            cnt_c = 0
+            if not (touches_top or touches_left) and bin_map[0, 0] > 0:
+                cnt_c += 1
+            if not (touches_top or touches_right) and bin_map[0, bw - 1] > 0:
+                cnt_c += 1
+            if not (touches_bottom or touches_left) and bin_map[bh - 1, 0] > 0:
+                cnt_c += 1
+            if not (touches_bottom or touches_right) and bin_map[bh - 1, bw - 1] > 0:
+                cnt_c += 1
+            return cnt_c
+
+        def _mask_to_poly(m_bin: np.ndarray, min_ar: float = 0.14):
+            m_bin = close_clipped_edge_bays(
+                m_bin, touches_top, touches_bottom, touches_left, touches_right
             )
-            # Fill only small interior text holes (< 20% of box) before erosion so contrasting glyphs
-            # near the rim do not pinch off contours, without filling large bubble/box outlines.
-            raw_cnts, hier = cv2.findContours(base_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-            filled_base = base_mask.copy()
-            if hier is not None and len(raw_cnts) > 0:
-                max_text_hole = 0.20 * bw * bh
-                for idx_c, rc in enumerate(raw_cnts):
-                    if hier[0][idx_c][3] != -1 and cv2.contourArea(rc) <= max_text_hole:
-                        cv2.drawContours(filled_base, [rc], -1, 255, cv2.FILLED)
+            contours, _ = cv2.findContours(m_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                return None
+            cnt = max(contours, key=cv2.contourArea)
+            area = cv2.contourArea(cnt)
+            unclip_c = _unclipped_corner_count(m_bin)
+            max_area_ratio = 0.95 if unclip_c == 0 else 0.88
+            if not (min_ar * bw * bh <= area <= max_area_ratio * bw * bh):
+                return None
+            eps = max(1.5, min(bw, bh) * 0.015)
+            approx = cv2.approxPolyDP(cnt, eps, True).reshape(-1, 2)
+            if len(approx) < 3:
+                return None
+            approx[:, 0] += bx1
+            approx[:, 1] += by1
+            return approx
 
-            for k in (3, 5, 7):
-                mask_er = cv2.erode(filled_base, np.ones((k, k), np.uint8))
-                n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(mask_er, connectivity=4)
-                if n_lbl <= 1:
-                    continue
+        core = patch[sy1:sy2, sx1:sx2]
+        bg_primary = np.median(core.reshape(-1, 3), axis=0)
+        seed_bgs = [bg_primary]
+        if text_box is not None:
+            cy1_b, cy2_b = int(bh * 0.25), max(int(bh * 0.25) + 1, int(bh * 0.75))
+            cx1_b, cx2_b = int(bw * 0.25), max(int(bw * 0.25) + 1, int(bw * 0.75))
+            bg_center = np.median(patch[cy1_b:cy2_b, cx1_b:cx2_b].reshape(-1, 3), axis=0)
+            if float(np.max(np.abs(bg_center - bg_primary))) >= 2.0:
+                seed_bgs.append(bg_center)
 
-                core_lbls = lbls[cy1:cy2, cx1:cx2]
-                pos = core_lbls[core_lbls > 0]
-                if len(pos) == 0:
-                    continue
-                vals, counts = np.unique(pos, return_counts=True)
-                best_l = int(vals[np.argmax(counts)])
-                if int(stats[best_l, cv2.CC_STAT_AREA]) < 0.12 * bw * bh:
-                    continue
+        # Unclipped outer 2px rim reference to distinguish translucent bubbles from raw artwork
+        rim_parts = []
+        if not touches_top and bh > 4:
+            rim_parts.append(patch[:2, :, :].reshape(-1, 3))
+        if not touches_bottom and bh > 4:
+            rim_parts.append(patch[-2:, :, :].reshape(-1, 3))
+        if not touches_left and bw > 4:
+            rim_parts.append(patch[:, :2, :].reshape(-1, 3))
+        if not touches_right and bw > 4:
+            rim_parts.append(patch[:, -2:, :].reshape(-1, 3))
+        rim_bg = np.median(np.concatenate(rim_parts, axis=0), axis=0) if rim_parts else None
+        has_rim_contrast = (
+            rim_bg is not None and float(np.max(np.abs(bg_primary.astype(np.int16) - rim_bg.astype(np.int16)))) >= 10.0
+        )
 
-                unclipped_corners = 0
-                if not (touches_top or touches_left) and lbls[0, 0] == best_l:
-                    unclipped_corners += 1
-                if not (touches_top or touches_right) and lbls[0, bw - 1] == best_l:
-                    unclipped_corners += 1
-                if not (touches_bottom or touches_left) and lbls[bh - 1, 0] == best_l:
-                    unclipped_corners += 1
-                if not (touches_bottom or touches_right) and lbls[bh - 1, bw - 1] == best_l:
-                    unclipped_corners += 1
-                total_corners = sum(
-                    1
-                    for sy, sx in ((0, 0), (0, bw - 1), (bh - 1, 0), (bh - 1, bw - 1))
-                    if lbls[sy, sx] == best_l
+        # Ink pixels strictly inside text_box (inset 2px) so partial masks missing edge text are rejected
+        tb_ink = None
+        tb_ink_cnt = 0
+        if text_box is not None and (sx2 - sx1) > 4 and (sy2 - sy1) > 4:
+            tb_patch = patch[sy1:sy2, sx1:sx2]
+            tb_gray = cv2.cvtColor(tb_patch, cv2.COLOR_RGB2GRAY) if tb_patch.ndim == 3 else tb_patch
+            tb_med = float(np.median(tb_gray))
+            tb_ink = np.abs(tb_gray.astype(np.float32) - tb_med) > 45.0
+            tb_ink[:2, :] = False
+            tb_ink[-2:, :] = False
+            tb_ink[:, :2] = False
+            tb_ink[:, -2:] = False
+            tb_ink_cnt = int(tb_ink.sum())
+
+        def _poly_ink_cov(poly_arr) -> float:
+            if tb_ink is None or tb_ink_cnt < 10:
+                return 1.0
+            pm_t = np.zeros((bh, bw), dtype=np.uint8)
+            cv2.fillPoly(pm_t, [poly_arr - np.array([bx1, by1])], 255)
+            return float(np.sum((pm_t[sy1:sy2, sx1:sx2] > 0) & tb_ink)) / float(tb_ink_cnt)
+
+        # Stage A: Multi-component interior union (rejoins translucent bubbles split by dark body lines)
+        best_poly = None
+        best_ink_cov = -1.0
+
+        def _consider_candidate(cand_poly) -> bool:
+            nonlocal best_poly, best_ink_cov
+            if cand_poly is None:
+                return False
+            if text_box is None:
+                best_poly = cand_poly
+                return True
+            icov = _poly_ink_cov(cand_poly)
+            covers_b = DetectorMixin._mask_covers_box(cand_poly, *text_box)
+            score_c = icov + (0.25 if covers_b else 0.0)
+            if score_c > best_ink_cov:
+                best_ink_cov = score_c
+                best_poly = cand_poly
+            return covers_b and icov >= 0.92
+
+        min_comp_frac = 0.005 if text_box is not None else 0.03
+        for bg in seed_bgs:
+            diff = np.max(np.abs(patch.astype(np.int16) - bg.astype(np.int16)), axis=2)
+            for diff_thresh in (24, 14, 38, 50):
+                base_mask = close_clipped_edge_bays(
+                    (diff <= diff_thresh).astype(np.uint8) * 255,
+                    touches_top,
+                    touches_bottom,
+                    touches_left,
+                    touches_right,
                 )
-                if unclipped_corners >= 2 or total_corners >= 3:
-                    continue
+                raw_cnts, hier = cv2.findContours(base_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                filled_base = base_mask.copy()
+                if hier is not None and len(raw_cnts) > 0:
+                    max_text_hole = 0.20 * bw * bh
+                    for idx_c, rc in enumerate(raw_cnts):
+                        if hier[0][idx_c][3] != -1 and cv2.contourArea(rc) <= max_text_hole:
+                            cv2.drawContours(filled_base, [rc], -1, 255, cv2.FILLED)
 
-                comp = (lbls == best_l).astype(np.uint8) * 255
-                if k > 1:
-                    comp = cv2.dilate(comp, np.ones((max(3, k - 2), max(3, k - 2)), np.uint8))
-                contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                if not contours:
-                    continue
-                cnt = max(contours, key=cv2.contourArea)
-                area = cv2.contourArea(cnt)
-                max_area_ratio = 0.94 if total_corners == 0 else 0.88
-                if 0.14 * bw * bh <= area <= max_area_ratio * bw * bh:
-                    perim = max(1.0, cv2.arcLength(cnt, True))
+                for k in (3, 5, 7):
+                    mask_er = cv2.erode(filled_base, np.ones((k, k), np.uint8))
+                    n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(mask_er, connectivity=4)
+                    if n_lbl <= 1:
+                        continue
+
+                    core_lbls = lbls[sy1:sy2, sx1:sx2]
+                    pos = core_lbls[core_lbls > 0]
+                    if len(pos) == 0:
+                        continue
+                    vals, counts = np.unique(pos, return_counts=True)
+                    kept = []
+                    total_kept_area = 0
+                    for l_val, _l_cnt in sorted(zip(vals, counts), key=lambda item: -item[1]):
+                        l_i = int(l_val)
+                        c_area = int(stats[l_i, cv2.CC_STAT_AREA])
+                        if c_area < min_comp_frac * bw * bh:
+                            continue
+                        l_mask = (lbls == l_i).astype(np.uint8)
+                        unclipped_corners = _unclipped_corner_count(l_mask)
+                        total_corners = sum(
+                            1
+                            for sy, sx in ((0, 0), (0, bw - 1), (bh - 1, 0), (bh - 1, bw - 1))
+                            if lbls[sy, sx] == l_i
+                        )
+                        if unclipped_corners >= 2 or total_corners >= 3:
+                            continue
+                        kept.append(l_i)
+                        total_kept_area += c_area
+
+                    if not kept or total_kept_area < 0.12 * bw * bh:
+                        continue
+
+                    comp = np.isin(lbls, kept).astype(np.uint8) * 255
+                    if k > 1:
+                        comp = cv2.dilate(comp, np.ones((max(3, k - 2), max(3, k - 2)), np.uint8))
+                    if len(kept) > 1:
+                        closed = cv2.morphologyEx(comp, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+                        if _unclipped_corner_count(closed) < 2:
+                            comp = closed
+
+                    poly = _mask_to_poly(comp, min_ar=0.14)
+                    if poly is None:
+                        continue
+
+                    # Check jagged-mask artwork guard unless rim contrast or text_box confirms real bubble
+                    area = float(cv2.contourArea(poly.astype(np.float32)))
+                    perim = max(1.0, float(cv2.arcLength(poly.astype(np.float32), True)))
                     circ = (4.0 * np.pi * area) / (perim * perim)
-                    if circ < 0.30:
+                    if circ < 0.30 and not has_rim_contrast and text_box is None:
                         in_px = patch[comp > 0]
                         if len(in_px) >= 20:
                             luma = np.mean(in_px, axis=1)
@@ -164,117 +578,241 @@ class DetectorMixin:
                                 )
                                 if float(np.mean(ni_dist > 28)) > 0.22:
                                     continue
-                    best_cnt = cnt
-                    break
-            if best_cnt is not None:
-                break
 
-        if best_cnt is None:
+                    if _consider_candidate(poly):
+                        return poly
+
+        # Stage B: Outline-barrier flood-fill (handles two-tone & panel-split translucent bubbles)
+        pad = 4
+        px1, py1 = max(0, bx1 - pad), max(0, by1 - pad)
+        px2, py2 = min(img_w, bx2 + pad), min(img_h, by2 + pad)
+        patch_pad = img_np[py1:py2, px1:px2]
+        if patch_pad.shape[0] >= 12 and patch_pad.shape[1] >= 12:
+            ph_p, pw_p = patch_pad.shape[:2]
+            gray_p = cv2.cvtColor(patch_pad, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            blur_p = cv2.GaussianBlur(gray_p, (21, 21), 0)
+            gx = cv2.Sobel(gray_p, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray_p, cv2.CV_32F, 0, 1, ksize=3)
+            grad = np.sqrt(gx * gx + gy * gy)
+            barrier = ((gray_p < blur_p - 16.0) | (grad > 40.0)).astype(np.uint8) * 255
+            barrier = cv2.morphologyEx(barrier, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+
+            work = barrier.copy()
+            seeds = []
+            if py1 > 0:
+                seeds.extend((x, 0) for x in range(0, pw_p, 2) if work[0, x] == 0)
+            if py2 < img_h:
+                seeds.extend((x, ph_p - 1) for x in range(0, pw_p, 2) if work[ph_p - 1, x] == 0)
+            if px1 > 0:
+                seeds.extend((0, y) for y in range(0, ph_p, 2) if work[y, 0] == 0)
+            if px2 < img_w:
+                seeds.extend((pw_p - 1, y) for y in range(0, ph_p, 2) if work[y, pw_p - 1] == 0)
+            for sx, sy in seeds:
+                if work[sy, sx] == 0:
+                    cv2.floodFill(work, None, (sx, sy), 128)
+
+            ox1, oy1 = bx1 - px1, by1 - py1
+            crop_int = close_clipped_edge_bays(
+                (work[oy1 : oy1 + bh, ox1 : ox1 + bw] != 128).astype(np.uint8) * 255,
+                touches_top,
+                touches_bottom,
+                touches_left,
+                touches_right,
+            )
+            cnts_b, _ = cv2.findContours(crop_int, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if cnts_b:
+                kept_b = np.zeros_like(crop_int)
+                kept_cnt = 0
+                for cb in cnts_b:
+                    if cv2.contourArea(cb) < 0.03 * bw * bh:
+                        continue
+                    cm = np.zeros_like(crop_int)
+                    cv2.drawContours(cm, [cb], -1, 255, cv2.FILLED)
+                    if not np.any(cm[sy1:sy2, sx1:sx2] > 0):
+                        continue
+                    if _unclipped_corner_count(cv2.erode(cm, np.ones((3, 3), np.uint8))) < 2:
+                        kept_b = cv2.bitwise_or(kept_b, cm)
+                        kept_cnt += 1
+                if kept_cnt > 1:
+                    closed_b = cv2.morphologyEx(kept_b, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+                    if _unclipped_corner_count(cv2.erode(closed_b, np.ones((3, 3), np.uint8))) < 2:
+                        kept_b = closed_b
+                if np.any(kept_b) and _unclipped_corner_count(cv2.erode(kept_b, np.ones((3, 3), np.uint8))) < 2:
+                    poly_b = _mask_to_poly(kept_b, min_ar=0.18)
+                    if _consider_candidate(poly_b):
+                        return poly_b
+
+        # Stage C: Fast downscaled GrabCut for very faint/broken-outline translucent bubbles
+        if text_box is not None or has_rim_contrast:
+            scale = min(1.0, 140.0 / float(max(bw, bh)))
+            gw, gh = max(16, int(round(bw * scale))), max(16, int(round(bh * scale)))
+            small = cv2.resize(patch, (gw, gh), interpolation=cv2.INTER_AREA)
+            gc_mask = np.full((gh, gw), cv2.GC_PR_BGD, dtype=np.uint8)
+            b_rim = max(2, int(min(gw, gh) * 0.04))
+            if not touches_top:
+                gc_mask[:b_rim, :] = cv2.GC_BGD
+            if not touches_bottom:
+                gc_mask[-b_rim:, :] = cv2.GC_BGD
+            if not touches_left:
+                gc_mask[:, :b_rim] = cv2.GC_BGD
+            if not touches_right:
+                gc_mask[:, -b_rim:] = cv2.GC_BGD
+            gsx1 = max(b_rim, int(sx1 * scale))
+            gsy1 = max(b_rim, int(sy1 * scale))
+            gsx2 = min(gw - b_rim, int(sx2 * scale))
+            gsy2 = min(gh - b_rim, int(sy2 * scale))
+            if gsx2 > gsx1 and gsy2 > gsy1:
+                gc_mask[gsy1:gsy2, gsx1:gsx2] = cv2.GC_PR_FGD
+                # Anchor inner center non-ink pixels so GrabCut never collapses on faint-outline bubbles
+                cx_0 = gsx1 + max(1, (gsx2 - gsx1) // 4)
+                cx_1 = max(cx_0 + 1, gsx2 - (gsx2 - gsx1) // 4)
+                cy_0 = gsy1 + max(1, (gsy2 - gsy1) // 4)
+                cy_1 = max(cy_0 + 1, gsy2 - (gsy2 - gsy1) // 4)
+                small_g = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+                fg_seed = small_g[cy_0:cy_1, cx_0:cx_1] > 110
+                if np.any(fg_seed):
+                    sub_gc = gc_mask[cy_0:cy_1, cx_0:cx_1]
+                    sub_gc[fg_seed] = cv2.GC_FGD
+                try:
+                    cv2.grabCut(
+                        small,
+                        gc_mask,
+                        None,
+                        np.zeros((1, 65), np.float64),
+                        np.zeros((1, 65), np.float64),
+                        2,
+                        cv2.GC_INIT_WITH_MASK,
+                    )
+                    fg = np.where(
+                        (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0
+                    ).astype(np.uint8)
+                    fg = cv2.resize(fg, (bw, bh), interpolation=cv2.INTER_NEAREST)
+                    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+                    if _unclipped_corner_count(fg) < 2:
+                        poly_c = _mask_to_poly(fg, min_ar=0.18)
+                        if _consider_candidate(poly_c):
+                            return poly_c
+                except Exception:
+                    pass
+
+        return best_poly
+
+    @staticmethod
+    def _detect_local_bubble_poly(img_np: np.ndarray, tx1: int, ty1: int, tx2: int, ty2: int):
+        """
+        Rescue a faint/unsegmented speech bubble around an isolated text box by checking
+        for a strictly enclosed outline or uniform halo inside a modest padded neighborhood.
+        """
+        import cv2
+
+        img_h, img_w = img_np.shape[:2]
+        tw, th = max(1, tx2 - tx1), max(1, ty2 - ty1)
+        if tw < 14 or th < 14:
+            return None
+        pad_x = max(24, min(90, int(tw * 0.40)))
+        pad_y = max(24, min(90, int(th * 0.35)))
+        wx1, wy1 = max(0, tx1 - pad_x), max(0, ty1 - pad_y)
+        wx2, wy2 = min(img_w, tx2 + pad_x), min(img_h, ty2 + pad_y)
+        ww, wh = wx2 - wx1, wy2 - wy1
+        if ww < tw + 12 or wh < th + 12:
             return None
 
-        eps = max(1.5, min(bw, bh) * 0.015)
-        approx = cv2.approxPolyDP(best_cnt, eps, True).reshape(-1, 2)
+        patch = img_np[wy1:wy2, wx1:wx2]
+        gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        blur = cv2.GaussianBlur(gray, (21, 21), 0)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        grad = np.sqrt(gx * gx + gy * gy)
+        barrier = ((gray < blur - 20.0) | (grad > 48.0)).astype(np.uint8) * 255
+        barrier = cv2.morphologyEx(barrier, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+
+        work = barrier.copy()
+        for x in range(0, ww, 2):
+            if wy1 > 0 and work[0, x] == 0:
+                cv2.floodFill(work, None, (x, 0), 128)
+            if wy2 < img_h and work[wh - 1, x] == 0:
+                cv2.floodFill(work, None, (x, wh - 1), 128)
+        for y in range(0, wh, 2):
+            if wx1 > 0 and work[y, 0] == 0:
+                cv2.floodFill(work, None, (0, y), 128)
+            if wx2 < img_w and work[y, ww - 1] == 0:
+                cv2.floodFill(work, None, (ww - 1, y), 128)
+
+        interior = (work != 128).astype(np.uint8) * 255
+        interior = cv2.erode(interior, np.ones((3, 3), np.uint8))
+        # Must NOT touch unclipped outer corners of the expanded search window (prevents panel-frame leaks)
+        if tw < 28 or th < 28 or (max(tw, th) / float(min(tw, th))) >= 4.2:
+            return None
+        if (tx1 <= 2 or tx2 >= img_w - 2 or ty1 <= 2 or ty2 >= img_h - 2) and min(tw, th) < 72:
+            return None
+        if (wy1 > 0 and wx1 > 0 and interior[0, 0] > 0) or (wy1 > 0 and wx2 < img_w and interior[0, ww - 1] > 0):
+            return None
+        if (wy2 < img_h and wx1 > 0 and interior[wh - 1, 0] > 0) or (wy2 < img_h and wx2 < img_w and interior[wh - 1, ww - 1] > 0):
+            return None
+
+        interior = cv2.dilate(interior, np.ones((3, 3), np.uint8))
+        cnts, _ = cv2.findContours(interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            return None
+        cx_l = (tx1 + tx2) * 0.5 - wx1
+        cy_l = (ty1 + ty2) * 0.5 - wy1
+        chosen = None
+        for c in sorted(cnts, key=cv2.contourArea, reverse=True):
+            if cv2.pointPolygonTest(c.astype(np.float32), (cx_l, cy_l), False) >= 0:
+                chosen = c
+                break
+        if chosen is None:
+            return None
+        area = cv2.contourArea(chosen)
+        if area < 0.85 * tw * th or area > 4.0 * tw * th or area > 0.86 * ww * wh:
+            return None
+
+        # Require actual bubble fill/tint contrast vs surrounding exterior in the search window
+        chosen_mask = np.zeros((wh, ww), dtype=np.uint8)
+        cv2.drawContours(chosen_mask, [chosen], -1, 255, cv2.FILLED)
+        in_vals = patch[chosen_mask > 0]
+        out_ring = cv2.dilate(chosen_mask, np.ones((15, 15), np.uint8)) - cv2.dilate(
+            chosen_mask, np.ones((5, 5), np.uint8)
+        )
+        out_vals = patch[out_ring > 0]
+        if len(in_vals) < 20 or len(out_vals) < 20:
+            return None
+        in_med = np.median(in_vals, axis=0)
+        out_med = np.median(out_vals, axis=0)
+        luma_diff = abs(float(np.mean(in_med)) - float(np.mean(out_med)))
+        rgb_diff = float(np.max(np.abs(in_med.astype(np.int16) - out_med.astype(np.int16))))
+        if luma_diff < 10.0 and rgb_diff < 14.0:
+            return None
+
+        approx = cv2.approxPolyDP(chosen, max(1.5, min(ww, wh) * 0.015), True).reshape(-1, 2)
         if len(approx) < 3:
             return None
-        approx[:, 0] += bx1
-        approx[:, 1] += by1
+        approx[:, 0] += wx1
+        approx[:, 1] += wy1
+        if not DetectorMixin._mask_covers_box(approx, tx1, ty1, tx2, ty2):
+            return None
         return approx
 
-    def _run_ogkalu_rtdetr_detect(self, image: Image.Image) -> List[BubbleRegion]:
-        """Ogkalu Comic Text & Bubble Detector (RT-DETR v2 ONNX: bubble / text_bubble / text_free)."""
-        logger.info("[Modular] Running Ogkalu RT-DETR v2 (Comic Text & Bubble Detector)...")
-        model_path = detection_path("ogkalu-rtdetr", "detector.onnx")
-        if not model_path.exists():
-            alt_path = detection_path("ogkalu-rtdetr", "detector-v4-s_int8.onnx")
-            if alt_path.exists():
-                model_path = alt_path
-            else:
-                try:
-                    from huggingface_hub import hf_hub_download
-
-                    logger.info("[Ogkalu RT-DETR] Downloading detector.onnx from HuggingFace...")
-                    downloaded = hf_hub_download(
-                        repo_id="ogkalu/comic-text-and-bubble-detector",
-                        filename="detector.onnx",
-                        local_dir=str(detection_path("ogkalu-rtdetr")),
-                    )
-                    model_path = Path(downloaded)
-                except Exception as e:
-                    logger.warning("[Ogkalu RT-DETR] Model missing and auto-download failed (%s). Falling back to MIT.", e)
-                    return self._run_mit_detect("", image)
-
-        use_cuda = str(self.device).startswith("cuda") and torch.cuda.is_available()
-        if not hasattr(self, "_ogkalu_rtdetr_sess") or self._ogkalu_rtdetr_sess is None:
-            if use_cuda:
-                self._ensure_onnx_cuda_dlls()
-            import onnxruntime as ort
-
-            so = ort.SessionOptions()
-            so.log_severity_level = 3
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_cuda else ["CPUExecutionProvider"]
-            try:
-                sess = ort.InferenceSession(str(model_path), sess_options=so, providers=providers)
-            except Exception:
-                sess = ort.InferenceSession(str(model_path), sess_options=so, providers=["CPUExecutionProvider"])
-            self._ogkalu_rtdetr_sess = sess
-            logger.info("[Modular] [VRAM] Loaded Ogkalu RT-DETR (%s) providers=%s", model_path.name, sess.get_providers())
-
-        sess = self._ogkalu_rtdetr_sess
-        img_rgb = image if image.mode == "RGB" else image.convert("RGB")
-        img_w, img_h = img_rgb.size
-        img_np = np.asarray(img_rgb)
-
-        thresh = self._resolve_detection_thresholds(0.25)
-        text_bubble_thresh = thresh["rtdetr_text_bubble"]
-        text_free_thresh = thresh["rtdetr_text_free"]
-        bubble_thresh = thresh["rtdetr_bubble"]
+    def _collect_rtdetr_candidates(
+        self,
+        sess,
+        img_np: np.ndarray,
+        tile_h: int,
+        y_offsets: list,
+        img_w: int,
+        img_h: int,
+        bubble_thresh: float,
+        text_bubble_thresh: float,
+        text_free_thresh: float,
+    ) -> tuple:
+        """Run RT-DETR across tiles and return deduplicated (kept_bubble_boxes, kept_texts)."""
+        ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+        ref_area = max(1, img_w * ref_h)
         min_thresh = min(text_bubble_thresh, text_free_thresh, bubble_thresh)
 
-        if img_h > img_w * 1.8:
-            tile_h = max(640, int(img_w * 1.5))
-            stride = max(400, int(tile_h * 0.75))
-            y_offsets = list(range(0, max(1, img_h - tile_h + 1), stride))
-            if y_offsets[-1] + tile_h < img_h:
-                y_offsets.append(max(0, img_h - tile_h))
-        else:
-            tile_h = img_h
-            y_offsets = [0]
-
-        cand_bubbles = []  # (score, (bx1, by1, bx2, by2))
-        cand_texts = []    # (score, cid, (x1, y1, x2, y2))
-        ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
-
-        import cv2
-        tile_inputs = []
-        tile_sizes = []
-        for y_off in y_offsets:
-            y_end = min(img_h, y_off + tile_h)
-            tile_np = img_np if (y_off == 0 and tile_h == img_h) else img_np[y_off:y_end]
-            th_orig, tw_orig = tile_np.shape[:2]
-            resized_np = cv2.resize(tile_np, (640, 640), interpolation=cv2.INTER_LINEAR)
-            arr = resized_np.astype(np.float32) * (1.0 / 255.0)
-            tile_inputs.append(np.transpose(arr, (2, 0, 1)))
-            tile_sizes.append([tw_orig, th_orig])
-
-        batched_inp = np.ascontiguousarray(np.stack(tile_inputs, axis=0))
-        batched_sizes = np.asarray(tile_sizes, dtype=np.int64)
-        try:
-            labels_out, boxes_out, scores_out = sess.run(
-                ["labels", "boxes", "scores"],
-                {"images": batched_inp, "orig_target_sizes": batched_sizes},
-            )
-            tile_results = list(zip(y_offsets, labels_out, boxes_out, scores_out))
-        except Exception:
-            tile_results = []
-            for idx_t, y_off in enumerate(y_offsets):
-                l_o, b_o, s_o = sess.run(
-                    ["labels", "boxes", "scores"],
-                    {
-                        "images": np.ascontiguousarray(batched_inp[idx_t : idx_t + 1]),
-                        "orig_target_sizes": batched_sizes[idx_t : idx_t + 1],
-                    },
-                )
-                tile_results.append((y_off, l_o[0], b_o[0], s_o[0]))
+        cand_bubbles = []
+        cand_texts = []
+        tile_results = self._run_rtdetr_tiles(sess, img_np, tile_h, y_offsets)
 
         for y_off, labels_t, boxes_t, scores_t in tile_results:
             y_end = min(img_h, y_off + tile_h)
@@ -301,12 +839,8 @@ class DetectorMixin:
                 elif cid == 2 and score >= text_free_thresh:
                     cand_texts.append((score, cid, is_clipped, (x1, y1, x2, y2)))
 
-        # Deduplicate bubbles across overlapping tiles / queries: always prefer
-        # unclipped full bubbles over tile-boundary-clipped fragments.
         cand_bubbles.sort(key=lambda item: (not item[1], item[0]), reverse=True)
-        kept_bubble_boxes = []  # (box, is_clipped)
-        all_bubbles = []
-        bubble_box_fallback = []
+        kept_bubble_boxes = []
         for _score, b_clipped, bb in cand_bubbles:
             bb_area = max(1, (bb[2] - bb[0]) * (bb[3] - bb[1]))
             dup_b = False
@@ -322,26 +856,14 @@ class DetectorMixin:
                     if inter > 0.65 * min(bb_area, eb_area):
                         dup_b = True
                         break
-            if dup_b:
-                continue
-            kept_bubble_boxes.append((bb, b_clipped))
-            poly = self._extract_rtdetr_bubble_poly(img_np, *bb)
-            if poly is not None:
-                all_bubbles.append(poly)
-            bubble_box_fallback.append((len(all_bubbles) - 1 if poly is not None else -1, bb, poly))
+            if not dup_b:
+                kept_bubble_boxes.append((bb, b_clipped))
 
-        self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
-
-        # Deduplicate text candidates across tiles: prefer unclipped boxes over
-        # tile-edge-clipped halves while preventing giant mega-wrappers.
-        ref_area = max(1, img_w * ref_h)
         cand_texts.sort(key=lambda item: (not item[2], item[0], 1 if item[1] == 1 else 0), reverse=True)
         kept_texts = []
         for score, cid, t_clipped, tb in cand_texts:
             tx1, ty1, tx2, ty2 = tb
             tb_area = max(1, (tx2 - tx1) * (ty2 - ty1))
-            # Check if tb is a mega-wrapper covering 2+ separate unclipped regions,
-            # or a giant free-floating logo/art wrapper (>8% of ref_area) enclosing a clean smaller text box.
             covered = 0
             covered_small = 0
             for _s, _c, e_clipped, eb in cand_texts:
@@ -371,45 +893,134 @@ class DetectorMixin:
             if not dup:
                 kept_texts.append((score, cid, tb))
 
+        return kept_bubble_boxes, kept_texts
+
+    @staticmethod
+    def _mask_ink_coverage(img_np: np.ndarray, mask_pts, x1: int, y1: int, x2: int, y2: int) -> float:
+        """Return fraction of interior ink pixels in (x1, y1, x2, y2) covered by *mask_pts*."""
+        import cv2
+
+        bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+        if mask_pts is None or bw <= 4 or bh <= 4:
+            return 0.0
+        pts = np.asarray(mask_pts, dtype=np.int32).reshape(-1, 2)
+        if len(pts) < 3:
+            return 0.0
+        patch = img_np[y1:y2, x1:x2]
+        gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+        med = float(np.median(gray))
+        ink = np.abs(gray.astype(np.float32) - med) > 45.0
+        ink[:2, :] = False
+        ink[-2:, :] = False
+        ink[:, :2] = False
+        ink[:, -2:] = False
+        ink_cnt = int(ink.sum())
+        if ink_cnt < 10:
+            return 1.0
+        pm = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.fillPoly(pm, [pts - np.array([x1, y1], dtype=np.int32)], 255)
+        pm_er = cv2.erode(pm, np.ones((5, 5), np.uint8))
+        return float(np.sum((pm_er > 0) & ink)) / float(ink_cnt)
+
+    def _run_ogkalu_rtdetr_detect(self, image: Image.Image) -> List[BubbleRegion]:
+        """Ogkalu Comic Text & Bubble Detector (RT-DETR v2 ONNX: bubble / text_bubble / text_free)."""
+        logger.info("[Modular] Running Ogkalu RT-DETR v2 (Comic Text & Bubble Detector)...")
+        sess = self._get_rtdetr_session(auto_download=True)
+        if sess is None:
+            logger.warning("[Ogkalu RT-DETR] Model missing. Falling back to MIT.")
+            return self._run_mit_detect("", image)
+
+        img_rgb = image if image.mode == "RGB" else image.convert("RGB")
+        img_w, img_h = img_rgb.size
+        img_np = np.asarray(img_rgb)
+
+        thresh = self._resolve_detection_thresholds(0.25)
+        text_bubble_thresh = thresh["rtdetr_text_bubble"]
+        text_free_thresh = thresh["rtdetr_text_free"]
+        bubble_thresh = thresh["rtdetr_bubble"]
+
+        tile_h, y_offsets = self._compute_strip_tiles(img_w, img_h)
+        ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+        kept_bubble_boxes, kept_texts = self._collect_rtdetr_candidates(
+            sess, img_np, tile_h, y_offsets, img_w, img_h, bubble_thresh, text_bubble_thresh, text_free_thresh
+        )
+
+        all_bubbles = []
+        bubble_box_fallback = []
+        for bb, _b_clipped in kept_bubble_boxes:
+            poly = self._extract_rtdetr_bubble_poly(img_np, *bb)
+            if poly is not None:
+                all_bubbles.append(poly)
+            bubble_box_fallback.append((len(all_bubbles) - 1 if poly is not None else -1, bb, poly))
+
         regions: List[BubbleRegion] = []
-        for _score, cid, (x1, y1, x2, y2) in kept_texts:
+        next_fallback_id = len(all_bubbles) + 1000
+        for score, cid, (x1, y1, x2, y2) in kept_texts:
             bubble_id, this_mask_pts = self._match_bubble_for_box(x1, y1, x2, y2, all_bubbles)
+            if bubble_id != -1 and cid == 1 and this_mask_pts is not None:
+                if self._mask_ink_coverage(img_np, this_mask_pts, x1, y1, x2, y2) < 0.90:
+                    bubble_id = -1
+                    this_mask_pts = None
             if bubble_id == -1 and cid == 1:
                 cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
                 bw_t, bh_t = max(1, x2 - x1), max(1, y2 - y1)
                 best_area = float("inf")
+                best_fb = None
                 for b_idx, (poly_idx, bb, poly) in enumerate(bubble_box_fallback):
                     bw, bh = bb[2] - bb[0], bb[3] - bb[1]
-                    if poly is None and bw > 0.96 * img_w and bh > 0.92 * ref_h:
+                    if bw > 0.96 * img_w and bh > 0.92 * ref_h:
                         continue
                     if not (bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3]):
                         continue
-                    if poly is not None:
-                        if not self._mask_covers_box(poly, x1, y1, x2, y2):
-                            continue
+                    # Re-extract polygon seeded specifically around this text box for split/faint bubbles
+                    refined_poly = poly
+                    if refined_poly is None or not self._mask_covers_box(refined_poly, x1, y1, x2, y2):
+                        refined_poly = self._extract_rtdetr_bubble_poly(img_np, *bb, text_box=(x1, y1, x2, y2))
+                    if refined_poly is not None and self._mask_covers_box(refined_poly, x1, y1, x2, y2):
+                        area = max(1, bw * bh)
+                        if area < best_area:
+                            best_area = area
+                            best_fb = ("poly", b_idx, poly_idx, refined_poly)
                     else:
                         cov_w = max(0, min(x2, bb[2]) - max(x1, bb[0])) / bw_t
                         cov_h = max(0, min(y2, bb[3]) - max(y1, bb[1])) / bh_t
-                        if cov_w < 0.78 or cov_h < 0.78:
-                            continue
-                        patch_fb = img_np[y1:y2, x1:x2]
-                        if patch_fb.shape[0] >= 8 and patch_fb.shape[1] >= 8:
-                            fb_edge = np.concatenate(
-                                [
-                                    patch_fb[:2, :, :].reshape(-1, 3),
-                                    patch_fb[-2:, :, :].reshape(-1, 3),
-                                    patch_fb[:, :2, :].reshape(-1, 3),
-                                    patch_fb[:, -2:, :].reshape(-1, 3),
-                                ],
-                                axis=0,
-                            ).astype(np.float32)
-                            if float(np.max(np.std(fb_edge, axis=0))) > 16.0:
-                                continue
-                    area = max(1, bw * bh)
-                    if area < best_area:
-                        best_area = area
-                        bubble_id = poly_idx if poly_idx != -1 else b_idx
-                        this_mask_pts = poly.astype(int).tolist() if poly is not None else None
+                        if cov_w >= 0.72 and cov_h >= 0.72:
+                            area = max(1, bw * bh)
+                            if area < best_area:
+                                best_area = area
+                                best_fb = ("box", b_idx, poly_idx, None)
+
+                if best_fb is not None:
+                    kind, b_idx, poly_idx, refined_poly = best_fb
+                    if kind == "poly":
+                        if poly_idx != -1 and poly_idx < len(all_bubbles):
+                            all_bubbles[poly_idx] = refined_poly
+                            bubble_id = poly_idx
+                        else:
+                            all_bubbles.append(refined_poly)
+                            bubble_id = len(all_bubbles) - 1
+                        this_mask_pts = refined_poly.astype(int).tolist()
+                    else:
+                        local_poly = self._detect_local_bubble_poly(img_np, x1, y1, x2, y2)
+                        if local_poly is not None:
+                            all_bubbles.append(local_poly)
+                            bubble_id = len(all_bubbles) - 1
+                            this_mask_pts = local_poly.astype(int).tolist()
+                        else:
+                            bubble_id = next_fallback_id + b_idx
+                            this_mask_pts = None
+
+            if bubble_id == -1 and cid == 1:
+                local_poly = self._detect_local_bubble_poly(img_np, x1, y1, x2, y2)
+                if local_poly is not None:
+                    all_bubbles.append(local_poly)
+                    bubble_id = len(all_bubbles) - 1
+                    this_mask_pts = local_poly.astype(int).tolist()
+
+            if bubble_id == -1 and self._is_noise_or_speedline_box(
+                img_np, x1, y1, x2, y2, score, is_bubble_text=(cid == 1)
+            ):
+                continue
 
             regions.append(
                 BubbleRegion(
@@ -424,6 +1035,7 @@ class DetectorMixin:
                 )
             )
 
+        self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
         return regions
 
     @staticmethod
@@ -541,6 +1153,8 @@ class DetectorMixin:
 
         thresh = self._resolve_detection_thresholds(0.20)
         conf = thresh["stable_text"]
+        free_conf = thresh["stable_text_free"]
+        infer_conf = min(conf, free_conf)
         bubble_conf = thresh["stable_bubble"]
         use_half = str(self.device).startswith("cuda")
         try:
@@ -561,26 +1175,19 @@ class DetectorMixin:
 
         img_w, img_h = image.size
         # Tile very tall webtoon strips so small bubbles are not downscaled below recognition size
-        if img_h > img_w * 1.8:
-            tile_h = max(640, int(img_w * 1.5))
-            stride = max(400, int(tile_h * 0.75))
-            y_offsets = list(range(0, max(1, img_h - tile_h + 1), stride))
-            if y_offsets[-1] + tile_h < img_h:
-                y_offsets.append(max(0, img_h - tile_h))
-        else:
-            tile_h = img_h
-            y_offsets = [0]
+        tile_h, y_offsets = self._compute_strip_tiles(img_w, img_h)
 
         raw_text_boxes = []  # (x1, y1, x2, y2, score, text_poly_or_None)
         all_bubbles = []
         bubble_bboxes = []
+        bubble_scores = []
 
         for y_off in y_offsets:
             tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
 
             try:
                 text_res = self._ogkalu_text_model(
-                    tile, verbose=False, conf=conf, imgsz=1024, device=self.device, half=use_half
+                    tile, verbose=False, conf=infer_conf, imgsz=1024, device=self.device, half=use_half
                 )
             except Exception as e:
                 print("\n" + "!" * 60)
@@ -648,34 +1255,76 @@ class DetectorMixin:
                     logger.error(f"[Ogkalu Stable Dual] Bubble inference failed: {e}")
                     bubble_res = []
                 ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
-                if bubble_res:
-                    for r in bubble_res:
-                        if r.masks:
-                            for m in r.masks.xy:
-                                if len(m) <= 2:
-                                    continue
-                                shifted = m.copy()
-                                shifted[:, 1] += y_off
-                                bb = (
-                                    float(shifted[:, 0].min()),
-                                    float(shifted[:, 1].min()),
-                                    float(shifted[:, 0].max()),
-                                    float(shifted[:, 1].max()),
-                                )
-                                bw, bh = bb[2] - bb[0], bb[3] - bb[1]
-                                # Reject only literal full-page masks on borderless prose pages; keep large speech bubbles
-                                if bw > 0.96 * img_w and bh > 0.92 * ref_h:
-                                    continue
-                                if not any(self._box_iou(bb, eb) > 0.6 for eb in bubble_bboxes):
-                                    all_bubbles.append(shifted)
-                                    bubble_bboxes.append(bb)
+                self._append_yolo_bubble_masks(
+                    bubble_res, y_off, img_w, ref_h, all_bubbles, bubble_bboxes, bubble_scores=bubble_scores
+                )
 
-        self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
+        img_rgb = image if image.mode == "RGB" else image.convert("RGB")
+        img_np = np.asarray(img_rgb)
+
+        # Intelligent RT-DETR cross-assist (when detector.onnx exists locally):
+        # rescues faint/clipped bubble masks, missed dialogue text, and stylized SFX without speedline noise.
+        rt_bubbles = []
+        rt_texts = []
+        rt_sess = self._get_rtdetr_session(auto_download=False)
+        if rt_sess is not None:
+            try:
+                rt_free_thresh = (
+                    thresh["rtdetr_text_free"]
+                    if thresh["sfx_strictness"] < 0.70
+                    else max(0.35, thresh["rtdetr_text_free"])
+                )
+                rt_bubbles, rt_texts = self._collect_rtdetr_candidates(
+                    rt_sess,
+                    img_np,
+                    tile_h,
+                    y_offsets,
+                    img_w,
+                    img_h,
+                    thresh["rtdetr_bubble"],
+                    max(0.25, conf),
+                    rt_free_thresh,
+                )
+            except Exception as e:
+                logger.debug(f"[Ogkalu Stable Dual] RT-DETR assist skipped: {e}")
+
+        def _rescue_bubble_for_box(x1: int, y1: int, x2: int, y2: int, cur_bid: int = -1, cur_pts=None) -> tuple:
+            cur_cov = (
+                self._mask_ink_coverage(img_np, cur_pts, x1, y1, x2, y2)
+                if cur_bid != -1 and cur_pts is not None
+                else -1.0
+            )
+            cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+            for bb, _ in sorted(rt_bubbles, key=lambda it: (it[0][2] - it[0][0]) * (it[0][3] - it[0][1])):
+                if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3]:
+                    poly = self._extract_rtdetr_bubble_poly(img_np, *bb, text_box=(x1, y1, x2, y2))
+                    if poly is not None and self._mask_covers_box(poly, x1, y1, x2, y2):
+                        new_cov = self._mask_ink_coverage(img_np, poly, x1, y1, x2, y2)
+                        if new_cov > cur_cov + 0.03:
+                            all_bubbles.append(poly)
+                            bubble_scores.append(0.80)
+                            return len(all_bubbles) - 1, poly.astype(int).tolist()
+            if cur_bid == -1:
+                local_poly = self._detect_local_bubble_poly(img_np, x1, y1, x2, y2)
+                if local_poly is not None:
+                    all_bubbles.append(local_poly)
+                    bubble_scores.append(0.75)
+                    return len(all_bubbles) - 1, local_poly.astype(int).tolist()
+            return cur_bid, cur_pts
 
         regions = []
         matched_bubble_ids = set()
-        for x1, y1, x2, y2, _score, t_poly in raw_text_boxes:
+        for x1, y1, x2, y2, score, t_poly in raw_text_boxes:
             bubble_id, this_mask_pts = self._match_bubble_for_box(x1, y1, x2, y2, all_bubbles)
+            if bubble_id == -1 and self._is_noise_or_speedline_box(img_np, x1, y1, x2, y2, score):
+                continue
+            if bubble_id == -1 or (
+                this_mask_pts is not None and self._mask_ink_coverage(img_np, this_mask_pts, x1, y1, x2, y2) < 0.90
+            ):
+                bubble_id, this_mask_pts = _rescue_bubble_for_box(x1, y1, x2, y2, bubble_id, this_mask_pts)
+            min_req = conf if bubble_id != -1 else free_conf
+            if score < min_req:
+                continue
             if bubble_id != -1:
                 matched_bubble_ids.add(bubble_id)
 
@@ -689,14 +1338,62 @@ class DetectorMixin:
                     bubble_id=bubble_id,
                     mask_pts=this_mask_pts,
                     text_mask_pts=t_poly,
+                    is_bubble_text=(bubble_id != -1),
                 )
             )
+
+        # Merge in non-overlapping RT-DETR missed bubble text & real SFX
+        for r_score, r_cid, (rx1, ry1, rx2, ry2) in rt_texts:
+            r_area = max(1, (rx2 - rx1) * (ry2 - ry1))
+            overlaps_existing = False
+            for reg in regions:
+                ex1, ey1, ex2, ey2 = reg.bbox
+                if self._box_iou((rx1, ry1, rx2, ry2), (ex1, ey1, ex2, ey2)) > 0.30:
+                    overlaps_existing = True
+                    break
+                inter = max(0, min(rx2, ex2) - max(rx1, ex1)) * max(0, min(ry2, ey2) - max(ry1, ey1))
+                if inter > 0.40 * min(r_area, max(1, reg.w * reg.h)):
+                    overlaps_existing = True
+                    break
+            if overlaps_existing:
+                continue
+
+            bubble_id, this_mask_pts = self._match_bubble_for_box(rx1, ry1, rx2, ry2, all_bubbles)
+            if bubble_id == -1 and self._is_noise_or_speedline_box(
+                img_np, rx1, ry1, rx2, ry2, r_score, is_bubble_text=(r_cid == 1)
+            ):
+                continue
+            if bubble_id == -1 or (
+                this_mask_pts is not None and self._mask_ink_coverage(img_np, this_mask_pts, rx1, ry1, rx2, ry2) < 0.90
+            ):
+                bubble_id, this_mask_pts = _rescue_bubble_for_box(rx1, ry1, rx2, ry2, bubble_id, this_mask_pts)
+            if bubble_id != -1:
+                matched_bubble_ids.add(bubble_id)
+            regions.append(
+                BubbleRegion(
+                    x=rx1,
+                    y=ry1,
+                    w=rx2 - rx1,
+                    h=ry2 - ry1,
+                    source_text="",
+                    bubble_id=bubble_id,
+                    mask_pts=this_mask_pts,
+                    text_mask_pts=None,
+                    is_bubble_text=(r_cid == 1 and bubble_id != -1),
+                )
+            )
+
+        self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
 
         # Fallback for speech bubbles detected by bubble_model whose text was missed by text_model
         unmatched_indices = [j for j in range(len(all_bubbles)) if j not in matched_bubble_ids]
         if unmatched_indices:
-            gray_img = np.array(image.convert("L"))
+            gray_img = np.array(img_rgb.convert("L"))
+            min_fb_conf = max(0.32, bubble_conf + 0.12)
             for j in unmatched_indices:
+                b_sc = bubble_scores[j] if j < len(bubble_scores) else 0.5
+                if b_sc < min_fb_conf:
+                    continue
                 mask_pts = all_bubbles[j]
                 pts = mask_pts.astype(int)
                 bx1 = max(0, int(pts[:, 0].min()))
@@ -704,7 +1401,7 @@ class DetectorMixin:
                 bx2 = min(img_w, int(pts[:, 0].max()))
                 by2 = min(img_h, int(pts[:, 1].max()))
                 bw, bh = bx2 - bx1, by2 - by1
-                if bw < 16 or bh < 16:
+                if bw < 30 or bh < 30 or (bw * bh) < 1400:
                     continue
                 if any(
                     cv2.pointPolygonTest(
@@ -724,14 +1421,18 @@ class DetectorMixin:
                 pad_y = max(2, min(8, int(bh * 0.05)))
                 ix1, iy1 = min(bx2 - 4, bx1 + pad_x), min(by2 - 4, by1 + pad_y)
                 ix2, iy2 = max(ix1 + 4, bx2 - pad_x), max(iy1 + 4, by2 - pad_y)
-                # Erode polygon away from dark bubble/tail border so empty pointed tails don't trigger fallback OCR
+                # Erode polygon away from dark bubble/tail border so empty pointed tails or smooth shading don't trigger fallback OCR
                 roi_poly = pts - np.array([bx1, by1], dtype=np.int32)
                 pmask = np.zeros((bh, bw), dtype=np.uint8)
                 cv2.fillPoly(pmask, [roi_poly], 255)
                 er_px = max(3, min(8, int(min(bw, bh) * 0.16)))
                 er_mask = cv2.erode(pmask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (er_px * 2 + 1, er_px * 2 + 1)))
                 interior_px = gray_img[by1:by2, bx1:bx2][er_mask > 0]
-                if len(interior_px) < 16 or float(np.std(interior_px)) < 8.0:
+                if len(interior_px) < 16 or float(np.std(interior_px)) < 10.0:
+                    continue
+                int_med = float(np.median(interior_px))
+                ink_cnt = int(np.sum(np.abs(interior_px.astype(np.float32) - int_med) > 45.0))
+                if ink_cnt < 18:
                     continue
                 fb = BubbleRegion(
                     x=ix1,
@@ -818,10 +1519,15 @@ class DetectorMixin:
         rec = getattr(self, "_koharu_layout_rec", {})
         thresh = self._resolve_detection_thresholds(0.25)
         user_conf = thresh["user_conf"]
+        strictness = thresh["sfx_strictness"]
         rec_text = float(rec.get("text", 0.25))
+        rec_sfx = float(rec.get("onomatopoeia", 0.30))
         rec_bubble = float(rec.get("bubble", 0.50))
         text_thresh = min(user_conf, rec_text) if "detection_confidence" in self.cfg else rec_text
-        sfx_thresh = max(text_thresh, float(rec.get("onomatopoeia", 0.30)))
+        if strictness <= 0.35:
+            sfx_thresh = max(0.08, min(text_thresh, rec_sfx * (0.35 + 1.85 * strictness)))
+        else:
+            sfx_thresh = max(text_thresh, rec_sfx + (strictness - 0.55) * 0.45)
         bubble_thresh = min(rec_bubble, max(0.20, user_conf + 0.15)) if user_conf < 0.35 else rec_bubble
         min_thresh = min(text_thresh, sfx_thresh, bubble_thresh)
 
@@ -837,15 +1543,7 @@ class DetectorMixin:
         num_select = int(getattr(rf.model.args, "num_select", 160))
 
         # Tile very tall webtoon strips so width isn't downscaled below readable detail
-        if img_h > img_w * 1.8:
-            tile_h = max(640, int(img_w * 1.5))
-            stride = max(400, int(tile_h * 0.75))
-            y_offsets = list(range(0, max(1, img_h - tile_h + 1), stride))
-            if y_offsets[-1] + tile_h < img_h:
-                y_offsets.append(max(0, img_h - tile_h))
-        else:
-            tile_h = img_h
-            y_offsets = [0]
+        tile_h, y_offsets = self._compute_strip_tiles(img_w, img_h)
 
         def _mask2d_to_poly(mask_2d, box, tile_w, tile_hh, y_off):
             if mask_2d is None:
@@ -975,7 +1673,16 @@ class DetectorMixin:
 
         kept = list(text_candidates)
         for sbox, sscore, scid, spoly in sfx_candidates:
-            if not any(_iou(sbox, tbox) > 0.6 for tbox, _, _, _ in kept):
+            overlapped = False
+            for idx_k, (tbox, tscore, tcid, tpoly) in enumerate(kept):
+                if _iou(sbox, tbox) > 0.6:
+                    overlapped = True
+                    # If Koharu is much more confident this is onomatopoeia than plain text,
+                    # preserve the SFX class tag so sfx_strictness can honor it.
+                    if tcid == 0 and sscore > tscore + 0.10:
+                        kept[idx_k] = (tbox, sscore, 1, tpoly or spoly)
+                    break
+            if not overlapped:
                 kept.append((sbox, sscore, scid, spoly))
 
         regions = []
@@ -1009,7 +1716,7 @@ class DetectorMixin:
                         bubble_id = j
                         this_mask_pts = bpts
 
-            if cid == 1 and bubble_id == -1:
+            if cid == 1 and bubble_id == -1 and strictness >= 0.70:
                 continue
 
             regions.append(
@@ -1022,12 +1729,16 @@ class DetectorMixin:
                     bubble_id=bubble_id,
                     mask_pts=this_mask_pts,
                     text_mask_pts=t_poly,
+                    is_bubble_text=(bubble_id != -1),
+                    is_sfx=(cid == 1 and bubble_id == -1),
                 )
             )
 
         return regions
 
-    def _run_mit_detect(self, image_path: str, image: Image.Image, force_det=None) -> List[BubbleRegion]:
+    def _run_mit_detect(
+        self, image_path: str, image: Image.Image, force_det=None, skip_merge: bool = False
+    ) -> List[BubbleRegion]:
         """Use manga-image-translator's detection + OCR pipeline."""
         try:
             import asyncio
@@ -1051,12 +1762,15 @@ class DetectorMixin:
             translator_obj = MangaTranslator(params)
 
             cfg = Config()
+            thresh = self._resolve_detection_thresholds(0.25)
             det_key = force_det if force_det else self._mit_cfg.get("detector", "default")
             ocr_key = self._mit_cfg.get("ocr", "48px")
             try:
                 cfg.detector.detector = MITDetector(det_key)
             except (ValueError, KeyError):
                 cfg.detector.detector = MITDetector.default
+            cfg.detector.text_threshold = thresh["ctd_text_thresh"]
+            cfg.detector.box_threshold = thresh["ctd_box_thresh"]
             try:
                 cfg.ocr.ocr = MITOcr(ocr_key)
             except (ValueError, KeyError):
@@ -1091,8 +1805,9 @@ class DetectorMixin:
                     )
                 )
 
-            regions = self._merge_nearby_regions(regions)
-            logger.debug("Detected %d text regions via MIT (after merging).", len(regions))
+            if not skip_merge:
+                regions = self._merge_nearby_regions(regions, image=image)
+            logger.debug("Detected %d text regions via MIT (skip_merge=%s).", len(regions), skip_merge)
             return regions
 
         except ImportError:
@@ -1539,6 +2254,7 @@ class DetectorMixin:
                     bubble_id=region.bubble_id,
                     mask_pts=region.mask_pts,
                     is_bubble_text=region.is_bubble_text,
+                    is_sfx=getattr(region, "is_sfx", False),
                 )
                 sub_reg._no_v_merge = True
                 if getattr(region, "_gap_fill_text", ""):
@@ -1643,6 +2359,7 @@ class DetectorMixin:
                     bubble_id=region.bubble_id,
                     mask_pts=region.mask_pts,
                     is_bubble_text=region.is_bubble_text,
+                    is_sfx=getattr(region, "is_sfx", False),
                 )
                 if getattr(region, "_gap_fill_text", ""):
                     sub_reg._gap_fill_text = ""
@@ -1656,7 +2373,7 @@ class DetectorMixin:
             return regions
 
         det_key = str(self.cfg.get("detection_engine", "default")).lower()
-        is_block_detector = det_key in ("ogkalu_stable_dual", "koharu_layout", "ogkalu_rtdetr", "default")
+        is_block_detector = det_key in ("ogkalu_stable_dual", "koharu_layout", "ogkalu_rtdetr", "ogkalu_combine", "default")
 
         src_lang = (self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or "").lower()
         is_cjk = any(k in src_lang for k in ("jp", "japan", "ko", "kor", "zh", "ch")) or src_lang == ""
@@ -1967,6 +2684,7 @@ class DetectorMixin:
                     mask_pts=first_mask,
                     text_mask_pts=first_tmask,
                     is_bubble_text=(merged_bid != -1 and any(r.is_bubble_text for r in comp)),
+                    is_sfx=(merged_bid == -1 and all(getattr(r, "is_sfx", False) for r in comp)),
                 )
                 if combined_gap_fill:
                     mreg._gap_fill_text = combined_gap_fill
@@ -2036,9 +2754,10 @@ class DetectorMixin:
         min_side = 10 if strictness <= 0.25 else (14 if strictness <= 0.70 else 18)
         min_area = 250 if strictness <= 0.25 else (450 if strictness <= 0.70 else 750)
         min_conf_short = 0.30 + (0.35 * strictness)
-        short_len_cutoff = 1 if strictness <= 0.20 else (2 if strictness <= 0.35 else (4 if strictness <= 0.70 else 6))
+        short_len_cutoff = 1 if strictness <= 0.25 else (2 if strictness <= 0.45 else (4 if strictness <= 0.70 else 6))
         max_area_ratio = max(0.015, 0.095 - (0.075 * strictness))
         max_sfx_len = 10 if strictness <= 0.50 else (14 if strictness <= 0.75 else 18)
+        ignore_dots = bool(self.cfg.get("ignore_floating_dots", True))
 
         filtered = []
         dropped = 0
@@ -2052,7 +2771,7 @@ class DetectorMixin:
                 continue
 
             is_pure_dots = bool(re.fullmatch(r"[\.\…\·\•]+", compact_txt))
-            if is_pure_dots and (r.mask_pts is None or min(r.w, r.h) < 20):
+            if ignore_dots and is_pure_dots and (r.mask_pts is None or min(r.w, r.h) < 20):
                 print(f"[SFX Filter] Dropping unmasked/sliver dot hallucination: '{raw_txt}' (bid={r.bubble_id}), bbox=({r.x},{r.y},{r.w}x{r.h})")
                 dropped += 1
                 continue
@@ -2073,6 +2792,14 @@ class DetectorMixin:
 
             if r.bubble_id != -1:
                 filtered.append(r)
+                continue
+
+            if getattr(r, "is_sfx", False) and strictness >= 0.70:
+                print(
+                    f"[SFX Filter] Dropping detector-tagged floating SFX: '{raw_txt}' "
+                    f"(strictness={strictness:.2f}), bbox=({r.x},{r.y},{r.w}x{r.h})"
+                )
+                dropped += 1
                 continue
 
             eff_txt = re.sub(r"(.{1,4})\1{2,}", r"\1", compact_txt)

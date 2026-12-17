@@ -1097,8 +1097,16 @@ def run_paddle_gap_filling(
         user_conf = max(0.05, min(0.90, float((cfg or {}).get("detection_confidence", 0.25))))
     except (TypeError, ValueError):
         user_conf = 0.25
+    try:
+        sfx_strictness = max(0.0, min(0.95, float((cfg or {}).get("sfx_strictness", 0.55))))
+    except (TypeError, ValueError):
+        sfx_strictness = 0.55
     clean_min_score = max(0.22, min(0.50, 0.22 + 0.50 * user_conf))
     busy_min_score = max(0.38, min(0.70, 0.38 + 0.55 * user_conf))
+    if sfx_strictness <= 0.30:
+        sfx_boost = 0.08 * (1.0 - sfx_strictness / 0.30)
+        clean_min_score = max(0.18, clean_min_score - sfx_boost * 0.5)
+        busy_min_score = max(0.26, busy_min_score - sfx_boost)
 
     new_regions = []
     for line in result[0]:

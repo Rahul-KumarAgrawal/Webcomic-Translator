@@ -1885,6 +1885,14 @@ def settings_save():
         cfg["sfx_strictness"] = max(0.0, min(0.95, float(request.form.get("sfx_strictness", 0.55))))
     except (TypeError, ValueError):
         cfg["sfx_strictness"] = 0.55
+    try:
+        cfg["solid_bg_threshold"] = max(16, min(100, int(float(request.form.get("solid_bg_threshold", 22)))))
+    except (TypeError, ValueError):
+        cfg["solid_bg_threshold"] = 22
+    try:
+        cfg["mask_shrink_px"] = max(0, min(10, int(float(request.form.get("mask_shrink_px", 0)))))
+    except (TypeError, ValueError):
+        cfg["mask_shrink_px"] = 0
     cfg["enable_gap_filling"] = request.form.get("enable_gap_filling") == "on"
     cfg["enable_nuisance_filter"] = request.form.get("enable_nuisance_filter") == "on"
     

@@ -59,6 +59,13 @@ def is_garbage_ocr_text(text: str, conf: float = 1.0) -> bool:
     if conf < 0.45 and not any("\u3040" <= c <= "\u9fff" or "\uac00" <= c <= "\ud7af" for c in compact):
         return True
 
+    # Looping ASCII speedline hallucinations (e.g. "ZIPZIPZIPZIPZIIPZI") while keeping real laughs
+    if len(compact) >= 10 and compact.isascii() and compact.isalpha():
+        up = compact.upper()
+        if not re.fullmatch(r"(HA)+H?|(HE)+H?|(HI)+H?|(HO)+H?|(JA)+J?|(AH)+|(OH)+", up):
+            if re.search(r"([A-Z]{2,4})\1{2,}", up):
+                return True
+
     return False
 
 

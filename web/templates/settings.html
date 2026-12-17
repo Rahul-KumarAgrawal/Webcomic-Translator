@@ -293,6 +293,44 @@
                         </div>
 
                         <div class="form-group">
+                            <div class="flex-between" style="margin-bottom:6px; flex-wrap:wrap; gap:6px;">
+                                <label for="solid_bg_threshold" style="margin:0;">Bubble Fill Color Tolerance (16–100)</label>
+                                <span id="solid-thresh-badge" class="badge badge-done">Balanced</span>
+                            </div>
+                            <div class="flex-gap-8">
+                                <input type="range" id="solid_bg_threshold_slider" min="16" max="100" step="2"
+                                    value="{{ cfg.get('solid_bg_threshold', 22) }}"
+                                    style="flex:1; min-width:0; accent-color:var(--accent-amber);">
+                                <input type="number" id="solid_bg_threshold" name="solid_bg_threshold"
+                                    value="{{ cfg.get('solid_bg_threshold', 22) }}" step="2" min="16" max="100"
+                                    style="width:76px; flex-shrink:0; text-align:center;">
+                            </div>
+                            <div class="flex-between text-xs text-muted mt-4" style="gap:8px; flex-wrap:wrap;">
+                                <span>⬅ <strong>Low (16–28):</strong> Stops at thin outlines (blocks artwork bleed)</span>
+                                <span><strong>High (55–100):</strong> Cleans off-white scan residue ➡</span>
+                            </div>
+                        </div>
+
+                        <div class="form-group">
+                            <div class="flex-between" style="margin-bottom:6px; flex-wrap:wrap; gap:6px;">
+                                <label for="mask_shrink_px" style="margin:0;">Mask Outline Shrink / Margin (0 = Auto, 1–10 px)</label>
+                                <span id="mask-shrink-badge" class="badge badge-done">Auto</span>
+                            </div>
+                            <div class="flex-gap-8">
+                                <input type="range" id="mask_shrink_px_slider" min="0" max="10" step="1"
+                                    value="{{ cfg.get('mask_shrink_px', 0) }}"
+                                    style="flex:1; min-width:0; accent-color:var(--accent-amber);">
+                                <input type="number" id="mask_shrink_px" name="mask_shrink_px"
+                                    value="{{ cfg.get('mask_shrink_px', 0) }}" step="1" min="0" max="10"
+                                    style="width:76px; flex-shrink:0; text-align:center;">
+                            </div>
+                            <div class="flex-between text-xs text-muted mt-4" style="gap:8px; flex-wrap:wrap;">
+                                <span>⬅ <strong>0 / Low (1–2):</strong> Reaches closer to bubble edges</span>
+                                <span><strong>High (5–10):</strong> Extra safety margin from black outlines ➡</span>
+                            </div>
+                        </div>
+
+                        <div class="form-group">
                             <div class="toggle-row">
                                 <label class="toggle-switch" style="width:40px;height:22px">
                                     <input type="checkbox" id="enable_gap_filling" name="enable_gap_filling" {% if

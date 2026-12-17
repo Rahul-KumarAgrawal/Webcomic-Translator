@@ -154,8 +154,15 @@ class ComicTextDetector(OfflineDetector):
             lines_map = lines_map[..., :lines_map.shape[2]-dh, :lines_map.shape[3]-dw]
 
         mask = postprocess_mask(mask)
+        if text_threshold is not None and text_threshold > 0:
+            self.seg_rep.thresh = max(0.12, min(0.60, float(text_threshold)))
+        box_thresh = (
+            max(0.20, min(0.95, float(box_threshold)))
+            if (box_threshold is not None and box_threshold > 0)
+            else 0.6
+        )
+        self.seg_rep.box_thresh = box_thresh
         lines, scores = self.seg_rep(None, lines_map, height=im_h, width=im_w)
-        box_thresh = 0.6
         idx = np.where(scores[0] > box_thresh)
         lines, scores = lines[0][idx], scores[0][idx]
 

@@ -1821,6 +1821,16 @@ async function initSettingsLoader() {
       const slider = document.getElementById("sfx_strictness_slider");
       if (slider) slider.value = cfg.sfx_strictness;
     }
+    if (cfg.solid_bg_threshold !== undefined) {
+      setInput("solid_bg_threshold", cfg.solid_bg_threshold);
+      const slider = document.getElementById("solid_bg_threshold_slider");
+      if (slider) slider.value = cfg.solid_bg_threshold;
+    }
+    if (cfg.mask_shrink_px !== undefined) {
+      setInput("mask_shrink_px", cfg.mask_shrink_px);
+      const slider = document.getElementById("mask_shrink_px_slider");
+      if (slider) slider.value = cfg.mask_shrink_px;
+    }
     setInput("enable_gap_filling", cfg.enable_gap_filling);
     setInput("enable_nuisance_filter", cfg.enable_nuisance_filter);
     if (typeof window._refreshDetectionBadges === "function") {
@@ -2079,9 +2089,15 @@ function initAdvancedDetectionControls() {
   const sfxSlider = document.getElementById("sfx_strictness_slider");
   const sfxInput = document.getElementById("sfx_strictness");
   const sfxBadge = document.getElementById("sfx-strict-badge");
+  const solidThreshSlider = document.getElementById("solid_bg_threshold_slider");
+  const solidThreshInput = document.getElementById("solid_bg_threshold");
+  const solidThreshBadge = document.getElementById("solid-thresh-badge");
+  const maskShrinkSlider = document.getElementById("mask_shrink_px_slider");
+  const maskShrinkInput = document.getElementById("mask_shrink_px");
+  const maskShrinkBadge = document.getElementById("mask-shrink-badge");
   const gapToggle = document.getElementById("enable_gap_filling");
   const nuisanceToggle = document.getElementById("enable_nuisance_filter");
-  if (!confInput && !sfxInput) return;
+  if (!confInput && !sfxInput && !solidThreshInput && !maskShrinkInput) return;
 
   function refreshBadges() {
     if (confInput && confBadge) {
@@ -2110,6 +2126,32 @@ function initAdvancedDetectionControls() {
         sfxBadge.className = "badge badge-error";
       }
     }
+    if (solidThreshInput && solidThreshBadge) {
+      const t = parseInt(solidThreshInput.value, 10);
+      if (t <= 28) {
+        solidThreshBadge.textContent = `${t} · Balanced (Safe)`;
+        solidThreshBadge.className = "badge badge-done";
+      } else if (t <= 55) {
+        solidThreshBadge.textContent = `${t} · Moderate`;
+        solidThreshBadge.className = "badge badge-processing";
+      } else {
+        solidThreshBadge.textContent = `${t} · Clean Residue`;
+        solidThreshBadge.className = "badge badge-queued";
+      }
+    }
+    if (maskShrinkInput && maskShrinkBadge) {
+      const m = parseInt(maskShrinkInput.value, 10);
+      if (!m || m <= 0) {
+        maskShrinkBadge.textContent = "Auto (3–6px)";
+        maskShrinkBadge.className = "badge badge-done";
+      } else if (m <= 2) {
+        maskShrinkBadge.textContent = `${m}px · Tight Edge`;
+        maskShrinkBadge.className = "badge badge-queued";
+      } else {
+        maskShrinkBadge.textContent = `${m}px · Safe Margin`;
+        maskShrinkBadge.className = "badge badge-processing";
+      }
+    }
   }
 
   window._refreshDetectionBadges = refreshBadges;
@@ -2121,6 +2163,14 @@ function initAdvancedDetectionControls() {
   if (sfxSlider && sfxInput) {
     sfxSlider.addEventListener("input", () => { sfxInput.value = sfxSlider.value; refreshBadges(); });
     sfxInput.addEventListener("input", () => { sfxSlider.value = sfxInput.value; refreshBadges(); });
+  }
+  if (solidThreshSlider && solidThreshInput) {
+    solidThreshSlider.addEventListener("input", () => { solidThreshInput.value = solidThreshSlider.value; refreshBadges(); });
+    solidThreshInput.addEventListener("input", () => { solidThreshSlider.value = solidThreshInput.value; refreshBadges(); });
+  }
+  if (maskShrinkSlider && maskShrinkInput) {
+    maskShrinkSlider.addEventListener("input", () => { maskShrinkInput.value = maskShrinkSlider.value; refreshBadges(); });
+    maskShrinkInput.addEventListener("input", () => { maskShrinkSlider.value = maskShrinkInput.value; refreshBadges(); });
   }
 
   document.querySelectorAll(".det-preset-btn").forEach(btn => {
