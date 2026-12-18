@@ -768,6 +768,17 @@ def _dedup_global_regions(page_data_list: list, chunks_info: list) -> list:
                 continue
             p_area = max(1, (prev["gx2"] - prev["gx1"]) * (prev["gy2"] - prev["gy1"]))
             union = c_area + p_area - inter
+            min_w = max(1, min(cand["gx2"] - cand["gx1"], prev["gx2"] - prev["gx1"]))
+            min_h = max(1, min(cand["gy2"] - cand["gy1"], prev["gy2"] - prev["gy1"]))
+            is_seam_clipped_dup = (
+                cand["was_clipped"]
+                and not prev["was_clipped"]
+                and (iy2 - iy1) >= 0.55 * min_h
+                and (ix2 - ix1) >= 0.45 * min_w
+            )
+            if is_seam_clipped_dup:
+                is_dup = True
+                break
             if (inter / max(1, union)) > 0.35 or inter > 0.55 * min(c_area, p_area):
                 prev["gx1"] = min(prev["gx1"], cand["gx1"])
                 prev["gx2"] = max(prev["gx2"], cand["gx2"])
@@ -1155,15 +1166,17 @@ def _is_duplicate_bubble(
         if abs(global_y - prev_global_y) > proximity_px:
             continue
 
-        # Text similarity check
+        # Text similarity check (case-insensitive so 'Studio' matches '黑鸟社 studio')
+        bt_low = bubble_text.lower()
+        pt_low = prev_text.lower()
         if has_editdist:
-            max_len = max(len(bubble_text), len(prev_text), 1)
-            dist = editdistance.eval(bubble_text, prev_text)
+            max_len = max(len(bt_low), len(pt_low), 1)
+            dist = editdistance.eval(bt_low, pt_low)
             similarity = 1.0 - (dist / max_len)
         else:
             # Fallback: exact match or substring
-            similarity = 1.0 if bubble_text == prev_text else (
-                0.8 if (bubble_text in prev_text or prev_text in bubble_text) else 0.0
+            similarity = 1.0 if bt_low == pt_low else (
+                0.8 if (bt_low in pt_low or pt_low in bt_low) else 0.0
             )
 
         if similarity >= (1.0 - text_threshold):

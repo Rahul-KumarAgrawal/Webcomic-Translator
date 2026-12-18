@@ -1453,22 +1453,48 @@ class DetectorMixin:
                 )
             )
 
-        # Merge in non-overlapping RT-DETR missed bubble text & real SFX
+        # Merge in non-overlapping RT-DETR missed bubble text & real SFX,
+        # and expand clipped YOLO text boxes when an RT-DETR box cleanly encloses them.
         for r_score, r_cid, (rx1, ry1, rx2, ry2) in rt_texts:
             if self._is_blank_region_np(img_np, rx1, ry1, rx2, ry2):
                 continue
             r_area = max(1, (rx2 - rx1) * (ry2 - ry1))
-            overlaps_existing = False
+            overlapping_regs = []
             for reg in regions:
                 ex1, ey1, ex2, ey2 = reg.bbox
-                if self._box_iou((rx1, ry1, rx2, ry2), (ex1, ey1, ex2, ey2)) > 0.30:
-                    overlaps_existing = True
-                    break
                 inter = max(0, min(rx2, ex2) - max(rx1, ex1)) * max(0, min(ry2, ey2) - max(ry1, ey1))
-                if inter > 0.40 * min(r_area, max(1, reg.w * reg.h)):
-                    overlaps_existing = True
-                    break
-            if overlaps_existing:
+                if self._box_iou((rx1, ry1, rx2, ry2), (ex1, ey1, ex2, ey2)) > 0.18 or inter > 0.35 * min(
+                    r_area, max(1, reg.w * reg.h)
+                ):
+                    overlapping_regs.append((reg, inter))
+            if overlapping_regs:
+                if len(overlapping_regs) == 1:
+                    reg, inter = overlapping_regs[0]
+                    ex1, ey1, ex2, ey2 = reg.bbox
+                    reg_area = max(1, reg.w * reg.h)
+                    expands_horiz = rx1 < ex1 - 15 or rx2 > ex2 + 15
+                    ov_y = max(0, min(ey2, ry2) - max(ey1, ry1))
+                    ux1 = min(ex1, rx1)
+                    uy1 = min(ey1, ry1)
+                    ux2 = max(ex2, rx2)
+                    uy2 = max(ey2, ry2)
+                    bounded_vert = (uy2 - uy1) <= max(int(reg.h * 1.35), reg.h + 36) and ov_y >= 0.65 * max(
+                        1, ry2 - ry1
+                    )
+                    if inter >= 0.72 * reg_area and expands_horiz and bounded_vert:
+                        fits_cleanly = True
+                        if reg.bubble_id != -1 and reg.mask_pts is not None:
+                            if not self._mask_covers_box(reg.mask_pts, ux1, uy1, ux2, uy2, min_span=0.55):
+                                nb_id, nb_pts = _rescue_bubble_for_box(ux1, uy1, ux2, uy2, reg.bubble_id, reg.mask_pts)
+                                if nb_pts is not None and self._mask_covers_box(nb_pts, ux1, uy1, ux2, uy2, min_span=0.55):
+                                    reg.bubble_id = nb_id
+                                    reg.mask_pts = nb_pts
+                                else:
+                                    fits_cleanly = False
+                        elif (ux2 - ux1) > reg.w * 2.2 or (uy2 - uy1) > reg.h * 2.2:
+                            fits_cleanly = False
+                        if fits_cleanly:
+                            reg.x, reg.y, reg.w, reg.h = ux1, uy1, ux2 - ux1, uy2 - uy1
                 continue
 
             bubble_id, this_mask_pts = self._match_bubble_for_box(rx1, ry1, rx2, ry2, all_bubbles)
@@ -1694,17 +1720,17 @@ class DetectorMixin:
             area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
             return inter / (area_a + area_b - inter)
 
-        bubbles = []
-        bubble_bboxes = []
-        text_candidates = []
-        sfx_candidates = []
+        raw_bubbles = []
+        raw_texts = []
+        raw_sfx = []
         ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
         norm_dtype = torch.float16 if is_cuda else torch.float32
         mean_t = getattr(self, "_koharu_mean", None)
         std_t = getattr(self, "_koharu_std", None)
 
         for y_off in y_offsets:
-            tile = img_rgb if (y_off == 0 and tile_h == img_h) else img_rgb.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
+            y_end = min(img_h, y_off + tile_h)
+            tile = img_rgb if (y_off == 0 and tile_h == img_h) else img_rgb.crop((0, y_off, img_w, y_end))
             tw_orig, th_orig = tile.size
             scale = max_side_cap / float(max(tw_orig, th_orig))
             th = min(max_side_cap, max(block_size, ((int(round(th_orig * scale)) + block_size - 1) // block_size) * block_size))
@@ -1751,36 +1777,55 @@ class DetectorMixin:
                 box = xyxy[i].copy()
                 box[1] += y_off
                 box[3] += y_off
+                bw, bh = float(box[2] - box[0]), float(box[3] - box[1])
+                is_clipped = (y_off > 0 and box[1] <= y_off + 6) or (y_end < img_h and box[3] >= y_end - 6)
+                if is_clipped and (bw < 20 or bh < 20):
+                    continue
                 mask_2d = masks[i] if masks is not None else None
 
                 if cid == 2 and score >= bubble_thresh:
-                    bw, bh = float(box[2] - box[0]), float(box[3] - box[1])
                     if bw > 0.96 * img_w and bh > 0.92 * ref_h:
                         continue
-                    if not any(self._box_iou(box, eb) > 0.6 for eb in bubble_bboxes):
-                        bpts = _mask2d_to_poly(mask_2d, box, tw_orig, th_orig, y_off)
-                        bubbles.append((mask_2d, bpts, box, tw_orig, th_orig, y_off))
-                        bubble_bboxes.append(box)
-                elif cid == 0 and score >= text_thresh:
+                    bpts = _mask2d_to_poly(mask_2d, box, tw_orig, th_orig, y_off)
+                    raw_bubbles.append((score, is_clipped, mask_2d, bpts, box, tw_orig, th_orig, y_off))
+                elif cid in (0, 1) and score >= (text_thresh if cid == 0 else sfx_thresh):
                     t_poly = _mask2d_to_poly(mask_2d, box, tw_orig, th_orig, y_off)
                     if t_poly is not None:
                         arr_p = np.asarray(t_poly)
-                        bw_box = max(1.0, float(box[2] - box[0]))
-                        bh_box = max(1.0, float(box[3] - box[1]))
+                        bw_box = max(1.0, bw)
+                        bh_box = max(1.0, bh)
                         if float(arr_p[:, 0].max() - arr_p[:, 0].min()) < 0.65 * bw_box or float(arr_p[:, 1].max() - arr_p[:, 1].min()) < 0.75 * bh_box:
                             t_poly = None
-                    if not any(_iou(box, tb) > 0.6 for tb, _, _, _ in text_candidates):
-                        text_candidates.append((box, score, 0, t_poly))
-                elif cid == 1 and score >= sfx_thresh:
-                    t_poly = _mask2d_to_poly(mask_2d, box, tw_orig, th_orig, y_off)
-                    if t_poly is not None:
-                        arr_p = np.asarray(t_poly)
-                        bw_box = max(1.0, float(box[2] - box[0]))
-                        bh_box = max(1.0, float(box[3] - box[1]))
-                        if float(arr_p[:, 0].max() - arr_p[:, 0].min()) < 0.65 * bw_box or float(arr_p[:, 1].max() - arr_p[:, 1].min()) < 0.75 * bh_box:
-                            t_poly = None
-                    if not any(_iou(box, sb) > 0.6 for sb, _, _, _ in sfx_candidates):
-                        sfx_candidates.append((box, score, 1, t_poly))
+                    target_list = raw_texts if cid == 0 else raw_sfx
+                    target_list.append((score, is_clipped, box, cid, t_poly))
+
+        # Deduplicate across overlapping tiles, prioritizing unclipped detections first
+        bubbles = []
+        bubble_bboxes = []
+        raw_bubbles.sort(key=lambda it: (not it[1], it[0]), reverse=True)
+        for _sc, _cl, mask_2d, bpts, box, tw_o, th_o, y_o in raw_bubbles:
+            if not any(_iou(box, eb) > 0.6 for eb in bubble_bboxes):
+                bubbles.append((mask_2d, bpts, box, tw_o, th_o, y_o))
+                bubble_bboxes.append(box)
+
+        def _dedup_koharu_cands(cands):
+            cands.sort(key=lambda it: (not it[1], it[0]), reverse=True)
+            out_list = []
+            for score, is_cl, box, cid, t_poly in cands:
+                b_area = max(1.0, float((box[2] - box[0]) * (box[3] - box[1])))
+                is_dup = False
+                for ebox, _es, _ec, _ep, e_cl in out_list:
+                    inter = max(0.0, min(box[2], ebox[2]) - max(box[0], ebox[0])) * max(0.0, min(box[3], ebox[3]) - max(box[1], ebox[1]))
+                    e_area = max(1.0, float((ebox[2] - ebox[0]) * (ebox[3] - ebox[1])))
+                    if _iou(box, ebox) > 0.6 or ((is_cl or e_cl) and inter > 0.65 * min(b_area, e_area)):
+                        is_dup = True
+                        break
+                if not is_dup:
+                    out_list.append((box, score, cid, t_poly, is_cl))
+            return [(b, s, c, p) for b, s, c, p, _ in out_list]
+
+        text_candidates = _dedup_koharu_cands(raw_texts)
+        sfx_candidates = _dedup_koharu_cands(raw_sfx)
 
         self._last_bubble_masks = [bpts for _, bpts, _, _, _, _ in bubbles if bpts is not None]
 
@@ -2662,12 +2707,13 @@ class DetectorMixin:
                 # Horizontal edge slivers only merge into wide prose bubbles (>= 240px wide),
                 # never gluing adjacent exterior SFX (e.g. "WHISPE") onto normal narrow speech bubbles.
                 max_w_pair = max(a.w, b.w)
-                if (not pair_is_vertical) and max_w_pair >= 240 and sym_h_gap <= 15 and overlap_y >= 0.70 * min_h:
+                max_horiz_gap = min(42, max(28, int(min_h * 0.35)))
+                if (not pair_is_vertical) and max_w_pair >= 240 and sym_h_gap <= max_horiz_gap and overlap_y >= 0.70 * min_h:
                     if _is_sfx_gap_fill(a) or _is_sfx_gap_fill(b):
                         return False
                     has_wide_horiz = max_w_pair >= max_h * 1.05
                     is_edge_sliver = (
-                        min_w <= 150
+                        min_w <= 180
                         or bool(getattr(a, "_gap_fill_text", "") or getattr(b, "_gap_fill_text", ""))
                     )
                     y_contained = overlap_y >= 0.80 * min_h or (
@@ -2711,7 +2757,7 @@ class DetectorMixin:
                         h_gap = max(r.x - (p.x + p.w), p.x - (r.x + r.w))
                         ov_y = min(r.y + r.h, p.y + p.h) - max(r.y, p.y)
                         if (
-                            h_gap <= 15
+                            h_gap <= min(40, max(28, int(min(r.h, p.h) * 0.30)))
                             and r.y >= p.y - 24
                             and (r.y + r.h) <= (p.y + p.h + 24)
                             and ov_y >= 0.70 * min(r.h, p.h)
@@ -2874,6 +2920,7 @@ class DetectorMixin:
 
         filtered = []
         dropped = 0
+        img_gray_sfx = None
         for r in regions:
             raw_txt = r.source_text.strip() if r.source_text else ""
             compact_txt = re.sub(r"\s+", "", raw_txt)
@@ -2888,6 +2935,95 @@ class DetectorMixin:
                 print(f"[SFX Filter] Dropping unmasked/sliver dot hallucination: '{raw_txt}' (bid={r.bubble_id}), bbox=({r.x},{r.y},{r.w}x{r.h})")
                 dropped += 1
                 continue
+
+            # Drop bubble-fallback regions (neither text model saw text) whose OCR is only dots/dashes
+            # unless the crop is a clean light speech bubble containing actual small dot ellipses.
+            if getattr(r, "_bubble_fallback", False) and re.fullmatch(r"[\.\…\·\•\-\—\–\ー]+", compact_txt):
+                import cv2
+
+                if img_gray_sfx is None:
+                    img_gray_sfx = np.array(image.convert("L"))
+                gx1, gy1 = max(0, r.x), max(0, r.y)
+                gx2, gy2 = min(img_w, r.x + r.w), min(img_h, r.y + r.h)
+                keep_real_dots = False
+                if gx2 - gx1 >= 8 and gy2 - gy1 >= 8:
+                    g_crop = img_gray_sfx[gy1:gy2, gx1:gx2]
+                    med_g = float(np.median(g_crop))
+                    if med_g >= 185.0:
+                        dots_bin = (g_crop < med_g - 45.0).astype(np.uint8)
+                        n_dc, _lbl_dc, st_dc, _ = cv2.connectedComponentsWithStats(dots_bin, connectivity=8)
+                        small_dots = sum(
+                            1 for di in range(1, n_dc) if 4 <= int(st_dc[di, cv2.CC_STAT_AREA]) <= 140
+                        )
+                        big_blobs = sum(
+                            1 for di in range(1, n_dc) if int(st_dc[di, cv2.CC_STAT_AREA]) > 250
+                        )
+                        if small_dots >= 2 and big_blobs == 0:
+                            keep_real_dots = True
+                if not keep_real_dots:
+                    print(
+                        f"[SFX Filter] Dropping non-text bubble-fallback hallucination: '{raw_txt}' "
+                        f"(bid={r.bubble_id}), bbox=({r.x},{r.y},{r.w}x{r.h})"
+                    )
+                    dropped += 1
+                    continue
+
+            # Drop cartoon/artwork outline doodles where OCR hallucinates 2-3 non-word ASCII letters
+            # (e.g. "SL", "RI" from a black-outlined figure on gray background with no interior text glyphs).
+            is_short_ascii_halluc = compact_txt.isascii() and compact_txt.isalpha() and (
+                (
+                    len(compact_txt) == 2
+                    and compact_txt.upper()
+                    not in {
+                        "SI", "NO", "YA", "YO", "TU", "EL", "LA", "LO", "LE", "DE", "EN", "ES", "ME", "TE", "SE",
+                        "MI", "SU", "UN", "AL", "VA", "OH", "AH", "EH", "AY", "UH", "OK", "HA", "JA", "HI", "HE",
+                        "SO", "GO", "WE", "MY", "IT", "IS", "IN", "ON", "AT", "TO", "OF", "OR", "BY", "UP", "DO",
+                        "BE", "AS", "IF", "AN", "AM", "US", "KO", "GG", "OP", "HP", "MP", "XP", "LV", "VS", "EX",
+                        "HM", "MM", "HO", "HU", "YE",
+                    }
+                )
+                or (len(compact_txt) == 3 and len(set(compact_txt.upper())) <= 2)
+            )
+            if is_short_ascii_halluc:
+                import cv2
+
+                if img_gray_sfx is None:
+                    img_gray_sfx = np.array(image.convert("L"))
+                gx1, gy1 = max(0, r.x), max(0, r.y)
+                gx2, gy2 = min(img_w, r.x + r.w), min(img_h, r.y + r.h)
+                gw_b, gh_b = gx2 - gx1, gy2 - gy1
+                if gw_b >= 16 and gh_b >= 16:
+                    g_crop = img_gray_sfx[gy1:gy2, gx1:gx2]
+                    med_g = float(np.median(g_crop))
+                    fg_bin = (
+                        (g_crop > max(145.0, med_g + 35.0)).astype(np.uint8)
+                        if med_g < 120.0
+                        else (g_crop < min(120.0, med_g - 35.0)).astype(np.uint8)
+                    )
+                    n_fc, _lbl_fc, st_fc, _ = cv2.connectedComponentsWithStats(fg_bin, connectivity=8)
+                    spanning_cnt = 0
+                    interior_cnt = 0
+                    for fi in range(1, n_fc):
+                        fx, fy, fw, fh, fa = [int(v) for v in st_fc[fi]]
+                        if fa < 10:
+                            continue
+                        touches = int(fx <= 1) + int(fy <= 1) + int(fx + fw >= gw_b - 1) + int(fy + fh >= gh_b - 1)
+                        is_span = (
+                            (fw >= gw_b * 0.72 and fh >= gh_b * 0.55)
+                            or (fh >= gh_b * 0.72 and fw >= gw_b * 0.55)
+                            or (touches >= 2 and fa > 0.04 * gw_b * gh_b and fw >= gw_b * 0.55 and fh >= gh_b * 0.55)
+                        )
+                        if is_span:
+                            spanning_cnt += 1
+                        elif fw < gw_b * 0.65 and fh < gh_b * 0.85:
+                            interior_cnt += 1
+                    if spanning_cnt >= 1 and interior_cnt <= 1:
+                        print(
+                            f"[SFX Filter] Dropping non-text outline/doodle hallucination: '{raw_txt}' "
+                            f"(span={spanning_cnt}, interior={interior_cnt}, bid={r.bubble_id}), bbox=({r.x},{r.y},{r.w}x{r.h})"
+                        )
+                        dropped += 1
+                        continue
 
             text_len = len(compact_txt)
             region_area = r.w * r.h
@@ -2907,6 +3043,16 @@ class DetectorMixin:
                 filtered.append(r)
                 continue
 
+            # Drop free-floating comic scan-site watermarks / domain tags (never dialogue/SFX)
+            if re.search(
+                r"(?:baozimh\.com|包子[漫漫画]+|kuaikanmanhua|colamanga\.com|manhuagui\.com|bilibilicomics)",
+                compact_txt,
+                re.IGNORECASE,
+            ):
+                print(f"[SFX Filter] Dropping free-floating site watermark: '{raw_txt}', bbox=({r.x},{r.y},{r.w}x{r.h})")
+                dropped += 1
+                continue
+
             if getattr(r, "is_sfx", False) and strictness >= 0.70:
                 print(
                     f"[SFX Filter] Dropping detector-tagged floating SFX: '{raw_txt}' "
@@ -2918,10 +3064,21 @@ class DetectorMixin:
             eff_txt = re.sub(r"(.{1,4})\1{2,}", r"\1", compact_txt)
             eff_len = max(1, len(eff_txt))
             area_per_char = region_area / eff_len
+            cjk_chars = [ch for ch in compact_txt if "\u4e00" <= ch <= "\u9fff"]
+            cjk_count = len(cjk_chars)
+            is_cjk_title_banner = (
+                cjk_count >= 5
+                and len(set(cjk_chars)) >= 4
+                and r.w >= r.h * 2.5
+                and r.h <= max(240, int(img_w * 0.22))
+                and region_area <= ref_area * 0.14
+                and (r_conf == 0.0 or r_conf >= 0.65)
+            )
             is_narrow_vertical_col = (r.h >= r.w * 1.6) and (r.w < max(200, int(img_w * 0.22)))
             has_prose_punct = any(ch in compact_txt for ch in "，。,.；;：:")
             is_giant_sparse_art = (
                 not is_narrow_vertical_col
+                and not is_cjk_title_banner
                 and not has_prose_punct
                 and eff_len <= 8
                 and region_area > ref_area * 0.030
@@ -2952,7 +3109,6 @@ class DetectorMixin:
                 dropped += 1
                 continue
 
-            cjk_count = sum(1 for ch in compact_txt if "\u4e00" <= ch <= "\u9fff")
             has_label_colon = bool(re.search(r"[^\s:：][:：][^\s:：]", raw_txt))
             is_compact_cjk_phrase = (cjk_count >= 4 or has_label_colon) and area_per_char < 1500 and region_area <= ref_area * 0.03
             if text_len <= short_len_cutoff and not is_compact_cjk_phrase:
@@ -2963,7 +3119,7 @@ class DetectorMixin:
                 dropped += 1
                 continue
 
-            if region_area > ref_area * max_area_ratio and eff_len <= max_sfx_len:
+            if region_area > ref_area * max_area_ratio and eff_len <= max_sfx_len and not is_cjk_title_banner:
                 print(
                     f"[SFX Filter] Dropping oversized SFX/artwork: '{r.source_text[:30]}' "
                     f"area={region_area}px ({region_area*100/ref_area:.1f}% of ref_area, {area_per_char:.0f}px/char)"

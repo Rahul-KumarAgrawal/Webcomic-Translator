@@ -73,11 +73,8 @@ class RendererMixin:
 
         active_regions = [r for r in regions if r.translated_text]
         floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
-        img_gray_arr = (
-            np.mean(np.asarray(result).astype(np.float32), axis=2)
-            if floating_style == "box_border"
-            else None
-        )
+        need_gray = (floating_style == "box_border") or any(r.mask_pts is not None for r in active_regions)
+        img_gray_arr = np.mean(np.asarray(result).astype(np.float32), axis=2) if need_gray else None
         for region in regions:
             if not region.translated_text:
                 continue
@@ -88,7 +85,7 @@ class RendererMixin:
 
             other_regions = [r for r in active_regions if r is not region]
             row_spans = self._build_bubble_row_spans(
-                region, use_full_bubble=True, other_regions=other_regions, img_w=result.width
+                region, use_full_bubble=True, other_regions=other_regions, img_w=result.width, img_gray=img_gray_arr
             )
             font_size = (
                 self._auto_font_size(region, region.translated_text, font_path, row_spans=row_spans)
@@ -244,6 +241,7 @@ class RendererMixin:
         use_full_bubble: bool = True,
         other_regions: Optional[List[BubbleRegion]] = None,
         img_w: Optional[int] = None,
+        img_gray: Optional[np.ndarray] = None,
     ) -> Optional[dict]:
         """Compute eroded interior (left_x, right_x) spans per local row y inside region.mask_pts."""
         if region.mask_pts is None or len(region.mask_pts) < 3 or region.w <= 8 or region.h <= 8:
@@ -287,10 +285,12 @@ class RendererMixin:
 
             pts = np.asarray(region.mask_pts, dtype=np.int32).reshape(-1, 2)
             if use_full_bubble:
-                base_x = int(np.min(pts[:, 0]))
-                base_y = int(np.min(pts[:, 1]))
-                bw = int(np.max(pts[:, 0])) - base_x + 1
-                bh = int(np.max(pts[:, 1])) - base_y + 1
+                base_x = min(int(np.min(pts[:, 0])), int(region.x))
+                base_y = min(int(np.min(pts[:, 1])), int(region.y))
+                base_x2_u = max(int(np.max(pts[:, 0])) + 1, int(region.x + region.w))
+                base_y2_u = max(int(np.max(pts[:, 1])) + 1, int(region.y + region.h))
+                bw = base_x2_u - base_x
+                bh = base_y2_u - base_y
             else:
                 base_x, base_y, bw, bh = region.x, region.y, region.w, region.h
 
@@ -313,6 +313,81 @@ class RendererMixin:
                 interior = cv2.erode(
                     poly_mask, np.ones((5, 5), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0
                 )
+
+            # Refine light/white bubbles against the real clean interior in img_gray:
+            # trims coarse 640px mask overshoots past outlines AND recovers sides clipped off a wide box.
+            if img_gray is not None and use_full_bubble and getattr(region, "bubble_id", -1) != -1:
+                gh, gw = img_gray.shape[:2]
+                px1 = max(0, base_x)
+                py1 = max(0, base_y)
+                px2 = min(gw, base_x + bw)
+                py2 = min(gh, base_y + bh)
+                rx0 = max(px1, min(px2 - 1, region.x))
+                ry0 = max(py1, min(py2 - 1, region.y))
+                rx1 = max(rx0 + 1, min(px2, region.x + region.w))
+                ry1 = max(ry0 + 1, min(py2, region.y + region.h))
+                r_patch = img_gray[ry0:ry1, rx0:rx1]
+                if r_patch.size > 0 and float(np.median(r_patch)) >= 185.0 and float(np.mean(r_patch >= 150.0)) >= 0.65:
+                    union_mask = poly_mask.copy()
+                    union_mask[
+                        max(0, region.y - base_y) : min(bh, region.y + region.h - base_y),
+                        max(0, region.x - base_x) : min(bw, region.x + region.w - base_x),
+                    ] = 255
+                    g_sub = img_gray[py1:py2, px1:px2]
+                    u_sub = union_mask[py1 - base_y : py2 - base_y, px1 - base_x : px2 - base_x]
+                    clean_bin = ((g_sub >= 145.0) & (u_sub > 0)).astype(np.uint8)
+                    ek = max(5, min(erode_px, 12)) * 2 + 1
+                    clean_bin = cv2.erode(clean_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek, ek)))
+                    n_cl, lbl_cl = cv2.connectedComponents(clean_bin, connectivity=8)
+                    if n_cl > 1:
+                        seed_sub = lbl_cl[ry0 - py1 : ry1 - py1, rx0 - px1 : rx1 - px1]
+                        seed_ids = [int(l) for l in np.unique(seed_sub) if l > 0]
+                        if seed_ids:
+                            real_int = np.isin(lbl_cl, seed_ids).astype(np.uint8) * 255
+                            i_sub = interior[py1 - base_y : py2 - base_y, px1 - base_x : px2 - base_x]
+                            reg_mask_area = max(1, int(np.sum(i_sub[ry0 - py1 : ry1 - py1, rx0 - px1 : rx1 - px1] > 0)))
+                            kept_area = int(np.sum(real_int[ry0 - py1 : ry1 - py1, rx0 - px1 : rx1 - px1] > 0))
+                            if kept_area >= 0.50 * reg_mask_area:
+                                new_interior = np.zeros_like(interior)
+                                new_interior[py1 - base_y : py2 - base_y, px1 - base_x : px2 - base_x] = real_int
+                                interior = new_interior
+                elif r_patch.size > 0:
+                    # Dark/colored stat boxes or gradient bubbles where mask_pts cut diagonally through region.bbox:
+                    # recover uncovered non-border pixels inside region.bbox so wrapped text isn't pinched sideways.
+                    reg_ly0 = max(0, ry0 - base_y)
+                    reg_ly1 = min(bh, ry1 - base_y)
+                    reg_lx0 = max(0, rx0 - base_x)
+                    reg_lx1 = min(bw, rx1 - base_x)
+                    if reg_ly1 > reg_ly0 and reg_lx1 > reg_lx0:
+                        reg_cov = float(np.mean(poly_mask[reg_ly0:reg_ly1, reg_lx0:reg_lx1] > 0))
+                        if reg_cov < 0.94:
+                            reg_box_m = np.zeros_like(interior)
+                            reg_box_m[reg_ly0:reg_ly1, reg_lx0:reg_lx1] = 255
+                            # If the upper/detected mask reaches wider inside the same panel band without a frame border,
+                            # allow text across that full clean header span and trim narrow downward lobes past region.bbox.
+                            band_xs = np.flatnonzero(np.any(interior[max(0, reg_ly0 - 16) : reg_ly1] > 0, axis=0))
+                            if len(band_xs) >= 16:
+                                span_lx = min(reg_lx0, int(band_xs[0]))
+                                span_rx = max(reg_lx1, int(band_xs[-1]) + 1)
+                                top_y = max(0, reg_ly0 - 12)
+                                reg_box_m[top_y:reg_ly1, span_lx:span_rx] = 255
+                            reg_box_m = cv2.erode(reg_box_m, np.ones((9, 9), np.uint8))
+                            g_sub = img_gray[py1:py2, px1:px2]
+                            # Exclude dark outer outlines (< 40) connected to the exterior outside region.bbox
+                            non_border = np.ones_like(interior, dtype=bool)
+                            if np.any(g_sub < 40.0):
+                                dark_b = (g_sub < 40.0).astype(np.uint8)
+                                n_db, lbl_db = cv2.connectedComponents(dark_b, connectivity=8)
+                                if n_db > 1:
+                                    r_box_sub = np.zeros_like(dark_b, dtype=bool)
+                                    r_box_sub[ry0 - py1 : ry1 - py1, rx0 - px1 : rx1 - px1] = True
+                                    ext_db = [int(l) for l in np.unique(lbl_db[~r_box_sub]) if l > 0]
+                                    if ext_db:
+                                        ext_m = np.isin(lbl_db, ext_db)
+                                        non_border[py1 - base_y : py2 - base_y, px1 - base_x : px2 - base_x][ext_m] = False
+                            interior[(reg_box_m > 0) & non_border] = 255
+                            if reg_ly1 + 8 < bh:
+                                interior[reg_ly1 + 8 :, :] = 0
             seam_range = getattr(region, "_seam_y_range", None)
             if seam_range is not None:
                 keep_top, keep_bottom = seam_range
@@ -483,14 +558,79 @@ class RendererMixin:
                 return None
 
             min_usable_w = max(14, int(min(bw, max(40, region.w)) * 0.35))
+            rx_lo_reg = region.x - base_x
+            rx_hi_reg = (region.x + region.w) - base_x
             spans = []
             for ry in range(bh):
-                xs = np.flatnonzero(interior[ry] > 0)
-                if len(xs) == 0:
+                row_b = interior[ry] > 0
+                if not np.any(row_b):
                     spans.append(None)
                     continue
-                lx, rx = int(xs[0]), int(xs[-1]) + 1
-                spans.append((lx, rx) if (rx - lx) >= min_usable_w else None)
+                # Pick the longest contiguous white run (never bridging across concave gaps or stray mask flaps)
+                padded = np.concatenate(([False], row_b, [False]))
+                edges = np.flatnonzero(padded[1:] != padded[:-1])
+                best_run = None
+                best_ov_w = -1
+                best_any = None
+                best_any_w = -1
+                for k_r in range(0, len(edges), 2):
+                    s_x, e_x = int(edges[k_r]), int(edges[k_r + 1])
+                    rw = e_x - s_x
+                    if rw < min_usable_w:
+                        continue
+                    if rw > best_any_w:
+                        best_any_w = rw
+                        best_any = (s_x, e_x)
+                    ov = min(e_x, rx_hi_reg) - max(s_x, rx_lo_reg)
+                    if ov > 0 and rw > best_ov_w:
+                        best_ov_w = rw
+                        best_run = (s_x, e_x)
+                spans.append(best_run if best_run is not None else best_any)
+
+            usable_ys = [ry for ry, sp in enumerate(spans) if sp is not None]
+            if len(usable_ys) < max(10, int(min(bh, region.h) * 0.25)):
+                return None
+
+            # Trim one-sided corner-clip slivers at top/bottom poles (e.g. tilted rectangles or ragged
+            # scroll corners) so the first/last line doesn't snap sideways relative to the rest.
+            u_h = usable_ys[-1] - usable_ys[0] + 1
+            pole_lim = max(18, int(u_h * 0.14))
+            ref_top_idx = next((y for y in usable_ys if y >= usable_ys[0] + pole_lim), usable_ys[len(usable_ys) // 2])
+            ref_bot_idx = next(
+                (y for y in reversed(usable_ys) if y <= usable_ys[-1] - pole_lim), usable_ys[len(usable_ys) // 2]
+            )
+            rt_lx, rt_rx = spans[ref_top_idx]
+            rt_w = max(1, rt_rx - rt_lx)
+            rt_cx = (rt_lx + rt_rx) * 0.5
+            for y in list(usable_ys):
+                if y >= ref_top_idx:
+                    break
+                lx, rx = spans[y]
+                rw = rx - lx
+                rcx = (lx + rx) * 0.5
+                is_asym_pole = rw < 0.72 * rt_w and abs(rcx - rt_cx) > 0.10 * rt_w
+                if is_asym_pole or (
+                    ((lx - rt_lx) > 0.20 * rt_w and (rt_rx - rx) < 0.08 * rt_w)
+                    or ((rt_rx - rx) > 0.20 * rt_w and (lx - rt_lx) < 0.08 * rt_w)
+                ):
+                    spans[y] = None
+            rb_lx, rb_rx = spans[ref_bot_idx]
+            rb_w = max(1, rb_rx - rb_lx)
+            rb_cx = (rb_lx + rb_rx) * 0.5
+            for y in reversed(list(usable_ys)):
+                if y <= ref_bot_idx:
+                    break
+                if spans[y] is None:
+                    continue
+                lx, rx = spans[y]
+                rw = rx - lx
+                rcx = (lx + rx) * 0.5
+                is_asym_pole = rw < 0.72 * rb_w and abs(rcx - rb_cx) > 0.10 * rb_w
+                if is_asym_pole or (
+                    ((lx - rb_lx) > 0.20 * rb_w and (rb_rx - rx) < 0.08 * rb_w)
+                    or ((rb_rx - rx) > 0.20 * rb_w and (lx - rb_lx) < 0.08 * rb_w)
+                ):
+                    spans[y] = None
 
             usable_ys = [ry for ry, sp in enumerate(spans) if sp is not None]
             if len(usable_ys) < max(10, int(min(bh, region.h) * 0.25)):
@@ -677,12 +817,21 @@ class RendererMixin:
                 if fits2:
                     placed = placed2
 
+        common_cx = None
+        if row_spans is not None and len(placed) > 1:
+            mids = sorted((lx + rx) * 0.5 for _, lx, rx, _ in placed)
+            common_cx = mids[len(mids) // 2]
+
         out = []
         for line, lx, rx, ry in placed:
             lw = int(self._get_mixed_textlength(line, font, emoji_font, draw))
-            local_x = lx + ((rx - lx) - lw) // 2
-            if not force_all:
-                local_x = max(lx, min(local_x, rx - lw))
+            if common_cx is not None:
+                target_x = int(round(common_cx - lw * 0.5))
+                local_x = max(lx, min(rx - lw, target_x)) if (rx - lx) >= lw else lx + ((rx - lx) - lw) // 2
+            else:
+                local_x = lx + ((rx - lx) - lw) // 2
+                if not force_all:
+                    local_x = max(lx, min(local_x, rx - lw))
             out.append((line, base_x + local_x, base_y + ry))
         return fits, out
 

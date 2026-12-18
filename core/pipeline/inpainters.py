@@ -929,10 +929,10 @@ class InpaintMixin:
         import cv2
 
         img_h, img_w = img_np.shape[:2]
-        bx1 = max(0, min(int(np.min(pts[:, 0])), region.x - 4))
-        by1 = max(0, min(int(np.min(pts[:, 1])), region.y - 4))
-        bx2 = min(img_w, max(int(np.max(pts[:, 0])) + 1, region.x + region.w + 4))
-        by2 = min(img_h, max(int(np.max(pts[:, 1])) + 1, region.y + region.h + 4))
+        bx1 = max(0, min(int(np.min(pts[:, 0])), region.x - 8))
+        by1 = max(0, min(int(np.min(pts[:, 1])), region.y - 8))
+        bx2 = min(img_w, max(int(np.max(pts[:, 0])) + 1, region.x + region.w + 8))
+        by2 = min(img_h, max(int(np.max(pts[:, 1])) + 1, region.y + region.h + 8))
         bw, bh = bx2 - bx1, by2 - by1
         if bw <= 4 or bh <= 4:
             return
@@ -940,10 +940,10 @@ class InpaintMixin:
         poly = np.zeros((bh, bw), dtype=np.uint8)
         cv2.fillPoly(poly, [pts - np.array([bx1, by1], dtype=np.int32)], 255)
         tbox = np.zeros((bh, bw), dtype=np.uint8)
-        tx1 = max(0, region.x - bx1 - 4)
-        ty1 = max(0, region.y - by1 - 4)
-        tx2 = min(bw, region.x + region.w - bx1 + 4)
-        ty2 = min(bh, region.y + region.h - by1 + 4)
+        tx1 = max(0, region.x - bx1 - 6)
+        ty1 = max(0, region.y - by1 - 6)
+        tx2 = min(bw, region.x + region.w - bx1 + 6)
+        ty2 = min(bh, region.y + region.h - by1 + 6)
         if tx2 <= tx1 or ty2 <= ty1:
             return
         tbox[ty1:ty2, tx1:tx2] = 255
@@ -953,11 +953,13 @@ class InpaintMixin:
         minc = np.min(patch, axis=2)
         bg_max = int(np.percentile(maxc[poly > 0], 50)) if np.any(poly > 0) else int(max(bg_color))
 
-        # Protect the outer bubble border connected outside both poly and tbox
+        # Protect only the outer bubble rim border connected outside both poly and tbox
+        # (never bleed into dark charcoal/shaded bubble interiors deep inside poly).
         ext_zone = (poly == 0) & (tbox == 0)
+        rim_zone = (poly == 0) | (cv2.erode(poly, np.ones((15, 15), np.uint8)) == 0)
         border_pix = ((maxc < 42) if bg_max >= 55 else (minc > 180)).astype(np.uint8)
         ext_border = np.zeros((bh, bw), dtype=bool)
-        n_d, lbl_d = cv2.connectedComponents(border_pix, connectivity=8)
+        n_d, lbl_d = cv2.connectedComponents(border_pix & rim_zone.astype(np.uint8), connectivity=8)
         if n_d > 1 and np.any(ext_zone):
             ext_ids = [int(l) for l in np.unique(lbl_d[ext_zone]) if l > 0]
             if ext_ids:
@@ -968,7 +970,8 @@ class InpaintMixin:
         if not np.any(tbox_allowed):
             return
 
-        k_bg = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        k_sz = max(23, min(39, (min(tx2 - tx1, ty2 - ty1) // 6) | 1))
+        k_bg = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
         bg_close = cv2.morphologyEx(patch, cv2.MORPH_CLOSE, k_bg)
         bg_open = cv2.morphologyEx(patch, cv2.MORPH_OPEN, k_bg)
         diff_dark = np.max(np.clip(bg_close.astype(np.int16) - patch.astype(np.int16), 0, 255), axis=2)
@@ -985,17 +988,62 @@ class InpaintMixin:
         else:
             diff = np.maximum(diff_dark, diff_light)
 
-        stroke = ((diff > 20) & tbox_allowed).astype(np.uint8) * 255
-        stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        core = ((diff > 20) & tbox_allowed).astype(np.uint8) * 255
+        if not np.any(core):
+            return
+        core = cv2.morphologyEx(core, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        # Hysteresis captures colored outer glow / soft anti-aliased fringe connected near core strokes
+        halo_cand = ((diff > 11) & tbox_allowed).astype(np.uint8) * 255
+        core_near = cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+        stroke = cv2.bitwise_or(core, cv2.bitwise_and(halo_cand, core_near))
+        dil_sz = 7 if k_sz < 29 else 9
+        stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_sz, dil_sz)))
         stroke[~allowed] = 0
         if not np.any(stroke):
             return
 
-        cur = cv2.inpaint(patch, stroke, 3, cv2.INPAINT_TELEA).astype(np.float32)
+        # Continuous-weight pull-push pyramid interpolation cleanly reconstructs gradients, rays, and brushed textures
         m_bool = stroke > 0
-        for _ in range(40):
-            blurred = cv2.GaussianBlur(cur, (5, 5), 0)
-            cur[m_bool] = blurred[m_bool]
+        valid_f = ((~m_bool) & (~ext_border)).astype(np.float32)
+        if float(np.sum(valid_f)) < 16.0:
+            valid_f = (~m_bool).astype(np.float32)
+        patch_f = patch.astype(np.float32)
+        v_cur = patch_f * valid_f[:, :, None]
+        w_cur = valid_f.copy()
+        pyr_v = [v_cur]
+        pyr_w = [w_cur]
+        while min(w_cur.shape[:2]) >= 12 and len(pyr_w) < 6:
+            v_cur = cv2.pyrDown(v_cur)
+            w_cur = cv2.pyrDown(w_cur)
+            pyr_v.append(v_cur)
+            pyr_w.append(w_cur)
+
+        w_top = pyr_w[-1]
+        safe_top = np.where(w_top > 1e-4, w_top, 1.0)[:, :, None]
+        clean_px = patch_f[valid_f > 0.5]
+        fallback_rgb = np.median(clean_px, axis=0) if len(clean_px) > 0 else np.array(bg_color, dtype=np.float32)
+        recon = np.where(w_top[:, :, None] > 1e-4, pyr_v[-1] / safe_top, fallback_rgb.reshape(1, 1, 3))
+        if np.any(w_top <= 0.25):
+            miss_top = w_top <= 0.25
+            for _ in range(10):
+                sm = cv2.GaussianBlur(recon, (5, 5), 0)
+                recon[miss_top] = sm[miss_top]
+
+        for lvl in range(len(pyr_w) - 2, 0, -1):
+            wl = pyr_w[lvl]
+            th, tw = wl.shape[:2]
+            up = cv2.pyrUp(recon, dstsize=(tw, th))
+            safe_w = np.where(wl > 1e-4, wl, 1.0)[:, :, None]
+            lvl_rgb = pyr_v[lvl] / safe_w
+            alpha = np.clip((wl - 0.15) / 0.85, 0.0, 1.0)[:, :, None]
+            recon = alpha * lvl_rgb + (1.0 - alpha) * up
+
+        up0 = cv2.pyrUp(recon, dstsize=(bw, bh))
+        cur = patch_f.copy()
+        cur[m_bool] = up0[m_bool]
+        for _ in range(8):
+            sm = cv2.GaussianBlur(cur, (5, 5), 0)
+            cur[m_bool] = sm[m_bool]
         img_np[by1:by2, bx1:bx2] = np.clip(cur, 0, 255).astype(np.uint8)
 
     def _clean_region_np(
@@ -1091,6 +1139,7 @@ class InpaintMixin:
                                 bg_mean < 120.0
                                 or bg_sat >= 55
                                 or (min(bg_color) < 185 and ring_span >= 65.0 and ring_lap90 <= 10.0)
+                                or (min(bg_color) < 235 and ring_span >= 25.0 and ring_lap90 <= 6.5)
                             )
                         )
                         if is_smooth_gradient:
@@ -1336,7 +1385,7 @@ class InpaintMixin:
                             bg_thresh_u = self._resolve_solid_bg_thresh(bg_color, offwhite_pad=18)
                             bg_like_box = (r_dist <= bg_thresh_u).astype(np.uint8) * 255
                             covered_bridge = (
-                                cv2.dilate(covered_box, np.ones((9, 5), np.uint8))
+                                cv2.dilate(covered_box, np.ones((15, 11), np.uint8))
                                 if np.any(covered_box > 0)
                                 else covered_box
                             )
@@ -1356,6 +1405,12 @@ class InpaintMixin:
                                     )
                                     if u_contours:
                                         cv2.drawContours(safe_interior, u_contours, -1, 255, cv2.FILLED)
+                                        safe_nbr = cv2.boxFilter((safe_interior > 0).astype(np.float32), -1, (13, 13))
+                                        safe_interior = np.where(
+                                            (safe_interior > 0) | ((safe_nbr >= 0.45) & (covered_bridge > 0)),
+                                            255,
+                                            0,
+                                        ).astype(np.uint8)
                             fill_u = (safe_interior > 0) & uncovered
                             if np.any(fill_u):
                                 r_patch[fill_u] = bg_color
