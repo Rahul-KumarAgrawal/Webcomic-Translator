@@ -401,12 +401,20 @@ class OCRMixin:
         """Hayai OCR v2.7 Supernova (JPN / CHN / KOR / ENG)."""
         if not regions:
             return regions
+        img_np = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
+        non_blank = [r for r in regions if not self._is_blank_region_np(img_np, *r.bbox)]
+        for r in regions:
+            if r not in non_blank:
+                r.source_text = ""
+                r.confidence = 0.0
+        if not non_blank:
+            return regions
         self._ensure_hayai_loaded()
-        crops, slices = self._build_line_aware_crops(image, regions, expand_px=4, border=10)
-        max_tokens = 256 if any(max(r.w, r.h) > 350 and not getattr(r, "_prose_lines", None) for r in regions) else 128
+        crops, slices = self._build_line_aware_crops(image, non_blank, expand_px=4, border=10)
+        max_tokens = 256 if any(max(r.w, r.h) > 350 and not getattr(r, "_prose_lines", None) for r in non_blank) else 128
         norm_texts = self._run_hayai_batch_crops(crops, max_tokens=max_tokens)
 
-        for region, (s_i, e_i) in zip(regions, slices):
+        for region, (s_i, e_i) in zip(non_blank, slices):
             joined = self._join_prose_lines(norm_texts[s_i:e_i])
             region.source_text = joined
             region.confidence = 0.92 if joined else 0.0
@@ -427,8 +435,18 @@ class OCRMixin:
         for image, regions in items:
             if image is None or not regions:
                 continue
-            crops, slices = self._build_line_aware_crops(image, regions, expand_px=4, border=10)
-            for region, (s_i, e_i) in zip(regions, slices):
+            img_np = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
+            active_regions = []
+            for r in regions:
+                if self._is_blank_region_np(img_np, *r.bbox):
+                    r.source_text = ""
+                    r.confidence = 0.0
+                else:
+                    active_regions.append(r)
+            if not active_regions:
+                continue
+            crops, slices = self._build_line_aware_crops(image, active_regions, expand_px=4, border=10)
+            for region, (s_i, e_i) in zip(active_regions, slices):
                 reg_crops = crops[s_i:e_i]
                 tok = 256 if (max(region.w, region.h) > 350 and not getattr(region, "_prose_lines", None)) else 128
                 buckets[tok].append((region, reg_crops))

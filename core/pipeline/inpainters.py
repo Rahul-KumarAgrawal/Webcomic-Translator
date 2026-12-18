@@ -921,6 +921,83 @@ class InpaintMixin:
             region.h += shift_dn
         return True
 
+    @staticmethod
+    def _clean_smooth_gradient_bubble_np(
+        img_np: np.ndarray, region: BubbleRegion, pts: np.ndarray, bg_color: tuple
+    ) -> None:
+        """Erase text strokes inside smooth radial/linear gradient bubbles while preserving the gradient."""
+        import cv2
+
+        img_h, img_w = img_np.shape[:2]
+        bx1 = max(0, min(int(np.min(pts[:, 0])), region.x - 4))
+        by1 = max(0, min(int(np.min(pts[:, 1])), region.y - 4))
+        bx2 = min(img_w, max(int(np.max(pts[:, 0])) + 1, region.x + region.w + 4))
+        by2 = min(img_h, max(int(np.max(pts[:, 1])) + 1, region.y + region.h + 4))
+        bw, bh = bx2 - bx1, by2 - by1
+        if bw <= 4 or bh <= 4:
+            return
+
+        poly = np.zeros((bh, bw), dtype=np.uint8)
+        cv2.fillPoly(poly, [pts - np.array([bx1, by1], dtype=np.int32)], 255)
+        tbox = np.zeros((bh, bw), dtype=np.uint8)
+        tx1 = max(0, region.x - bx1 - 4)
+        ty1 = max(0, region.y - by1 - 4)
+        tx2 = min(bw, region.x + region.w - bx1 + 4)
+        ty2 = min(bh, region.y + region.h - by1 + 4)
+        if tx2 <= tx1 or ty2 <= ty1:
+            return
+        tbox[ty1:ty2, tx1:tx2] = 255
+
+        patch = img_np[by1:by2, bx1:bx2]
+        maxc = np.max(patch, axis=2)
+        minc = np.min(patch, axis=2)
+        bg_max = int(np.percentile(maxc[poly > 0], 50)) if np.any(poly > 0) else int(max(bg_color))
+
+        # Protect the outer bubble border connected outside both poly and tbox
+        ext_zone = (poly == 0) & (tbox == 0)
+        border_pix = ((maxc < 42) if bg_max >= 55 else (minc > 180)).astype(np.uint8)
+        ext_border = np.zeros((bh, bw), dtype=bool)
+        n_d, lbl_d = cv2.connectedComponents(border_pix, connectivity=8)
+        if n_d > 1 and np.any(ext_zone):
+            ext_ids = [int(l) for l in np.unique(lbl_d[ext_zone]) if l > 0]
+            if ext_ids:
+                ext_border = cv2.dilate(np.isin(lbl_d, ext_ids).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+        allowed = ((poly > 0) | (tbox > 0)) & (~ext_border)
+        tbox_allowed = allowed & (tbox > 0)
+        if not np.any(tbox_allowed):
+            return
+
+        k_bg = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        bg_close = cv2.morphologyEx(patch, cv2.MORPH_CLOSE, k_bg)
+        bg_open = cv2.morphologyEx(patch, cv2.MORPH_OPEN, k_bg)
+        diff_dark = np.max(np.clip(bg_close.astype(np.int16) - patch.astype(np.int16), 0, 255), axis=2)
+        diff_light = np.max(np.clip(patch.astype(np.int16) - bg_open.astype(np.int16), 0, 255), axis=2)
+
+        dark_cnt = int(np.sum(diff_dark[tbox_allowed] > 28))
+        light_cnt = int(np.sum(diff_light[tbox_allowed] > 28))
+        if light_cnt > 2 * dark_cnt and light_cnt >= 20:
+            diff = diff_light
+        elif dark_cnt >= 20 and light_cnt >= int(0.35 * dark_cnt):
+            diff = np.maximum(diff_dark, diff_light)
+        elif dark_cnt >= 20:
+            diff = diff_dark
+        else:
+            diff = np.maximum(diff_dark, diff_light)
+
+        stroke = ((diff > 20) & tbox_allowed).astype(np.uint8) * 255
+        stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        stroke[~allowed] = 0
+        if not np.any(stroke):
+            return
+
+        cur = cv2.inpaint(patch, stroke, 3, cv2.INPAINT_TELEA).astype(np.float32)
+        m_bool = stroke > 0
+        for _ in range(40):
+            blurred = cv2.GaussianBlur(cur, (5, 5), 0)
+            cur[m_bool] = blurred[m_bool]
+        img_np[by1:by2, bx1:bx2] = np.clip(cur, 0, 255).astype(np.uint8)
+
     def _clean_region_np(
         self, img_np: np.ndarray, region: BubbleRegion, use_segmentation: bool = False, global_mask=None
     ) -> None:
@@ -995,6 +1072,31 @@ class InpaintMixin:
                         is_translucent = True
 
                 if is_translucent:
+                    ring_stat_mask = (eroded > 0) & (text_mask == 0)
+                    if int(np.sum(ring_stat_mask)) < 20 and np.any(eroded > 0):
+                        ring_stat_mask = (eroded > 0) & (~ink_halo)
+                    if int(np.sum(ring_stat_mask)) >= 20:
+                        ring_stat_px = patch_np[ring_stat_mask]
+                        ring_span = float(
+                            np.max(np.percentile(ring_stat_px, 95, axis=0) - np.percentile(ring_stat_px, 5, axis=0))
+                        )
+                        lap_mag = np.max(np.abs(cv2.Laplacian(cv2.medianBlur(patch_np, 5), cv2.CV_32F)), axis=2)
+                        ring_lap90 = float(np.percentile(lap_mag[ring_stat_mask], 90))
+                        bg_sat = max(bg_color) - min(bg_color)
+                        bg_mean = float(np.mean(bg_color))
+                        is_smooth_gradient = (
+                            ring_lap90 <= 18.0
+                            and ring_span >= 25.0
+                            and (
+                                bg_mean < 120.0
+                                or bg_sat >= 55
+                                or (min(bg_color) < 185 and ring_span >= 65.0 and ring_lap90 <= 10.0)
+                            )
+                        )
+                        if is_smooth_gradient:
+                            self._clean_smooth_gradient_bubble_np(img_np, region, pts, bg_color)
+                            return
+
                     # Pick ONE clean uniform fill color (avoid Telea multi-color smears and avoid picking
                     # dark artwork showing behind part of a translucent bubble).
                     cand_px = (

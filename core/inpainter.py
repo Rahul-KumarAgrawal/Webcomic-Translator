@@ -154,6 +154,11 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         # ── 1d. Split multi-paragraph blocks & merge same-column fragments before OCR ─
         regions = self._split_tall_regions(image, regions)
         regions = self._merge_nearby_regions(regions, image=image)
+        if regions:
+            import numpy as np
+
+            img_np = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
+            regions = [r for r in regions if not self._is_blank_region_np(img_np, *r.bbox)]
         return image, regions
 
     def ocr_and_filter(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
@@ -241,6 +246,12 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
     ) -> List[BubbleRegion]:
         """Run fallback symbol recovery, merging, SFX/nuisance filters, and OCR text normalization."""
         ocr_key = ocr_key or str(self.cfg.get("ocr_engine", "default")).lower()
+
+        if regions:
+            import numpy as np
+
+            img_np = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
+            regions = [r for r in regions if not self._is_blank_region_np(img_np, *r.bbox)]
 
         # Drop unmatched bubble-fallback candidates that produced no OCR text before symbol fallback
         regions = [

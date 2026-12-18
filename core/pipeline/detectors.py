@@ -77,10 +77,14 @@ class DetectorMixin:
         all_bubbles: list,
         bubble_bboxes: list,
         bubble_scores: list = None,
+        tile_h: int = 0,
+        img_h: int = 0,
+        bubble_clipped: list = None,
     ) -> None:
-        """Append deduplicated, non-full-page YOLOv8 bubble polygons from one tile."""
+        """Append deduplicated, non-full-page YOLOv8 bubble polygons from one tile, preferring unclipped boxes."""
         if not bubble_res:
             return
+        y_end = min(img_h, y_off + tile_h) if (tile_h > 0 and img_h > 0) else 0
         for r in bubble_res:
             if not getattr(r, "masks", None):
                 continue
@@ -99,14 +103,55 @@ class DetectorMixin:
                 bw, bh = bb[2] - bb[0], bb[3] - bb[1]
                 if bw > 0.96 * img_w and bh > 0.92 * ref_h:
                     continue
-                if not any(self._box_iou(bb, eb) > 0.6 for eb in bubble_bboxes):
+                is_clipped = bool(
+                    tile_h > 0 and img_h > 0 and ((y_off > 0 and bb[1] <= y_off + 6) or (y_end < img_h and bb[3] >= y_end - 6))
+                )
+                if is_clipped and (bw < 20 or bh < 20):
+                    continue
+
+                sc = 0.5
+                if boxes is not None and idx < len(boxes) and boxes[idx].conf is not None:
+                    sc = float(boxes[idx].conf[0])
+                bb_area = max(1.0, bw * bh)
+
+                replace_indices = []
+                skip_new = False
+                for eb_idx, eb in enumerate(bubble_bboxes):
+                    iou = self._box_iou(bb, eb)
+                    inter = max(0.0, min(bb[2], eb[2]) - max(bb[0], eb[0])) * max(0.0, min(bb[3], eb[3]) - max(bb[1], eb[1]))
+                    eb_area = max(1.0, (eb[2] - eb[0]) * (eb[3] - eb[1]))
+                    e_clipped = bool(bubble_clipped[eb_idx]) if (bubble_clipped is not None and eb_idx < len(bubble_clipped)) else False
+                    if iou > 0.6 or ((is_clipped or e_clipped) and inter > 0.65 * min(bb_area, eb_area)):
+                        if (not is_clipped and e_clipped) or (is_clipped == e_clipped and bb_area > eb_area * 1.15):
+                            replace_indices.append(eb_idx)
+                        else:
+                            skip_new = True
+                            break
+                if skip_new:
+                    continue
+
+                if replace_indices:
+                    keep_idx = replace_indices[0]
+                    all_bubbles[keep_idx] = shifted
+                    bubble_bboxes[keep_idx] = bb
+                    if bubble_scores is not None and keep_idx < len(bubble_scores):
+                        bubble_scores[keep_idx] = sc
+                    if bubble_clipped is not None and keep_idx < len(bubble_clipped):
+                        bubble_clipped[keep_idx] = is_clipped
+                    for rem_idx in reversed(replace_indices[1:]):
+                        all_bubbles.pop(rem_idx)
+                        bubble_bboxes.pop(rem_idx)
+                        if bubble_scores is not None and rem_idx < len(bubble_scores):
+                            bubble_scores.pop(rem_idx)
+                        if bubble_clipped is not None and rem_idx < len(bubble_clipped):
+                            bubble_clipped.pop(rem_idx)
+                else:
                     all_bubbles.append(shifted)
                     bubble_bboxes.append(bb)
                     if bubble_scores is not None:
-                        sc = 0.5
-                        if boxes is not None and idx < len(boxes) and boxes[idx].conf is not None:
-                            sc = float(boxes[idx].conf[0])
                         bubble_scores.append(sc)
+                    if bubble_clipped is not None:
+                        bubble_clipped.append(is_clipped)
 
     def _run_rtdetr_tiles(self, sess, img_np: np.ndarray, tile_h: int, y_offsets: list) -> list:
         """Run batched RT-DETR ONNX inference over vertical strip tiles with single-tile fallback."""
@@ -187,6 +232,25 @@ class DetectorMixin:
         self._ogkalu_rtdetr_sess = sess
         logger.info("[Modular] [VRAM] Loaded Ogkalu RT-DETR (%s) providers=%s", model_path.name, sess.get_providers())
         return sess
+
+    @staticmethod
+    def _is_blank_region_np(img_np: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> bool:
+        """Return True when a crop is uniform/blank with essentially zero ink pixels."""
+        img_h, img_w = img_np.shape[:2]
+        cx1, cy1 = max(0, int(x1)), max(0, int(y1))
+        cx2, cy2 = min(img_w, int(x2)), min(img_h, int(y2))
+        if cx2 - cx1 < 2 or cy2 - cy1 < 2:
+            return True
+        patch = img_np[cy1:cy2, cx1:cx2]
+        if patch.ndim == 3:
+            med = np.median(patch, axis=(0, 1)).astype(np.float32)
+            diff = np.max(np.abs(patch.astype(np.float32) - med), axis=2)
+        else:
+            med = float(np.median(patch))
+            diff = np.abs(patch.astype(np.float32) - med)
+        if float(diff.max()) < 18.0:
+            return True
+        return int(np.sum(diff > 22.0)) < 6
 
     @staticmethod
     def _is_noise_or_speedline_box(
@@ -273,6 +337,7 @@ class DetectorMixin:
         if getattr(self, "_ogkalu_bubble_model", None) is not None:
             all_bubbles = []
             bubble_bboxes = []
+            bubble_clipped = []
             for y_off in y_offsets:
                 tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
                 try:
@@ -282,7 +347,17 @@ class DetectorMixin:
                 except Exception as e:
                     logger.error(f"[Bubble Detector] YOLOv8 bubble inference failed: {e}")
                     bubble_res = []
-                self._append_yolo_bubble_masks(bubble_res, y_off, img_w, ref_h, all_bubbles, bubble_bboxes)
+                self._append_yolo_bubble_masks(
+                    bubble_res,
+                    y_off,
+                    img_w,
+                    ref_h,
+                    all_bubbles,
+                    bubble_bboxes,
+                    tile_h=tile_h,
+                    img_h=img_h,
+                    bubble_clipped=bubble_clipped,
+                )
             return all_bubbles
 
         # Fallback: extract bubble polygons from Ogkalu RT-DETR bubble class if ONNX exists
@@ -1177,13 +1252,15 @@ class DetectorMixin:
         # Tile very tall webtoon strips so small bubbles are not downscaled below recognition size
         tile_h, y_offsets = self._compute_strip_tiles(img_w, img_h)
 
-        raw_text_boxes = []  # (x1, y1, x2, y2, score, text_poly_or_None)
+        cand_text_boxes = []  # (tb, score, text_poly_or_None, is_clipped)
         all_bubbles = []
         bubble_bboxes = []
         bubble_scores = []
+        bubble_clipped = []
 
         for y_off in y_offsets:
-            tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
+            y_end = min(img_h, y_off + tile_h)
+            tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, y_end))
 
             try:
                 text_res = self._ogkalu_text_model(
@@ -1214,37 +1291,17 @@ class DetectorMixin:
                         if tb[2] <= tb[0] or tb[3] <= tb[1]:
                             continue
 
+                        is_clipped = (y_off > 0 and tb[1] <= y_off + 6) or (y_end < img_h and tb[3] >= y_end - 6)
+                        if is_clipped and ((tb[3] - tb[1]) < 20 or (tb[2] - tb[0]) < 20):
+                            continue
+
                         t_poly = None
                         if t_masks_xy is not None and idx < len(t_masks_xy) and len(t_masks_xy[idx]) > 2:
                             shifted_tm = t_masks_xy[idx].copy()
                             shifted_tm[:, 1] += y_off
                             t_poly = shifted_tm.astype(int).tolist()
 
-                        # Deduplicate across overlapping strip tiles (prefer larger/non-clipped box)
-                        tb_area = max(1, (tb[2] - tb[0]) * (tb[3] - tb[1]))
-                        dup_idx = None
-                        skip_new = False
-                        for e_idx, eb in enumerate(raw_text_boxes):
-                            if self._box_iou(tb, eb[:4]) > 0.55:
-                                skip_new = True
-                                break
-                            ix1, iy1 = max(tb[0], eb[0]), max(tb[1], eb[1])
-                            ix2, iy2 = min(tb[2], eb[2]), min(tb[3], eb[3])
-                            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-                            eb_area = max(1, (eb[2] - eb[0]) * (eb[3] - eb[1]))
-                            if inter > 0.70 * min(tb_area, eb_area):
-                                if tb_area > eb_area:
-                                    dup_idx = e_idx
-                                else:
-                                    skip_new = True
-                                break
-                        if skip_new:
-                            continue
-                        entry = (*tb, score, t_poly)
-                        if dup_idx is not None:
-                            raw_text_boxes[dup_idx] = entry
-                        else:
-                            raw_text_boxes.append(entry)
+                        cand_text_boxes.append((tb, score, t_poly, is_clipped))
 
             if self._ogkalu_bubble_model is not None:
                 try:
@@ -1256,8 +1313,60 @@ class DetectorMixin:
                     bubble_res = []
                 ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
                 self._append_yolo_bubble_masks(
-                    bubble_res, y_off, img_w, ref_h, all_bubbles, bubble_bboxes, bubble_scores=bubble_scores
+                    bubble_res,
+                    y_off,
+                    img_w,
+                    ref_h,
+                    all_bubbles,
+                    bubble_bboxes,
+                    bubble_scores=bubble_scores,
+                    tile_h=tile_h,
+                    img_h=img_h,
+                    bubble_clipped=bubble_clipped,
                 )
+
+        # Deduplicate across overlapping strip tiles: prioritize unclipped detections and full enclosing boxes
+        cand_text_boxes.sort(key=lambda item: (not item[3], item[1]), reverse=True)
+        dedup_text_boxes = []
+        for tb, score, t_poly, tb_clipped in cand_text_boxes:
+            tb_area = max(1, (tb[2] - tb[0]) * (tb[3] - tb[1]))
+            replace_indices = []
+            skip_new = False
+            for e_idx, eb_entry in enumerate(dedup_text_boxes):
+                eb = eb_entry[:4]
+                eb_score = eb_entry[4]
+                eb_clipped = eb_entry[6]
+                iou = self._box_iou(tb, eb)
+                ix1, iy1 = max(tb[0], eb[0]), max(tb[1], eb[1])
+                ix2, iy2 = min(tb[2], eb[2]), min(tb[3], eb[3])
+                inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                eb_area = max(1, (eb[2] - eb[0]) * (eb[3] - eb[1]))
+                is_dup = (
+                    iou > 0.55
+                    or inter > 0.70 * min(tb_area, eb_area)
+                    or ((tb_clipped or eb_clipped) and inter > 0.65 * min(tb_area, eb_area))
+                )
+                if is_dup:
+                    if (not tb_clipped and eb_clipped) or (
+                        tb_clipped == eb_clipped
+                        and tb_area > eb_area
+                        and not (score < 0.35 and eb_score >= 0.70)
+                    ):
+                        replace_indices.append(e_idx)
+                    else:
+                        skip_new = True
+                        break
+            if skip_new:
+                continue
+            entry = (*tb, score, t_poly, tb_clipped)
+            if replace_indices:
+                dedup_text_boxes[replace_indices[0]] = entry
+                for rem_idx in reversed(replace_indices[1:]):
+                    dedup_text_boxes.pop(rem_idx)
+            else:
+                dedup_text_boxes.append(entry)
+
+        raw_text_boxes = [(x1, y1, x2, y2, sc, tp) for x1, y1, x2, y2, sc, tp, _ in dedup_text_boxes]
 
         img_rgb = image if image.mode == "RGB" else image.convert("RGB")
         img_np = np.asarray(img_rgb)
@@ -1315,6 +1424,8 @@ class DetectorMixin:
         regions = []
         matched_bubble_ids = set()
         for x1, y1, x2, y2, score, t_poly in raw_text_boxes:
+            if self._is_blank_region_np(img_np, x1, y1, x2, y2):
+                continue
             bubble_id, this_mask_pts = self._match_bubble_for_box(x1, y1, x2, y2, all_bubbles)
             if bubble_id == -1 and self._is_noise_or_speedline_box(img_np, x1, y1, x2, y2, score):
                 continue
@@ -1344,6 +1455,8 @@ class DetectorMixin:
 
         # Merge in non-overlapping RT-DETR missed bubble text & real SFX
         for r_score, r_cid, (rx1, ry1, rx2, ry2) in rt_texts:
+            if self._is_blank_region_np(img_np, rx1, ry1, rx2, ry2):
+                continue
             r_area = max(1, (rx2 - rx1) * (ry2 - ry1))
             overlaps_existing = False
             for reg in regions:
