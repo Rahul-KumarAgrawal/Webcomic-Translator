@@ -23,9 +23,62 @@ _VALID_SHORT_WORDS = {
 
 _VALID_PURE_PUNCT = {"!", "?", "!!", "??", "!?", "?!", "...", "…", "¡!", "¿?"}
 
+_VALID_NO_VOWEL_ASCII = {
+    "HMM", "HM", "MM", "MMM", "NH", "NN", "NG", "SHH", "SH", "PSST", "PST", "ZZZ",
+    "TV", "PC", "OK", "VS", "HP", "MP", "XP", "LV", "VIP", "DJ", "MC", "FX",
+    "BG", "GM", "PM", "AM", "ID", "GG", "KO", "FPS", "RPG", "NPC", "PVP", "SSR", "SR", "UR",
+}
 
-def is_garbage_ocr_text(text: str, conf: float = 1.0) -> bool:
-    """Return True when an OCR fragment is pure slash/line noise or low-conf edge clutter."""
+_LATIN_SFX_WORDS = {
+    "BOOM", "CRASH", "BANG", "SLAM", "THUD", "THUMP", "WHOOSH", "SWOOSH",
+    "CLACK", "CLICK", "TAP", "DRIP", "CREAK", "RUSTLE", "SHATTER", "SMASH",
+    "SPLASH", "SNAP", "CRACK", "BEEP", "RING", "BUZZ", "SIGH", "GASP", "GULP",
+    "PANT", "HMPH", "PHEW", "UGH", "GRUNT", "GROAN", "SNICKER", "CHUCKLE",
+    "GIGGLE", "BLUSH", "STARE", "GLARE", "SHIVER", "TWITCH", "FLINCH",
+    "TREMBLE", "NOD", "GRIN", "WOBBLE", "JIGGLE", "SQUISH", "SLURP", "BAM",
+    "WHAM", "POW", "ZAP", "POOF", "BONK", "THWACK", "CLATTER", "RATTLE",
+    "SCRATCH", "FLUTTER", "SWISH", "ZOOM", "VROOM", "DING", "TONG", "PLOP",
+    "SQUELCH", "CRUNCH", "SCRAPE", "RUMBLE", "ROAR", "HOWL", "CREEP", "PAT",
+    "STOMP", "STEP", "STEPS", "THROB", "POUND", "BASH", "CLASH", "CLANG", "CLINK",
+    "CLANK", "THUNK", "THWUMP", "WHOOOSH", "FWOOSH", "SHING", "SCHING", "SLASH",
+    "SLICE", "STAB", "THOOM", "KRAKOOM", "CRACKLE", "RUSTLES", "CREAKS",
+    "GRAB", "SQUEEZE", "SHAKE", "SHUDDER", "TREMOR", "GLINT", "SPARKLE", "FLASH",
+    "SMIRK", "SNORT", "SCOFF", "WHEEZE", "HMPF", "TCHK", "TSK", "PFF", "PFFT",
+    "RUSTLING", "WHOOSHING", "THUMPING", "POUNDING", "TREMBLING",
+}
+
+_KOREAN_SFX_WORDS = {
+    "탁", "쿵", "쾅", "쓱", "번쩍", "두근", "파앗", "찌릿", "스윽", "후욱",
+    "철컥", "콰앙", "타악", "으윽", "크윽", "흡", "헉", "후우", "하아", "푸흡",
+    "피식", "씨익", "끄덕", "움찔", "화들짝", "삐빅", "딩동", "철퍽", "뚝", "톡",
+    "딱", "쩍", "콱", "퍽", "터엉", "쿠구궁", "우르르", "와장창", "촤악", "휘익",
+    "슈욱", "붕", "휙", "샥", "싹", "툭", "촥", "팡", "펑", "콰광", "찌잉",
+}
+
+_MEANINGFUL_KATAKANA = {
+    "ダメ", "マジ", "ヤバ", "ヤバイ", "ホント", "ウソ", "ゴメン", "アリガト",
+    "バカ", "アホ", "エロ", "キス", "トイレ", "スマホ", "メール", "ライン",
+    "ニュース", "テレビ", "ドア", "ベッド", "ホテル", "オフィス", "バイト",
+    "デート", "ショック", "チャンス", "ピンチ", "アウト", "セーフ", "ストップ",
+    "スタート", "クリア", "ゲーム", "レベル", "スキル", "ステータス", "ページ",
+    "カフェ", "クラス", "テスト", "バイト", "プロ", "アイドル", "ペット",
+}
+
+_MEANINGFUL_HIRAGANA = {
+    "ごめん", "ごめんなさい", "ありがとう", "まって", "ちょっと", "なに",
+    "なんで", "どうして", "ほんと", "ほんとう", "うそ", "まさか", "だめ",
+    "やめて", "やめろ", "そう", "はい", "いいえ", "うん", "ううん", "これ",
+    "それ", "あれ", "どれ", "だれ", "いつ", "どこ", "すき", "きらい", "すごい",
+    "こわい", "かわいい", "うれしい", "かなしい", "くるしい", "いたい", "くそ",
+    "ばか", "あほ", "おはよう", "おやすみ", "さよなら", "ただいま", "おかえり",
+    "いらっしゃい", "すみません", "すいません", "おねがい", "だいじょうぶ",
+}
+
+_CJK_ONOMATOPOEIA_CHARS = set("轟啪咚咔嚓嘩啦砰咻嗖哐咣叮噹嗡唰噌嘶噗嗒滴答呼呼嘩啦刷轰隆哗")
+
+
+def is_garbage_ocr_text(text: str, conf: float = 1.0, in_bubble: bool = True) -> bool:
+    """Return True when an OCR fragment is pure slash/line noise, gibberish, or low-conf clutter."""
     s = (text or "").strip()
     if not s:
         return True
@@ -45,9 +98,41 @@ def is_garbage_ocr_text(text: str, conf: float = 1.0) -> bool:
         if compact not in _VALID_PURE_PUNCT and not any(c in "♥♡❤★☆♪♫" for c in compact):
             return True
 
+    # Box-drawing / halftone / geometric artifact glyphs hallucinated from borders or screentones
+    if any("\u2500" <= c <= "\u259f" or c in "∴∵⋮⋯⋰⋱▪▫■□◆◇●○◎" for c in compact):
+        meaningful = re.sub(r"[\u2500-\u259f∴∵⋮⋯⋰⋱▪▫■□◆◇●○◎\s]", "", compact)
+        if len(meaningful) <= 1:
+            return True
+
+    # Low-confidence mixed symbol+letter gibberish outside bubbles (e.g. "l'/", "._r", "`a;")
+    if not in_bubble and len(compact) <= 4 and conf < 0.72:
+        alnum_cnt = sum(1 for c in compact if c.isalnum())
+        if alnum_cnt <= 1 and not any(c in "!！?？" for c in compact):
+            return True
+
     # Parenthesized tiny digit/letter artifacts like "(1)", "[1]", "(I)"
     if re.fullmatch(r"[\(\[]\s*[0-9Il!]\s*[\)\]]", compact):
         return True
+
+    # Standalone bare numbers / page markers outside bubbles (e.g. "12", "04", "p.5")
+    if not in_bubble and re.fullmatch(r"(?:[pP]\.?\s*)?[0-9]{1,3}", compact):
+        return True
+
+    # Repeated identical non-meaningful strokes (e.g. "III", "lll", "ーーー", "っっっ", "。。。")
+    core_no_punct = re.sub(r"[\.\…!！?？~〜\-—–_,]+", "", compact)
+    if not core_no_punct:
+        if not in_bubble or not any(c in compact for c in "!！?？…."):
+            return True
+    elif len(core_no_punct) >= 3 and len(set(core_no_punct.upper())) == 1:
+        ch0 = core_no_punct[0]
+        # Keep genuine expressive vocalizations/screams inside speech bubbles (e.g. あああ!, 啊啊啊!, 哈哈哈!, 으아아!)
+        if ch0 in "はハふフへヘほホあアえエおオうウ啊哈呀哦呜嗯唔唔嘿呵唉":
+            if in_bubble:
+                pass
+            elif ch0 not in "はハふフへヘほホあアえエおオうウ":
+                return True
+        else:
+            return True
 
     # Low-confidence single/two-char clutter (e.g. bubble border read as "1", "I", "4", "V")
     if len(compact) <= 2 and conf < 0.55:
@@ -59,6 +144,12 @@ def is_garbage_ocr_text(text: str, conf: float = 1.0) -> bool:
     if conf < 0.45 and not any("\u3040" <= c <= "\u9fff" or "\uac00" <= c <= "\ud7af" for c in compact):
         return True
 
+    # Consonant-only Latin gibberish (2-6 letters with no vowels, e.g. "SL", "KRT", "JKLP")
+    if compact.isascii() and compact.isalpha() and 2 <= len(compact) <= 6:
+        up = compact.upper()
+        if not any(v in up for v in "AEIOUY") and up not in _VALID_NO_VOWEL_ASCII:
+            return True
+
     # Looping ASCII speedline hallucinations (e.g. "ZIPZIPZIPZIPZIIPZI") while keeping real laughs
     if len(compact) >= 10 and compact.isascii() and compact.isalpha():
         up = compact.upper()
@@ -66,6 +157,119 @@ def is_garbage_ocr_text(text: str, conf: float = 1.0) -> bool:
             if re.search(r"([A-Z]{2,4})\1{2,}", up):
                 return True
 
+    return False
+
+
+def is_sfx_or_non_meaningful_floating(text: str, conf: float = 1.0) -> bool:
+    """
+    Classify free-floating text outside bubbles (bubble_id == -1).
+    Returns True for sound effects (SFX / onomatopoeia) and non-meaningful fragments,
+    while preserving real dialogue, thoughts, whispers, captions, and titles.
+    """
+    s = (text or "").strip()
+    if not s:
+        return True
+    if is_garbage_ocr_text(s, conf=conf, in_bubble=False):
+        return True
+
+    compact = re.sub(r"\s+", "", s)
+    core = re.sub(r"^[\.\…!！?？・~〜\-—–「」『』\(\)\[\]]+|[\.\…!！?？・~〜\-—–「」『』\(\)\[\]]+$", "", compact)
+    if not core:
+        return True
+
+    # Explicit SFX markers
+    if re.match(r"^(?:\[|\()?SFX(?:\]|\))?[:：\s]?", s, re.IGNORECASE):
+        return True
+
+    # Check scripts present
+    has_kanji = any("\u4e00" <= c <= "\u9fff" for c in core)
+    has_hira = any("\u3040" <= c <= "\u309f" for c in core)
+    has_kata = any("\u30a0" <= c <= "\u30ff" for c in core)
+    has_hangul = any("\uac00" <= c <= "\ud7af" for c in core)
+
+    # ABAB or AAA repeated-sound SFX across Kana / Hangul / CJK (e.g. ドキドキ, ゴゴゴ, 두근두근, 轟轟)
+    if re.fullmatch(r"(.{1,3})\1+[ッっーァィゥェォぁぃぅぇぉ]?", core):
+        return True
+
+    # 1. CJK Kanji: keep real narration/captions/dialogue; drop pure Chinese onomatopoeia
+    if has_kanji:
+        if not has_hira and not has_kata and len(core) <= 4:
+            if all(c in _CJK_ONOMATOPOEIA_CHARS for c in core):
+                return True
+        return False
+
+    # 2. Pure Japanese Katakana (no Kanji, no Hiragana)
+    if has_kata and not has_hira:
+        if core in _MEANINGFUL_KATAKANA or any(kw in core for kw in _MEANINGFUL_KATAKANA):
+            return False
+        # Elongation, sokuon ending, small vowels, or repeated kana => SFX (e.g. ドキッ, バン, シーン, ドォォン)
+        if core.endswith(("ッ", "ー", "ァ", "ィ", "ゥ", "ェ", "ォ")) or "ー" in core:
+            return True
+        if re.search(r"(.)\1", core):
+            return True
+        if len(core) <= 8:
+            return True
+        return False
+
+    # 3. Japanese Hiragana (no Kanji)
+    if has_hira and not has_kata:
+        base_h = core.rstrip("っぁぃぅぇぉー")
+        if core in _MEANINGFUL_HIRAGANA or base_h in _MEANINGFUL_HIRAGANA:
+            return False
+        if any(w in core for w in _MEANINGFUL_HIRAGANA):
+            return False
+        # Real Hiragana sentences/clauses usually contain grammar endings or >= 5 distinct chars
+        if re.search(r"(?:って|かな|だよ|なの|です|ます|ない|いる|ある|から|けど|して|した|った|んだ)", core):
+            return False
+        # Sighs / stutters / sokuon-ending / short non-lexical Hiragana SFX (e.g. どきっ, びくっ, はぁぁ, わわっ)
+        if core.endswith(("っ", "ぁ", "ぃ", "ぅ", "ぇ", "ぉ", "ー")) or re.search(r"(.)\1{1,}", core):
+            return True
+        if len(core) <= 3:
+            return True
+        return False
+
+    # Mixed Hiragana + Katakana (e.g. どきっ, ドキっと) without Kanji
+    if has_hira and has_kata:
+        if any(w in core for w in _MEANINGFUL_HIRAGANA) or any(w in core for w in _MEANINGFUL_KATAKANA):
+            return False
+        if core.endswith(("っ", "ッ", "ー")) or len(core) <= 5:
+            return True
+        return False
+
+    # 4. Korean Hangul
+    if has_hangul:
+        words = [w.strip(".,!?~\"'()[]") for w in s.split() if w.strip(".,!?~\"'()[]")]
+        if core in _KOREAN_SFX_WORDS or (words and all(w in _KOREAN_SFX_WORDS for w in words)):
+            return True
+        if len(words) >= 2 and any(len(w) >= 2 for w in words):
+            # Multi-word Korean phrase unless every word is a single-syllable SFX
+            if not all(w.upper() in _LATIN_SFX_WORDS or len(w) <= 1 for w in words):
+                return False
+        if len(core) <= 1:
+            return True
+        # Grammar endings/particles signal meaningful Korean text
+        if len(core) >= 4 and re.search(r"[다요야지네고서은는이가을를에의만도면까]$", core):
+            return False
+        if len(core) <= 4 or re.search(r"(.)\1", core):
+            return True
+        return False
+
+    # 5. English / Latin
+    words = [re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", w) for w in s.split()]
+    words = [w for w in words if w]
+    if words:
+        up_words = [w.upper() for w in words]
+        # Every token is a known SFX word (e.g. "BOOM", "THUD", "CLANG CLANG")
+        if all(w in _LATIN_SFX_WORDS for w in up_words):
+            return True
+        # Stretched single scream/sfx word outside bubble (e.g. "AAAAAH", "GRRRRR", "WHOOOOSH")
+        if len(words) == 1 and re.search(r"([A-Za-z])\1{3,}", words[0]):
+            return True
+        # Isolated 1-3 char Latin fragment outside a bubble (e.g. "ZA", "An", "ess", "T?")
+        if len(words) == 1 and len(words[0]) <= 3 and words[0].isascii():
+            valid_3 = {"YES", "NO", "OK", "END", "WHY", "WHO", "HOW", "HEY", "BYE", "DIE", "RUN", "STOP", "HELP", "WAIT"}
+            if words[0].upper() not in valid_3 or conf < 0.70:
+                return True
     return False
 
 

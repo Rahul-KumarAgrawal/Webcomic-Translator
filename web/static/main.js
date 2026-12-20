@@ -316,10 +316,406 @@ async function downloadCBZ(cbzName, btn) {
   }
 }
 
-// ── Drag-and-drop upload ──────────────────────────────────────────────────────
+// ── Drag-and-drop & Folder upload ─────────────────────────────────────────────
+function _naturalCompare(a, b) {
+  return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+}
+
+function _readAllDirectoryEntries(reader) {
+  return new Promise((resolve, reject) => {
+    const allEntries = [];
+    function readBatch() {
+      reader.readEntries(
+        entries => {
+          if (!entries || entries.length === 0) {
+            resolve(allEntries);
+          } else {
+            allEntries.push(...entries);
+            readBatch();
+          }
+        },
+        err => reject(err)
+      );
+    }
+    readBatch();
+  });
+}
+
+async function _collectEntriesCbz(entries) {
+  const items = [];
+  async function walk(entry) {
+    if (!entry) return;
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      if (file && file.name.toLowerCase().endsWith(".cbz")) {
+        const rel = (entry.fullPath || file.name).replace(/^\/+/, "");
+        items.push({ file, relativePath: rel || file.name });
+      }
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const children = await _readAllDirectoryEntries(reader);
+      for (const child of children) {
+        await walk(child);
+      }
+    }
+  }
+  for (const entry of entries) {
+    await walk(entry);
+  }
+  items.sort((a, b) => _naturalCompare(a.relativePath, b.relativePath));
+  return items;
+}
+
+function _collectSetupOptions() {
+  const seriesInput = document.getElementById("series-input");
+  const srcLangSel = document.getElementById("source-lang-select");
+  const tgtLangSel = document.getElementById("target-lang-select");
+  const engineSel = document.getElementById("engine-select");
+  const inpaintSel = document.getElementById("inpaint-engine-select");
+  const forceToggle = document.getElementById("force-retranslate-toggle");
+  const ocrEngineSel = document.getElementById("ocr-engine-select");
+  const detEngineSel = document.getElementById("detection-engine-select");
+  const chunkToggle = document.getElementById("chunk-enable-toggle");
+  const chunkEnabled = chunkToggle ? chunkToggle.checked : false;
+  const superResToggle = document.getElementById("ocr-super-res-toggle");
+  const globalUpscaleModeSelect = document.getElementById("global-upscale-mode");
+  const floatingStyleSel = document.getElementById("floating-text-style-select");
+  const contentModeInput = document.getElementById("content-mode-input");
+  const bubbleSegSel = document.getElementById("bubble-segmenter-select");
+  const textMaskSel = document.getElementById("text-mask-engine-select");
+  const compressToggle = document.getElementById("compress-output-toggle");
+
+  return {
+    rawSeries: seriesInput ? seriesInput.value.trim() : "",
+    srcLang: srcLangSel ? srcLangSel.value : "",
+    tgtLang: tgtLangSel ? tgtLangSel.value || "eng_Latn" : "eng_Latn",
+    engine: engineSel ? engineSel.value || "nllb" : "nllb",
+    ocrEngine: ocrEngineSel ? ocrEngineSel.value : "auto",
+    detEngine: detEngineSel ? detEngineSel.value : "ogkalu_rtdetr",
+    inpaintEngine: inpaintSel ? inpaintSel.value || "lama" : "lama",
+    forceRetranslate: forceToggle ? forceToggle.checked : false,
+    chunkHeight: chunkEnabled ? parseInt(document.getElementById("chunk-height-input")?.value || "0", 10) : 0,
+    chunkOverlap: chunkEnabled ? parseInt(document.getElementById("chunk-overlap-input")?.value || "0", 10) : 0,
+    dynamicPageCut: document.getElementById("dynamic-page-cut-toggle")?.checked ?? true,
+    superResEnabled: superResToggle ? superResToggle.checked : false,
+    upscaleFactor: document.getElementById("ocr-upscale-factor-select")?.value || "2",
+    globalUpscaleMode: globalUpscaleModeSelect ? globalUpscaleModeSelect.value : "none",
+    floatingTextStyle: floatingStyleSel ? floatingStyleSel.value : "default",
+    contentMode: contentModeInput ? contentModeInput.value : "auto",
+    bubbleSegmenter: bubbleSegSel ? bubbleSegSel.value : "default",
+    textMaskEngine: textMaskSel ? textMaskSel.value : "default",
+    compressEnabled: compressToggle ? compressToggle.checked : false,
+    outputFormat: document.getElementById("output-format-select")?.value || "webp",
+    outputQuality: document.getElementById("output-quality-select")?.value || "85",
+  };
+}
+
+function _buildFolderQueuePayload(extra) {
+  const opts = _collectSetupOptions();
+  return Object.assign({
+    series: opts.rawSeries,
+    source_lang: opts.srcLang,
+    target_lang: opts.tgtLang,
+    translation_engine: opts.engine,
+    ocr_engine: opts.ocrEngine,
+    detection_engine: opts.detEngine,
+    inpaint_engine: opts.inpaintEngine,
+    force_retranslate: opts.forceRetranslate,
+    chunk_height: opts.chunkHeight,
+    chunk_overlap: opts.chunkOverlap,
+    dynamic_page_cut: opts.dynamicPageCut,
+    ocr_super_res: opts.superResEnabled,
+    ocr_upscale_factor: opts.upscaleFactor,
+    global_upscale_mode: opts.globalUpscaleMode,
+    compress_output: opts.compressEnabled,
+    output_format: opts.outputFormat,
+    output_quality: opts.outputQuality,
+    floating_text_style: opts.floatingTextStyle,
+    content_mode: opts.contentMode,
+    bubble_segmenter: opts.bubbleSegmenter,
+    text_mask_engine: opts.textMaskEngine,
+  }, extra);
+}
+
+function _describeDroppedFolders(cbzItems) {
+  const folders = Array.from(new Set(
+    cbzItems
+      .map(it => (it.relativePath.includes("/") ? it.relativePath.split("/")[0] : ""))
+      .filter(Boolean)
+  ));
+  if (folders.length > 1) {
+    return `📂 Queuing ${cbzItems.length} CBZ(s) across ${folders.length} folders (${folders.slice(0, 3).join(", ")}${folders.length > 3 ? "..." : ""})`;
+  }
+  if (folders.length === 1) {
+    return `📂 Queuing ${cbzItems.length} CBZ(s) from folder "${folders[0]}" → output/${folders[0]}/`;
+  }
+  return `📂 Queuing ${cbzItems.length} CBZ(s)...`;
+}
+
+function initMultiFolderModal() {
+  const modal = document.getElementById("multi-folder-modal");
+  if (!modal) return;
+
+  const closeBtn = document.getElementById("mfm-close-btn");
+  const cancelBtn = document.getElementById("mfm-cancel-btn");
+  const upBtn = document.getElementById("mfm-up-btn");
+  const pathInput = document.getElementById("mfm-path-input");
+  const goBtn = document.getElementById("mfm-go-btn");
+  const selectAllBtn = document.getElementById("mfm-select-all-btn");
+  const addCurrentBtn = document.getElementById("mfm-add-current-btn");
+  const shortcutsEl = document.getElementById("mfm-shortcuts");
+  const listEl = document.getElementById("mfm-folder-list");
+  const trayEl = document.getElementById("mfm-selected-tray");
+  const countEl = document.getElementById("mfm-selected-count");
+  const clearBtn = document.getElementById("mfm-clear-btn");
+  const queueBtn = document.getElementById("mfm-queue-btn");
+
+  const selectedMap = new Map(); // normalized path -> { path, name }
+  let currentPath = "";
+  let parentPath = "";
+  let currentName = "";
+  let currentDirs = [];
+  let currentCbzCount = 0;
+
+  function renderSelectedTray() {
+    const count = selectedMap.size;
+    if (countEl) countEl.textContent = `Selected folders: ${count}`;
+    if (queueBtn) {
+      queueBtn.disabled = count === 0;
+      queueBtn.textContent = `🚀 Queue Selected Folders (${count})`;
+    }
+    if (!trayEl) return;
+    if (count === 0) {
+      trayEl.innerHTML = `<span class="text-sm text-muted">No folders selected yet. Check folders above to add them here.</span>`;
+      return;
+    }
+    trayEl.innerHTML = "";
+    selectedMap.forEach((info, key) => {
+      const chip = document.createElement("span");
+      chip.className = "folder-chip";
+      chip.title = info.path;
+      chip.innerHTML = `<span>📁 ${escHtml(info.name)}</span><button type="button" aria-label="Remove">✕</button>`;
+      chip.querySelector("button").addEventListener("click", () => {
+        selectedMap.delete(key);
+        renderSelectedTray();
+        renderFolderRows();
+      });
+      trayEl.appendChild(chip);
+    });
+  }
+
+  function toggleFolderSelection(dirObj, checked) {
+    const key = dirObj.path.toLowerCase();
+    if (checked) {
+      selectedMap.set(key, { path: dirObj.path, name: dirObj.name });
+    } else {
+      selectedMap.delete(key);
+    }
+    renderSelectedTray();
+  }
+
+  function renderFolderRows() {
+    if (!listEl) return;
+    if (!currentDirs.length) {
+      listEl.innerHTML = `<div class="text-sm text-muted" style="padding:24px; text-align:center;">No subfolders here.${currentCbzCount > 0 ? ` This folder has ${currentCbzCount} CBZ file(s) — click "➕ Add Current" above to select it.` : ""}</div>`;
+      return;
+    }
+    listEl.innerHTML = "";
+    currentDirs.forEach(d => {
+      const key = d.path.toLowerCase();
+      const isSelected = selectedMap.has(key);
+      const row = document.createElement("div");
+      row.className = `folder-row${isSelected ? " selected" : ""}`;
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = isSelected;
+      cb.disabled = Boolean(d.is_drive);
+      if (d.is_drive) cb.title = "Open drive to select folders inside";
+      cb.addEventListener("change", () => {
+        toggleFolderSelection(d, cb.checked);
+        row.classList.toggle("selected", cb.checked);
+      });
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "folder-row-name";
+      nameEl.textContent = `${d.is_drive ? "💾" : "📁"} ${d.name}`;
+      nameEl.title = `Open ${d.path}`;
+      nameEl.addEventListener("click", () => loadDir(d.path));
+
+      const badge = document.createElement("span");
+      if (d.cbz_count > 0) {
+        badge.className = "badge badge-done";
+        badge.textContent = `${d.cbz_count} CBZ${d.cbz_count === 1 ? "" : "s"}`;
+      } else if (d.has_subdirs) {
+        badge.className = "badge badge-queued";
+        badge.textContent = "Subfolders";
+      } else {
+        badge.className = "badge badge-queued";
+        badge.textContent = "Empty";
+      }
+
+      row.appendChild(cb);
+      row.appendChild(nameEl);
+      row.appendChild(badge);
+      listEl.appendChild(row);
+    });
+  }
+
+  async function loadDir(targetPath) {
+    if (listEl) {
+      listEl.innerHTML = `<div class="text-sm text-muted" style="padding:24px; text-align:center;">⏳ Loading folders...</div>`;
+    }
+    try {
+      const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
+      const resp = await fetch(`/fs/list_dirs${qs}`);
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        showToast(`❌ ${data.error || "Could not open folder"}`, "error");
+        return;
+      }
+      currentPath = data.path || "";
+      parentPath = data.parent || "";
+      currentName = data.name || currentPath;
+      currentDirs = data.dirs || [];
+      currentCbzCount = data.current_cbz_count || 0;
+
+      if (pathInput) pathInput.value = currentPath;
+      if (upBtn) upBtn.disabled = !currentPath;
+      if (addCurrentBtn) {
+        if (currentPath && currentCbzCount > 0) {
+          addCurrentBtn.style.display = "";
+          addCurrentBtn.textContent = `➕ Add Current (${currentCbzCount} CBZ${currentCbzCount === 1 ? "" : "s"})`;
+        } else {
+          addCurrentBtn.style.display = "none";
+        }
+      }
+
+      if (shortcutsEl) {
+        shortcutsEl.innerHTML = "";
+        const drivesBtn = document.createElement("button");
+        drivesBtn.type = "button";
+        drivesBtn.className = "btn btn-outline btn-sm";
+        drivesBtn.textContent = "💻 Drives";
+        drivesBtn.addEventListener("click", () => loadDir(""));
+        shortcutsEl.appendChild(drivesBtn);
+
+        (data.shortcuts || []).forEach(sc => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-outline btn-sm";
+          btn.textContent = sc.label;
+          btn.addEventListener("click", () => loadDir(sc.path));
+          shortcutsEl.appendChild(btn);
+        });
+      }
+
+      renderFolderRows();
+    } catch (err) {
+      if (listEl) {
+        listEl.innerHTML = `<div class="text-danger text-sm" style="padding:24px; text-align:center;">❌ Failed to browse folders: ${escHtml(err.message)}</div>`;
+      }
+    }
+  }
+
+  function openModal() {
+    modal.style.display = "flex";
+    renderSelectedTray();
+    loadDir(currentPath);
+  }
+
+  function closeModal() {
+    modal.style.display = "none";
+  }
+
+  if (closeBtn) closeBtn.addEventListener("click", closeModal);
+  if (cancelBtn) cancelBtn.addEventListener("click", closeModal);
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal) closeModal();
+  });
+
+  if (upBtn) upBtn.addEventListener("click", () => loadDir(parentPath));
+  if (goBtn && pathInput) goBtn.addEventListener("click", () => loadDir(pathInput.value.trim()));
+  if (pathInput) {
+    pathInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        loadDir(pathInput.value.trim());
+      }
+    });
+  }
+
+  if (selectAllBtn) {
+    selectAllBtn.addEventListener("click", () => {
+      const selectable = currentDirs.filter(d => !d.is_drive);
+      if (!selectable.length) return;
+      const allChecked = selectable.every(d => selectedMap.has(d.path.toLowerCase()));
+      selectable.forEach(d => toggleFolderSelection(d, !allChecked));
+      renderFolderRows();
+    });
+  }
+
+  if (addCurrentBtn) {
+    addCurrentBtn.addEventListener("click", () => {
+      if (!currentPath) return;
+      toggleFolderSelection({ path: currentPath, name: currentName || currentPath }, true);
+      showToast(`Added "${currentName}"`, "info");
+    });
+  }
+
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      selectedMap.clear();
+      renderSelectedTray();
+      renderFolderRows();
+    });
+  }
+
+  if (queueBtn) {
+    queueBtn.addEventListener("click", async () => {
+      const folderPaths = Array.from(selectedMap.values()).map(v => v.path);
+      if (!folderPaths.length) return;
+      queueBtn.disabled = true;
+      queueBtn.textContent = "⏳ Queuing...";
+      try {
+        const resp = await fetch("/queue_folders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(_buildFolderQueuePayload({ folder_paths: folderPaths })),
+        });
+        const data = await resp.json();
+        if (data.ok) {
+          showToast(
+            `✅ Queued ${data.queued_count} CBZ(s) across ${data.folder_count} folder(s) → output/<folder>/`,
+            "success"
+          );
+          selectedMap.clear();
+          renderSelectedTray();
+          closeModal();
+        } else {
+          showToast(`❌ ${data.error || "Failed to queue folders"}`, "error");
+        }
+      } catch (err) {
+        showToast(`❌ Queue folders failed: ${err.message}`, "error");
+      } finally {
+        renderSelectedTray();
+      }
+    });
+  }
+
+  window._openMultiFolderModal = openModal;
+}
+
 function initDropZone() {
   const zone = document.getElementById("drop-zone");
   const fileInput = document.getElementById("cbz-file-input");
+  const folderInput = document.getElementById("cbz-folder-input");
+  const selectFilesBtn = document.getElementById("select-files-btn");
+  const selectFolderBtn = document.getElementById("select-folder-btn");
+  const browseMultiBtn = document.getElementById("browse-multi-folders-btn");
+  const browseLocalBtn = document.getElementById("browse-local-folder-btn");
+  const localFolderInput = document.getElementById("local-folder-path-input");
+  const queueFolderBtn = document.getElementById("queue-local-folder-btn");
   const seriesInput = document.getElementById("series-input");
   const srcLangSel = document.getElementById("source-lang-select");
   const tgtLangSel = document.getElementById("target-lang-select");
@@ -327,6 +723,8 @@ function initDropZone() {
   const inpaintSel = document.getElementById("inpaint-engine-select");
   const forceToggle = document.getElementById("force-retranslate-toggle");
   if (!zone) return;
+
+  initMultiFolderModal();
 
   // Manhwa chunk toggle visibility
   const chunkToggle = document.getElementById("chunk-enable-toggle");
@@ -351,8 +749,63 @@ function initDropZone() {
     if (compressRerenderToggle) compressRerenderToggle.addEventListener("change", syncOptsVisibility);
   }
 
-  zone.addEventListener("click", () => fileInput.click());
-  fileInput.addEventListener("change", () => uploadFiles(fileInput.files, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle));
+  zone.addEventListener("click", (e) => {
+    if (
+      e.target.closest("#select-folder-btn")
+      || e.target.closest("#select-files-btn")
+      || e.target.closest("#browse-multi-folders-btn")
+    ) return;
+    fileInput.click();
+  });
+  if (selectFilesBtn) {
+    selectFilesBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      fileInput.click();
+    });
+  }
+  if (selectFolderBtn && folderInput) {
+    selectFolderBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      folderInput.click();
+    });
+  }
+  [browseMultiBtn, browseLocalBtn].forEach(btn => {
+    if (!btn) return;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (typeof window._openMultiFolderModal === "function") {
+        window._openMultiFolderModal();
+      }
+    });
+  });
+
+  fileInput.addEventListener("change", () => {
+    const items = Array.from(fileInput.files || [])
+      .map(file => ({ file, relativePath: file.name }))
+      .sort((a, b) => _naturalCompare(a.relativePath, b.relativePath));
+    fileInput.value = "";
+    uploadFiles(items, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle);
+  });
+
+  if (folderInput) {
+    folderInput.addEventListener("change", () => {
+      const allFiles = Array.from(folderInput.files || []);
+      const cbzItems = allFiles
+        .filter(f => f.name.toLowerCase().endsWith(".cbz"))
+        .map(file => ({
+          file,
+          relativePath: (file.webkitRelativePath || file.name).replace(/^\/+/, ""),
+        }))
+        .sort((a, b) => _naturalCompare(a.relativePath, b.relativePath));
+      folderInput.value = "";
+      if (cbzItems.length === 0) {
+        showToast("No .cbz files found in the selected folder.", "error");
+        return;
+      }
+      showToast(_describeDroppedFolders(cbzItems), "info");
+      uploadFiles(cbzItems, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle);
+    });
+  }
 
   ["dragenter", "dragover"].forEach(evt => {
     zone.addEventListener(evt, e => { e.preventDefault(); zone.classList.add("drag-over"); });
@@ -360,58 +813,145 @@ function initDropZone() {
   ["dragleave", "drop"].forEach(evt => {
     zone.addEventListener(evt, e => { e.preventDefault(); zone.classList.remove("drag-over"); });
   });
-  zone.addEventListener("drop", e => {
-    uploadFiles(e.dataTransfer.files, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle);
+  zone.addEventListener("drop", async (e) => {
+    const dt = e.dataTransfer;
+    if (!dt) return;
+
+    // Capture webkitGetAsEntry synchronously before any await
+    const rawItems = dt.items ? Array.from(dt.items) : [];
+    const entries = rawItems
+      .map(it => (typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null))
+      .filter(Boolean);
+
+    if (entries.length > 0 && entries.some(en => en.isDirectory)) {
+      try {
+        const cbzItems = await _collectEntriesCbz(entries);
+        if (cbzItems.length === 0) {
+          showToast("No .cbz files found in the dropped folder(s).", "error");
+          return;
+        }
+        showToast(_describeDroppedFolders(cbzItems), "info");
+        uploadFiles(cbzItems, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle);
+        return;
+      } catch (err) {
+        console.warn("Folder drop traversal failed, falling back to DataTransfer.files:", err);
+      }
+    }
+
+    const fallbackItems = Array.from(dt.files || [])
+      .map(file => ({
+        file,
+        relativePath: (file.webkitRelativePath || file.name).replace(/^\/+/, ""),
+      }))
+      .sort((a, b) => _naturalCompare(a.relativePath, b.relativePath));
+    uploadFiles(fallbackItems, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle);
   });
+
+  async function queueLocalFolder() {
+    if (!localFolderInput) return;
+    const rawVal = localFolderInput.value.trim();
+    const folderPaths = rawVal
+      .replace(/;/g, "\n")
+      .split(/\r?\n/)
+      .map(s => s.trim().replace(/^["']|["']$/g, ""))
+      .filter(Boolean);
+    if (!folderPaths.length) {
+      showToast("Please enter one or more local folder paths.", "error");
+      return;
+    }
+    if (queueFolderBtn) {
+      queueFolderBtn.disabled = true;
+      queueFolderBtn.textContent = "⏳ Queuing...";
+    }
+    try {
+      const resp = await fetch("/queue_folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(_buildFolderQueuePayload({ folder_paths: folderPaths })),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        if (data.folder_count > 1) {
+          showToast(
+            `✅ Queued ${data.queued_count} CBZ(s) across ${data.folder_count} folders → output/<folder>/`,
+            "success"
+          );
+        } else {
+          showToast(
+            `✅ Queued ${data.queued_count} CBZ(s) from "${data.folder_name}" → output/${data.folder_name}/`,
+            "success"
+          );
+        }
+        localFolderInput.value = "";
+      } else {
+        showToast(`❌ ${data.error || "Failed to queue folder(s)"}`, "error");
+      }
+    } catch (err) {
+      showToast(`❌ Queue folder failed: ${err.message}`, "error");
+    } finally {
+      if (queueFolderBtn) {
+        queueFolderBtn.disabled = false;
+        queueFolderBtn.textContent = "🚀 Queue Folder(s)";
+      }
+    }
+  }
+
+  if (queueFolderBtn) {
+    queueFolderBtn.addEventListener("click", queueLocalFolder);
+  }
+  if (localFolderInput) {
+    localFolderInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        queueLocalFolder();
+      }
+    });
+  }
 }
 
 async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel, inpaintSel, forceToggle) {
   if (!files || files.length === 0) return;
-  const series = seriesInput ? seriesInput.value.trim() || "Unknown" : "Unknown";
-  const srcLang = srcLangSel ? srcLangSel.value : "";
-  const tgtLang = tgtLangSel ? tgtLangSel.value || "eng_Latn" : "eng_Latn";
-  const engine = engineSel ? engineSel.value || "nllb" : "nllb";
+  const opts = _collectSetupOptions();
+  const rawSeries = opts.rawSeries;
+  const srcLang = opts.srcLang;
+  const tgtLang = opts.tgtLang;
+  const engine = opts.engine;
+  const inpaintEngine = opts.inpaintEngine;
+  const forceRetranslate = opts.forceRetranslate;
+  const ocrEngine = opts.ocrEngine;
+  const detEngine = opts.detEngine;
+  const chunkHeight = opts.chunkHeight;
+  const chunkOverlap = opts.chunkOverlap;
+  const dynamicPageCut = opts.dynamicPageCut;
+  const superResEnabled = opts.superResEnabled;
+  const upscaleFactor = opts.upscaleFactor;
+  const globalUpscaleMode = opts.globalUpscaleMode;
+  const floatingTextStyle = opts.floatingTextStyle;
+  const contentMode = opts.contentMode;
+  const bubbleSegmenter = opts.bubbleSegmenter;
+  const textMaskEngine = opts.textMaskEngine;
+  const compressEnabled = opts.compressEnabled;
+  const outputFormat = opts.outputFormat;
+  const outputQuality = opts.outputQuality;
 
-  const inpaintEngine = inpaintSel ? inpaintSel.value || "lama" : "lama";
-  const forceRetranslate = forceToggle ? forceToggle.checked : false;
-  const ocrEngineSel = document.getElementById("ocr-engine-select");
-  const ocrEngine = ocrEngineSel ? ocrEngineSel.value : "auto";
-  const detEngineSel = document.getElementById("detection-engine-select");
-  const detEngine = detEngineSel ? detEngineSel.value : "ogkalu_rtdetr";
+  let detectApiAvailable = true;
 
-  // Manhwa chunking
-  const chunkToggle = document.getElementById("chunk-enable-toggle");
-  const chunkEnabled = chunkToggle ? chunkToggle.checked : false;
-  const chunkHeight = chunkEnabled ? parseInt(document.getElementById("chunk-height-input")?.value || "0", 10) : 0;
-  const chunkOverlap = chunkEnabled ? parseInt(document.getElementById("chunk-overlap-input")?.value || "0", 10) : 0;
-  const dynamicPageCut = document.getElementById("dynamic-page-cut-toggle")?.checked ?? true;
+  for (const item of files) {
+    const file = item && item.file ? item.file : item;
+    const relativePath = item && item.relativePath ? item.relativePath : (file.webkitRelativePath || file.name);
 
-  // OCR Quality
-  const superResToggle = document.getElementById("ocr-super-res-toggle");
-  const superResEnabled = superResToggle ? superResToggle.checked : false;
-  const upscaleFactor = document.getElementById("ocr-upscale-factor-select")?.value || "2";
-  const globalUpscaleModeSelect = document.getElementById("global-upscale-mode");
-  const globalUpscaleMode = globalUpscaleModeSelect ? globalUpscaleModeSelect.value : "none";
-
-  const floatingStyleSel = document.getElementById("floating-text-style-select");
-  const floatingTextStyle = floatingStyleSel ? floatingStyleSel.value : "default";
-
-  // Output compression
-  const compressToggle = document.getElementById("compress-output-toggle");
-  const compressEnabled = compressToggle ? compressToggle.checked : false;
-  const outputFormat = document.getElementById("output-format-select")?.value || "webp";
-  const outputQuality = document.getElementById("output-quality-select")?.value || "85";
-
-  for (const file of files) {
     if (!file.name.toLowerCase().endsWith(".cbz")) {
       showToast(`Skipped ${file.name} — only .cbz files accepted.`, "error");
       continue;
     }
 
+    const folderPrefix = relativePath.includes("/") ? relativePath.split("/")[0] : "";
+    const series = rawSeries || folderPrefix || "Unknown";
+
     let finalSrcLang = srcLang;
     let finalOcrEngine = ocrEngine;
 
-    if (srcLang === "") {
+    if (srcLang === "" && detectApiAvailable) {
       try {
         showToast(`🔍 Detecting language for ${file.name}...`, "info");
         const detectFd = new FormData();
@@ -463,6 +1003,7 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
           }
         }
       } catch (err) {
+        detectApiAvailable = false;
         console.warn("Frontend auto-detect preflight failed (normal on Vercel), backend will handle it automatically.");
       }
     }
@@ -474,6 +1015,7 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
 
     const fd = new FormData();
     fd.append("cbz_file", file);
+    fd.append("relative_path", relativePath);
     fd.append("series", series);
     fd.append("source_lang", finalSrcLang);
     fd.append("target_lang", tgtLang);
@@ -492,12 +1034,15 @@ async function uploadFiles(files, seriesInput, srcLangSel, tgtLangSel, engineSel
     fd.append("output_format", outputFormat);
     fd.append("output_quality", outputQuality);
     fd.append("floating_text_style", floatingTextStyle);
+    fd.append("content_mode", contentMode);
+    fd.append("bubble_segmenter", bubbleSegmenter);
+    fd.append("text_mask_engine", textMaskEngine);
 
     try {
       const resp = await fetch("/upload", { method: "POST", body: fd });
       const data = await resp.json();
       if (data.ok) {
-        showToast(`Queued: ${file.name}`, "success");
+        showToast(`Queued: ${data.cbz_name || relativePath}`, "success");
       } else {
         showToast(`Upload error: ${data.error}`, "error");
       }
@@ -1253,6 +1798,113 @@ function initFloatingStyleControl() {
   });
 }
 
+function _applyContentModeUI(mode) {
+  const norm = (mode === "manga" || mode === "manhwa") ? mode : "auto";
+  const bar = document.getElementById("content-mode-bar");
+  const hint = document.getElementById("content-mode-hint");
+  const hidden = document.getElementById("content-mode-input");
+  if (hidden) hidden.value = norm;
+  if (bar) {
+    bar.classList.remove("mode-manga", "mode-manhwa");
+    if (norm === "manga") bar.classList.add("mode-manga");
+    if (norm === "manhwa") bar.classList.add("mode-manhwa");
+  }
+  document.querySelectorAll(".mode-btn").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.mode === norm);
+  });
+  if (hint) {
+    const hints = {
+      auto: "Auto Mode: Balanced detection, masking & alignment for mixed comics (uses your selected detection engine).",
+      manga: "Manga Mode: Screentone/speedline noise rejection, tight oval bubble masking & vertical-to-horizontal fill (uses your selected detection engine).",
+      manhwa: "Manhwa Mode: Strip chunking ON, anti-bleed color masking & balanced layout (uses your selected detection engine).",
+    };
+    hint.textContent = hints[norm];
+  }
+}
+
+function initContentModeControl() {
+  const bar = document.getElementById("content-mode-bar");
+  if (!bar) return;
+  const chunkToggle = document.getElementById("chunk-enable-toggle");
+  const chunkOpts = document.getElementById("chunk-options");
+  const chunkH = document.getElementById("chunk-height-input");
+  const chunkO = document.getElementById("chunk-overlap-input");
+  const dynCut = document.getElementById("dynamic-page-cut-toggle");
+
+  bar.querySelectorAll(".mode-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const mode = btn.dataset.mode || "auto";
+      _applyContentModeUI(mode);
+      try {
+        const resp = await fetch("/settings/content_mode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content_mode: mode }),
+        });
+        const data = await resp.json();
+        if (data.ok) {
+          _applyContentModeUI(data.content_mode);
+          if (chunkToggle) {
+            chunkToggle.checked = Boolean(data.manhwa_chunking);
+            if (chunkOpts) chunkOpts.style.display = chunkToggle.checked ? "" : "none";
+          }
+          if (chunkH && data.chunk_height) chunkH.value = data.chunk_height;
+          if (chunkO && data.chunk_overlap !== undefined) chunkO.value = data.chunk_overlap;
+          if (dynCut && data.dynamic_page_cut !== undefined) dynCut.checked = Boolean(data.dynamic_page_cut);
+
+          const labelMap = {
+            auto: "Auto Mode",
+            manga: "Manga Mode (Anti-Hallucination & Tight Masking)",
+            manhwa: "Manhwa Mode (Strip Chunking & Anti-Bleed Masking)",
+          };
+          showToast(`🎯 Switched to ${labelMap[data.content_mode] || data.content_mode}`, "success");
+        }
+      } catch (err) {
+        showToast(`Failed to switch mode: ${err.message}`, "error");
+      }
+    });
+  });
+}
+
+function initMaskModelControls() {
+  const bSel = document.getElementById("bubble-segmenter-select");
+  const tSel = document.getElementById("text-mask-engine-select");
+  if (bSel) {
+    bSel.addEventListener("change", async () => {
+      try {
+        const resp = await fetch("/settings/mask_models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ bubble_segmenter: bSel.value }),
+        });
+        const data = await resp.json();
+        if (data.ok) {
+          showToast(`🫧 Bubble Shape Model: ${data.bubble_segmenter === "yolo11m_seg" ? "YOLO11m-seg (MangaSeg 1024px)" : "Standard"}`, "success");
+        }
+      } catch (err) {
+        showToast(`Failed to save bubble model: ${err.message}`, "error");
+      }
+    });
+  }
+  if (tSel) {
+    tSel.addEventListener("change", async () => {
+      try {
+        const resp = await fetch("/settings/mask_models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text_mask_engine: tSel.value }),
+        });
+        const data = await resp.json();
+        if (data.ok) {
+          showToast(`🎯 Text Pixel Mask: ${data.text_mask_engine === "manga_text_seg_2025" ? "Manga-Text-Seg-2025 (UNet++)" : "Standard"}`, "success");
+        }
+      } catch (err) {
+        showToast(`Failed to save text mask model: ${err.message}`, "error");
+      }
+    });
+  }
+}
+
 // ── Delete Output ─────────────────────────────────────────────────────────────
 function initDeleteOutput() {
   document.querySelectorAll(".delete-output-btn").forEach(btn => {
@@ -1292,12 +1944,46 @@ function initDeleteOutput() {
 }
 
 // ── Bulk LLM Translation (Manual) ─────────────────────────────────────────────
+function _copyTextWithFallback(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text).catch(() => _execCommandCopy(text));
+  }
+  return _execCommandCopy(text);
+}
+
+function _execCommandCopy(text) {
+  return new Promise((resolve, reject) => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    try {
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) resolve();
+      else reject(new Error("Browser blocked clipboard copy"));
+    } catch (err) {
+      document.body.removeChild(ta);
+      reject(err);
+    }
+  });
+}
+
 function initBulkLLMTranslator() {
   const btnCopy = document.getElementById("btn-copy-prompt");
   const btnApply = document.getElementById("btn-apply-bulk");
   const btnCancel = document.getElementById("btn-cancel-bulk");
   const txtResult = document.getElementById("bulk-llm-result");
   if (!btnCopy || !btnApply || !txtResult) return;
+  if (btnCopy.dataset.bound === "1") return;
+  btnCopy.dataset.bound = "1";
 
   let isCancelled = false;
   if (btnCancel) {
@@ -1322,13 +2008,14 @@ function initBulkLLMTranslator() {
       if (card.dataset.ignored === "true") {
         prompt += `${num}. \n`;
       } else {
-        const srcText = card.querySelector(".bubble-source-text").innerText.replace(/\n /g, "").trim();
+        const srcEl = card.querySelector(".bubble-source-text");
+        const srcText = (srcEl ? srcEl.innerText : (card.dataset.sourceText || "")).replace(/\n /g, "").trim();
         prompt += `${num}. ${srcText}\n`;
       }
     });
 
-    navigator.clipboard.writeText(prompt).then(() => {
-      showToast("📋 Prompt copied! Paste it into ChatGPT.", "success");
+    _copyTextWithFallback(prompt).then(() => {
+      showToast(`📋 Copied ${allCards.length} bubbles! Paste into ChatGPT.`, "success");
     }).catch(err => {
       showToast(`Failed to copy: ${err}`, "error");
     });
@@ -1804,6 +2491,9 @@ async function initSettingsLoader() {
     setSelect("ocr_engine", cfg.ocr_engine);
     setSelect("auto_detect_engine", cfg.auto_detect_engine === "local" ? "local_paddle" : cfg.auto_detect_engine);
     setSelect("detection_engine", cfg.detection_engine);
+    setSelect("content_mode", cfg.content_mode || "auto");
+    setSelect("bubble_segmenter", cfg.bubble_segmenter || "default");
+    setSelect("text_mask_engine", cfg.text_mask_engine || "default");
     setSelect("inpaint_engine", cfg.inpaint_engine);
     setSelect("source_lang", cfg.source_lang);
     setSelect("target_lang", cfg.target_lang);
@@ -1909,6 +2599,9 @@ async function initHomeDefaults() {
 
     setById("ocr-engine-select", cfg.ocr_engine);
     setById("detection-engine-select", cfg.detection_engine);
+    if (cfg.content_mode !== undefined) _applyContentModeUI(cfg.content_mode);
+    setById("bubble-segmenter-select", cfg.bubble_segmenter || "default");
+    setById("text-mask-engine-select", cfg.text_mask_engine || "default");
     setById("inpaint-engine-select", cfg.inpaint_engine);
     setById("floating-text-style-select", cfg.floating_text_style);
     setById("engine-select", cfg.translation_engine);
@@ -2219,6 +2912,8 @@ document.addEventListener("DOMContentLoaded", () => {
   initRerender();
   initCompressionControls();
   initFloatingStyleControl();
+  initContentModeControl();
+  initMaskModelControls();
   initBulkLLMTranslator();
   initSearchableSelects();
   initAutodetect();

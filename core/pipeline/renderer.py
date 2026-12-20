@@ -84,17 +84,29 @@ class RendererMixin:
             font_path = font_cfg.get("family", None)
 
             other_regions = [r for r in active_regions if r is not region]
+            content_mode = str(self.cfg.get("content_mode", "auto") or "auto").strip().lower()
             row_spans = self._build_bubble_row_spans(
-                region, use_full_bubble=True, other_regions=other_regions, img_w=result.width, img_gray=img_gray_arr
+                region,
+                use_full_bubble=True,
+                other_regions=other_regions,
+                img_w=result.width,
+                img_gray=img_gray_arr,
+                content_mode=content_mode,
             )
             font_size = (
-                self._auto_font_size(region, region.translated_text, font_path, row_spans=row_spans)
+                self._auto_font_size(
+                    region, region.translated_text, font_path, row_spans=row_spans, content_mode=content_mode
+                )
                 if size_setting == "auto"
                 else int(size_setting)
             )
 
             bg_color = self._detect_bubble_bg_color(result, region)
-            is_floating = getattr(region, "bubble_id", -1) == -1 and region.mask_pts is None
+            is_floating = (
+                getattr(region, "bubble_id", -1) == -1
+                and region.mask_pts is None
+                and not getattr(region, "is_bubble_text", False)
+            )
             if is_floating and floating_style == "box_border":
                 cleaned_info = getattr(region, "_box_border_cleaned", None)
                 if cleaned_info is not None:
@@ -121,6 +133,10 @@ class RendererMixin:
             if draw_box_border and img_gray_arr is not None:
                 if self._has_enclosing_box_border(img_gray_arr, region.x, region.y, region.x + region.w, region.y + region.h):
                     draw_box_border = False
+                elif self._is_inside_existing_speech_bubble(
+                    img_gray_arr, region, other_regions=other_regions
+                ):
+                    draw_box_border = False
 
             font = self._load_font(font_path, font_size)
             self._draw_text_in_bubble(
@@ -135,6 +151,7 @@ class RendererMixin:
                 box_border=draw_box_border,
                 box_bg_color=bg_color,
                 img_size=result.size,
+                font_path=font_path,
             )
 
         return result
@@ -164,6 +181,120 @@ class RendererMixin:
         if rx1_b - rx0 >= 2 and float(np.max(np.mean(gray[max(0, ry1) : min(img_h, ry2), rx0:rx1_b] < 105, axis=0))) >= 0.80:
             sides += 1
         return sides >= 3
+
+    @staticmethod
+    def _is_inside_existing_speech_bubble(
+        gray: np.ndarray,
+        region: BubbleRegion,
+        other_regions: Optional[List[BubbleRegion]] = None,
+    ) -> bool:
+        """
+        Return True when a seemingly 'floating' text block actually sits inside an existing
+        light/white speech bubble (e.g. spiky shout bubble, edge-clipped bubble, or shared
+        bubble whose mask was missing/stripped) so we do NOT stamp a box_border inside it.
+        """
+        img_h, img_w = gray.shape[:2]
+        rx1 = max(0, min(img_w - 1, region.x))
+        ry1 = max(0, min(img_h - 1, region.y))
+        rx2 = max(rx1 + 1, min(img_w, region.x + region.w))
+        ry2 = max(ry1 + 1, min(img_h, region.y + region.h))
+        rw, rh = rx2 - rx1, ry2 - ry1
+        if rw < 10 or rh < 10:
+            return False
+
+        # Only suppress box_border when the region already sits on a clean light/white bubble interior
+        patch = gray[ry1:ry2, rx1:rx2]
+        if float(np.median(patch)) < 205.0:
+            return False
+
+        # Check 1: Shares an uninterrupted bright white interior directly with a nearby in-bubble region
+        if other_regions:
+            rcx, rcy = (rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5
+            for o in other_regions:
+                if getattr(o, "bubble_id", -1) == -1 and o.mask_pts is None:
+                    continue
+                ocx, ocy = o.x + o.w * 0.5, o.y + o.h * 0.5
+                dist = float(np.hypot(ocx - rcx, ocy - rcy))
+                max_gap = max(rw, rh, o.w, o.h) * 1.4
+                if dist > max_gap:
+                    continue
+                # Sample line segment between the outer facing edges (skip interiors that may have drawn text)
+                gx_gap = max(o.x - rx2, rx1 - (o.x + o.w))
+                gy_gap = max(o.y - ry2, ry1 - (o.y + o.h))
+                if max(gx_gap, gy_gap) <= 60:
+                    # Check gap strip between boxes is clean light white with no dark dividing panel line
+                    if gy_gap >= gx_gap and gy_gap >= 0:
+                        top_r, bot_r = (region, o) if ry1 <= o.y else (o, region)
+                        sy1 = max(0, min(img_h - 1, top_r.y + top_r.h))
+                        sy2 = max(sy1 + 1, min(img_h, bot_r.y))
+                        sx1 = max(0, max(rx1, o.x))
+                        sx2 = min(img_w, min(rx2, o.x + o.w))
+                    else:
+                        lft_r, rgt_r = (region, o) if rx1 <= o.x else (o, region)
+                        sx1 = max(0, min(img_w - 1, lft_r.x + lft_r.w))
+                        sx2 = max(sx1 + 1, min(img_w, rgt_r.x))
+                        sy1 = max(0, max(ry1, o.y))
+                        sy2 = min(img_h, min(ry2, o.y + o.h))
+                    if sx2 > sx1 and sy2 > sy1:
+                        gap_strip = gray[sy1:sy2, sx1:sx2]
+                        if float(np.min(gap_strip)) >= 145.0 and float(np.mean(gap_strip >= 200.0)) >= 0.85:
+                            return True
+
+        # Check 2: 8-direction ray-cast from outer rim of region for enclosing dark spiky/curved bubble outline
+        # (rays hitting a page edge while staying pure white count as clipped-bubble side when paired with dark top/bottom).
+        max_reach = min(280, max(120, int(max(rw, rh) * 1.4)))
+        cx_m = (rx1 + rx2) * 0.5
+        cy_m = (ry1 + ry2) * 0.5
+        dirs = [
+            (0.0, -1.0, cx_m, float(ry1 - 1)),       # up
+            (0.0, 1.0, cx_m, float(ry2)),            # down
+            (-1.0, 0.0, float(rx1 - 1), cy_m),       # left
+            (1.0, 0.0, float(rx2), cy_m),            # right
+            (-0.707, -0.707, float(rx1), float(ry1)),
+            (0.707, -0.707, float(rx2 - 1), float(ry1)),
+            (-0.707, 0.707, float(rx1), float(ry2 - 1)),
+            (0.707, 0.707, float(rx2 - 1), float(ry2 - 1)),
+        ]
+        outline_hits = 0
+        clipped_side_hits = 0
+        cardinal_hits = 0
+        for idx_d, (dx, dy, sx, sy) in enumerate(dirs):
+            hit_dark = False
+            hit_edge = False
+            stayed_white = True
+            # Start just outside bbox so we don't hit rendered text inside region itself
+            for step in range(4, max_reach, 3):
+                px = int(round(sx + dx * step))
+                py = int(round(sy + dy * step))
+                if px < 0 or px >= img_w or py < 0 or py >= img_h:
+                    if stayed_white:
+                        hit_edge = True
+                    break
+                val = float(gray[py, px])
+                if val < 115.0:
+                    # Must hit a real dark outline (not isolated tiny speck): check small 3x3 minimum
+                    y0, y1 = max(0, py - 1), min(img_h, py + 2)
+                    x0, x1 = max(0, px - 1), min(img_w, px + 2)
+                    if float(np.mean(gray[y0:y1, x0:x1] < 130.0)) >= 0.30:
+                        hit_dark = True
+                        break
+                elif val < 185.0:
+                    stayed_white = False
+            if hit_dark:
+                outline_hits += 1
+                if idx_d < 4:
+                    cardinal_hits += 1
+            elif hit_edge and idx_d in (2, 3):
+                clipped_side_hits += 1
+
+        # Strongly enclosed by spiky/curved outline (either full bubble or edge-clipped shout bubble)
+        if outline_hits >= 6:
+            return True
+        if cardinal_hits >= 3 and outline_hits >= 5:
+            return True
+        if (cardinal_hits + clipped_side_hits) >= 4 and outline_hits >= 4:
+            return True
+        return False
 
     def _detect_bubble_bg_color(self, image: Image.Image, region: BubbleRegion) -> tuple:
         """Detect the dominant RGB inside an already-inpainted bubble region."""
@@ -242,6 +373,7 @@ class RendererMixin:
         other_regions: Optional[List[BubbleRegion]] = None,
         img_w: Optional[int] = None,
         img_gray: Optional[np.ndarray] = None,
+        content_mode: str = "auto",
     ) -> Optional[dict]:
         """Compute eroded interior (left_x, right_x) spans per local row y inside region.mask_pts."""
         if region.mask_pts is None or len(region.mask_pts) < 3 or region.w <= 8 or region.h <= 8:
@@ -301,7 +433,8 @@ class RendererMixin:
             poly_mask = np.zeros((bh, bw), dtype=np.uint8)
             cv2.fillPoly(poly_mask, [local_pts], 255)
 
-            erode_px = max(8, min(16, int(min(bw, bh) * 0.055)))
+            max_erode = 10 if content_mode == "manhwa" else 12
+            erode_px = max(3, min(max_erode, int(round(min(bw, bh) * 0.06))))
             k = erode_px * 2 + 1
             interior = cv2.erode(
                 poly_mask,
@@ -336,7 +469,7 @@ class RendererMixin:
                     g_sub = img_gray[py1:py2, px1:px2]
                     u_sub = union_mask[py1 - base_y : py2 - base_y, px1 - base_x : px2 - base_x]
                     clean_bin = ((g_sub >= 145.0) & (u_sub > 0)).astype(np.uint8)
-                    ek = max(5, min(erode_px, 12)) * 2 + 1
+                    ek = max(3, min(erode_px, 10)) * 2 + 1
                     clean_bin = cv2.erode(clean_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek, ek)))
                     n_cl, lbl_cl = cv2.connectedComponents(clean_bin, connectivity=8)
                     if n_cl > 1:
@@ -351,6 +484,74 @@ class RendererMixin:
                                 new_interior = np.zeros_like(interior)
                                 new_interior[py1 - base_y : py2 - base_y, px1 - base_x : px2 - base_x] = real_int
                                 interior = new_interior
+
+                                # Safe bounded interior expansion: if mask_pts stopped short of the real dark
+                                # bubble outline (e.g. tight around original narrow vertical text), expand strictly
+                                # into contiguous clean white interior pixels enclosed on all sides.
+                                pad_exp_x = min(140, max(48, int(round(bw * 0.90))))
+                                pad_exp_y = min(90, max(36, int(round(bh * 0.60))))
+                                ex1 = max(0, base_x - pad_exp_x)
+                                ey1 = max(0, base_y - pad_exp_y)
+                                ex2 = min(gw, base_x + bw + pad_exp_x)
+                                ey2 = min(gh, base_y + bh + pad_exp_y)
+                                if (ex2 - ex1) > bw + 4 or (ey2 - ey1) > bh + 4:
+                                    e_gray = img_gray[ey1:ey2, ex1:ex2]
+                                    e_clean = (e_gray >= 155.0).astype(np.uint8)
+                                    e_er = cv2.erode(e_clean, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek, ek)))
+                                    n_ec, lbl_ec = cv2.connectedComponents(e_er, connectivity=8)
+                                    if n_ec > 1:
+                                        sr_x0 = max(0, rx0 - ex1)
+                                        sr_y0 = max(0, ry0 - ey1)
+                                        sr_x1 = max(sr_x0 + 1, min(ex2 - ex1, rx1 - ex1))
+                                        sr_y1 = max(sr_y0 + 1, min(ey2 - ey1, ry1 - ey1))
+                                        e_seeds = [int(l) for l in np.unique(lbl_ec[sr_y0:sr_y1, sr_x0:sr_x1]) if l > 0]
+                                        if e_seeds:
+                                            e_int = np.isin(lbl_ec, e_seeds).astype(np.uint8) * 255
+                                            eh_e, ew_e = e_int.shape
+                                            # If a large oval extends slightly past pad_exp, widen once up to 220px
+                                            t_top = ey1 > 0 and bool(np.any(e_int[0, :] > 0))
+                                            t_bot = ey2 < gh and bool(np.any(e_int[eh_e - 1, :] > 0))
+                                            t_lft = ex1 > 0 and bool(np.any(e_int[:, 0] > 0))
+                                            t_rgt = ex2 < gw and bool(np.any(e_int[:, ew_e - 1] > 0))
+                                            if (t_top or t_bot or t_lft or t_rgt) and (int(t_top) + int(t_bot) + int(t_lft) + int(t_rgt)) <= 2:
+                                                nex1 = max(0, ex1 - (80 if t_lft else 0))
+                                                ney1 = max(0, ey1 - (60 if t_top else 0))
+                                                nex2 = min(gw, ex2 + (80 if t_rgt else 0))
+                                                ney2 = min(gh, ey2 + (60 if t_bot else 0))
+                                                if (nex1, ney1, nex2, ney2) != (ex1, ey1, ex2, ey2):
+                                                    ex1, ey1, ex2, ey2 = nex1, ney1, nex2, ney2
+                                                    e_gray = img_gray[ey1:ey2, ex1:ex2]
+                                                    e_er = cv2.erode(
+                                                        (e_gray >= 155.0).astype(np.uint8),
+                                                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek, ek)),
+                                                    )
+                                                    n_ec, lbl_ec = cv2.connectedComponents(e_er, connectivity=8)
+                                                    sr_x0 = max(0, rx0 - ex1)
+                                                    sr_y0 = max(0, ry0 - ey1)
+                                                    sr_x1 = max(sr_x0 + 1, min(ex2 - ex1, rx1 - ex1))
+                                                    sr_y1 = max(sr_y0 + 1, min(ey2 - ey1, ry1 - ey1))
+                                                    e_seeds = [int(l) for l in np.unique(lbl_ec[sr_y0:sr_y1, sr_x0:sr_x1]) if l > 0]
+                                                    if e_seeds:
+                                                        e_int = np.isin(lbl_ec, e_seeds).astype(np.uint8) * 255
+                                                        eh_e, ew_e = e_int.shape
+                                                        t_top = ey1 > 0 and bool(np.any(e_int[0, :] > 0))
+                                                        t_bot = ey2 < gh and bool(np.any(e_int[eh_e - 1, :] > 0))
+                                                        t_lft = ex1 > 0 and bool(np.any(e_int[:, 0] > 0))
+                                                        t_rgt = ex2 < gw and bool(np.any(e_int[:, ew_e - 1] > 0))
+                                            # Reject only if expanded interior leaks past unclipped outer edges (borderless bubble)
+                                            touches_outer = t_top or t_bot or t_lft or t_rgt
+                                            if not touches_outer:
+                                                exp_area = int(np.sum(e_int > 0))
+                                                cur_area = max(1, int(np.sum(interior > 0)))
+                                                if cur_area * 1.04 < exp_area <= cur_area * 5.5:
+                                                    # Re-anchor coordinate frame so downstream neck-pinch & Voronoi align cleanly
+                                                    ox_shift = base_x - ex1
+                                                    oy_shift = base_y - ey1
+                                                    new_poly = np.zeros((eh_e, ew_e), dtype=np.uint8)
+                                                    new_poly[oy_shift : oy_shift + bh, ox_shift : ox_shift + bw] = poly_mask
+                                                    poly_mask = new_poly
+                                                    interior = e_int
+                                                    base_x, base_y, bw, bh = ex1, ey1, ew_e, eh_e
                 elif r_patch.size > 0:
                     # Dark/colored stat boxes or gradient bubbles where mask_pts cut diagonally through region.bbox:
                     # recover uncovered non-border pixels inside region.bbox so wrapped text isn't pinched sideways.
@@ -416,52 +617,144 @@ class RendererMixin:
                 if np.max(opened) > 0:
                     interior = opened
 
-            # Partition shared figure-8 bubbles cleanly and avoid overlapping neighbor bubbles
+            # Partition shared figure-8 / stepped bubbles cleanly and avoid overlapping neighbor bubbles
             if use_full_bubble and other_regions:
                 same_group = [
                     r for r in [region] + list(other_regions) if RendererMixin._same_bubble_mask(region.mask_pts, r.mask_pts)
                 ]
                 diff_others = [r for r in other_regions if not RendererMixin._same_bubble_mask(region.mask_pts, r.mask_pts)]
 
+                base_x2, base_y2 = base_x + bw, base_y + bh
+                ax1, ay1, ax2, ay2 = region.x, region.y, region.x + region.w, region.y + region.h
+                acx, acy = region.x + region.w * 0.5, region.y + region.h * 0.5
+                gy_grid = None
+                gx_grid = None
+                d2_self = None
+                d2_center_self = None
+
+                def _ensure_dist_grids():
+                    nonlocal gy_grid, gx_grid, d2_self, d2_center_self
+                    if d2_self is None:
+                        gy_grid = (base_y + np.arange(bh, dtype=np.int32))[:, None]
+                        gx_grid = (base_x + np.arange(bw, dtype=np.int32))[None, :]
+                        d2_self = (
+                            np.maximum(0, np.maximum(ax1 - gx_grid, gx_grid - ax2)) ** 2
+                            + np.maximum(0, np.maximum(ay1 - gy_grid, gy_grid - ay2)) ** 2
+                        )
+                        d2_center_self = (gx_grid - acx) ** 2 + (gy_grid - acy) ** 2
+
+                def _voronoi_cut_mask(o) -> np.ndarray:
+                    _ensure_dist_grids()
+                    ox1, oy1, ox2, oy2 = o.x, o.y, o.x + o.w, o.y + o.h
+                    ocx, ocy = o.x + o.w * 0.5, o.y + o.h * 0.5
+                    d2_oth = (
+                        np.maximum(0, np.maximum(ox1 - gx_grid, gx_grid - ox2)) ** 2
+                        + np.maximum(0, np.maximum(oy1 - gy_grid, gy_grid - oy2)) ** 2
+                    )
+                    d2_center_oth = (gx_grid - ocx) ** 2 + (gy_grid - ocy) ** 2
+                    # Symmetric Voronoi cut by nearest text box (center-distance tie-break), with 2px seam margin
+                    cut = (d2_oth < d2_self) | ((d2_oth == d2_self) & (d2_center_oth <= d2_center_self))
+                    return cv2.dilate(cut.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+
+                partitioned_2d = False
                 if len(same_group) > 1:
                     is_wide_landscape = bw > bh * 1.15 and bw >= 240
-                    if is_wide_landscape:
-                        gy = (base_y + np.arange(bh, dtype=np.int32))[:, None]
-                        gx = (base_x + np.arange(bw, dtype=np.int32))[None, :]
-                        ax1, ay1, ax2, ay2 = region.x, region.y, region.x + region.w, region.y + region.h
-                        d2_self = (
-                            np.maximum(0, np.maximum(ax1 - gx, gx - ax2)) ** 2
-                            + np.maximum(0, np.maximum(ay1 - gy, gy - ay2)) ** 2
-                        )
-                        for o in same_group:
-                            if o is region:
-                                continue
-                            ox1, oy1, ox2, oy2 = o.x, o.y, o.x + o.w, o.y + o.h
-                            d2_oth = (
-                                np.maximum(0, np.maximum(ox1 - gx, gx - ox2)) ** 2
-                                + np.maximum(0, np.maximum(oy1 - gy, gy - oy2)) ** 2
-                            )
-                            interior[d2_oth <= d2_self + 16] = 0
+                    ordered = sorted(same_group, key=lambda r: (r.y + r.h * 0.5, -(r.x + r.w * 0.5)))
+                    strictly_vertical_stack = not is_wide_landscape
+                    if strictly_vertical_stack:
+                        for idx in range(len(ordered) - 1):
+                            a, b = ordered[idx], ordered[idx + 1]
+                            v_overlap = min(a.y + a.h, b.y + b.h) - max(a.y, b.y)
+                            h_overlap = min(a.x + a.w, b.x + b.w) - max(a.x, b.x)
+                            dy = (b.y + b.h * 0.5) - (a.y + a.h * 0.5)
+                            dx = abs((b.x + b.w * 0.5) - (a.x + a.w * 0.5))
+                            if (
+                                v_overlap > min(a.h, b.h) * 0.20
+                                or dy <= dx * 1.80
+                                or h_overlap < min(a.w, b.w) * 0.45
+                            ):
+                                strictly_vertical_stack = False
+                                break
+
+                    if not strictly_vertical_stack:
+                        # For horizontally side-by-side connected/figure-8 bubbles sharing one mask,
+                        # find the real narrowest vertical neck column between adjacent text boxes so neither overflows.
+                        if len(same_group) == 2:
+                            lr, rr = sorted(same_group, key=lambda r: r.x + r.w * 0.5)
+                            l_cx = lr.x + lr.w * 0.5
+                            r_cx = rr.x + rr.w * 0.5
+                            l_cy = lr.y + lr.h * 0.5
+                            r_cy = rr.y + rr.h * 0.5
+                            if abs(r_cx - l_cx) >= max(24, abs(r_cy - l_cy) * 0.85):
+                                x_lo = max(0, int(round(min(lr.x + lr.w, rr.x) - base_x)) - 8)
+                                x_hi = min(bw - 1, int(round(max(lr.x + lr.w, rr.x) - base_x)) + 8)
+                                if x_hi <= x_lo:
+                                    x_lo = max(0, int(round(l_cx - base_x)) + 4)
+                                    x_hi = min(bw - 1, int(round(r_cx - base_x)) - 4)
+                                if x_hi > x_lo + 4:
+                                    col_heights = np.sum(interior[:, x_lo : x_hi + 1] > 0, axis=0)
+                                    min_h_col = int(np.min(col_heights))
+                                    cand_cols = np.flatnonzero(col_heights == min_h_col)
+                                    neck_x = x_lo + int(cand_cols[len(cand_cols) // 2])
+                                    seam_pad = 4
+                                    if region is lr:
+                                        if neck_x - seam_pad < bw:
+                                            interior[:, max(0, neck_x - seam_pad) :] = 0
+                                    else:
+                                        if neck_x + seam_pad > 0:
+                                            interior[:, : min(bw, neck_x + seam_pad)] = 0
+                                    partitioned_2d = True
+                                else:
+                                    partitioned_2d = True
+                                    for o in same_group:
+                                        if o is not region:
+                                            interior[_voronoi_cut_mask(o)] = 0
+                            else:
+                                partitioned_2d = True
+                                for o in same_group:
+                                    if o is not region:
+                                        interior[_voronoi_cut_mask(o)] = 0
+                        else:
+                            partitioned_2d = True
+                            for o in same_group:
+                                if o is region:
+                                    continue
+                                interior[_voronoi_cut_mask(o)] = 0
                     else:
-                        # Partition tall/figure-8 bubbles into vertical bands by reading order
-                        # so horizontal English gets the full width of each bubble lobe.
+                        # Partition vertically stacked figure-8 bubbles at the true narrowest pinch row (neck)
+                        # between adjacent lobes so horizontal English gets the full width of EACH bubble lobe.
                         ys_all = np.flatnonzero(np.any(interior > 0, axis=1))
                         if len(ys_all) > 0:
                             y_top, y_bot = int(ys_all[0]), int(ys_all[-1]) + 1
-                            ordered = sorted(same_group, key=lambda r: (r.y + r.h * 0.5, -(r.x + r.w * 0.5)))
                             my_idx = next(idx for idx, r in enumerate(ordered) if r is region)
                             cys = [r.y + r.h * 0.5 - base_y for r in ordered]
                             n_grp = len(ordered)
+                            row_widths = np.sum(interior > 0, axis=1)
                             cuts = [y_top]
-                            min_band = max(24, int((y_bot - y_top) * 0.20))
+                            min_band = max(24, int((y_bot - y_top) * 0.18))
                             for idx in range(n_grp - 1):
-                                if abs(cys[idx + 1] - cys[idx]) >= 24:
-                                    mid = int(round((cys[idx] + cys[idx + 1]) * 0.5))
+                                a_r, b_r = ordered[idx], ordered[idx + 1]
+                                a_bot_l = int(round(a_r.y + a_r.h - base_y))
+                                b_top_l = int(round(b_r.y - base_y))
+                                search_lo = max(cuts[-1] + min_band, min(a_bot_l, b_top_l) - 10)
+                                search_hi = min(y_bot - (n_grp - 1 - idx) * min_band, max(a_bot_l, b_top_l) + 10)
+                                if search_hi > search_lo + 4:
+                                    band_w = row_widths[search_lo : search_hi + 1]
+                                    min_bw = int(np.min(band_w))
+                                    cand_rows = np.flatnonzero(band_w == min_bw)
+                                    # Prefer narrowest row closest to midpoint between text boxes
+                                    mid_est = (cys[idx] + cys[idx + 1]) * 0.5 - search_lo
+                                    best_c = min(cand_rows, key=lambda cr: abs(float(cr) - mid_est))
+                                    cut_y = search_lo + int(best_c)
                                 else:
-                                    mid = y_top + int(round((y_bot - y_top) * (idx + 1) / n_grp))
-                                min_b = cuts[-1] + min_band
-                                max_b = y_bot - (n_grp - 1 - idx) * min_band
-                                cuts.append(max(min_b, min(max_b, mid)))
+                                    if abs(cys[idx + 1] - cys[idx]) >= 24:
+                                        cut_y = int(round((cys[idx] + cys[idx + 1]) * 0.5))
+                                    else:
+                                        cut_y = y_top + int(round((y_bot - y_top) * (idx + 1) / n_grp))
+                                    min_b = cuts[-1] + min_band
+                                    max_b = y_bot - (n_grp - 1 - idx) * min_band
+                                    cut_y = max(min_b, min(max_b, cut_y))
+                                cuts.append(cut_y)
                             cuts.append(y_bot)
                             band_y1 = cuts[my_idx] + (4 if my_idx > 0 else 0)
                             band_y2 = cuts[my_idx + 1] - (4 if my_idx + 1 < n_grp else 0)
@@ -470,11 +763,6 @@ class RendererMixin:
                             if band_y2 < bh:
                                 interior[band_y2:, :] = 0
 
-                base_x2, base_y2 = base_x + bw, base_y + bh
-                ax1, ay1, ax2, ay2 = region.x, region.y, region.x + region.w, region.y + region.h
-                gy_grid = None
-                gx_grid = None
-                d2_self = None
                 any_other_overlaps_mask = False
                 for other in diff_others:
                     ox1, oy1, ox2, oy2 = other.x, other.y, other.x + other.w, other.y + other.h
@@ -492,26 +780,32 @@ class RendererMixin:
                     ix2, iy2 = min(base_x2, omx2), min(base_y2, omy2)
                     if ix2 > ix1 and iy2 > iy1:
                         any_other_overlaps_mask = True
-                        if d2_self is None:
-                            gy_grid = (base_y + np.arange(bh, dtype=np.int32))[:, None]
-                            gx_grid = (base_x + np.arange(bw, dtype=np.int32))[None, :]
-                            d2_self = (
-                                np.maximum(0, np.maximum(ax1 - gx_grid, gx_grid - ax2)) ** 2
-                                + np.maximum(0, np.maximum(ay1 - gy_grid, gy_grid - ay2)) ** 2
-                            )
-                        d2_oth = (
-                            np.maximum(0, np.maximum(ox1 - gx_grid, gx_grid - ox2)) ** 2
-                            + np.maximum(0, np.maximum(oy1 - gy_grid, gy_grid - oy2)) ** 2
+                        partitioned_2d = True
+                        ocx_l = int(round(other.x + other.w * 0.5)) - base_x
+                        ocy_l = int(round(other.y + other.h * 0.5)) - base_y
+                        other_in_self_poly = (
+                            0 <= ocx_l < bw and 0 <= ocy_l < bh and poly_mask[ocy_l, ocx_l] > 0
                         )
-                        if op is not None:
+                        boxes_overlap = max(ax1, ox1) < min(ax2, ox2) and max(ay1, oy1) < min(ay2, oy2)
+                        if op is not None and not other_in_self_poly and not boxes_overlap:
+                            _ensure_dist_grids()
+                            d2_oth = (
+                                np.maximum(0, np.maximum(ox1 - gx_grid, gx_grid - ox2)) ** 2
+                                + np.maximum(0, np.maximum(oy1 - gy_grid, gy_grid - oy2)) ** 2
+                            )
                             oth_mask = np.zeros((bh, bw), dtype=np.uint8)
                             cv2.fillPoly(oth_mask, [op - np.array([base_x, base_y], dtype=np.int32)], 255)
-                            interior[(oth_mask > 0) & (d2_oth <= d2_self + 36)] = 0
+                            cut_oth = (oth_mask > 0) & (d2_oth <= d2_self + 36)
+                            ocx_w, ocy_w = other.x + other.w * 0.5, other.y + other.h * 0.5
+                            if abs(acx - ocx_w) >= max(24, min(region.w, other.w) * 0.60) and abs(acx - ocx_w) >= abs(acy - ocy_w) * 0.50:
+                                mid_x = (acx + ocx_w) * 0.5
+                                x_cut = (gx_grid >= mid_x - 3) if acx < ocx_w else (gx_grid <= mid_x + 3)
+                                cut_oth = cut_oth | ((oth_mask > 0) & x_cut)
+                            interior[cut_oth] = 0
                         else:
-                            lx1, ly1 = ix1 - base_x, iy1 - base_y
-                            lx2, ly2 = ix2 - base_x, iy2 - base_y
-                            zone_mask = (d2_oth[ly1:ly2, lx1:lx2] <= d2_self[ly1:ly2, lx1:lx2] + 36)
-                            interior[ly1:ly2, lx1:lx2][zone_mask] = 0
+                            # Shared/swallowed bubble or overlapping text boxes: partition cleanly by Voronoi without dead zones
+                            interior[_voronoi_cut_mask(other)] = 0
+                            continue
 
                     if ox1 >= base_x2 or ox2 <= base_x or oy1 >= base_y2 or oy2 <= base_y:
                         continue
@@ -522,25 +816,20 @@ class RendererMixin:
                     if rx2 > rx1 and ry2 > ry1:
                         interior[ry1:ry2, rx1:rx2] = 0
 
-                # Prevent oversized/merged neighbor polygons from letting text drift far outside its own box
-                if use_full_bubble and any_other_overlaps_mask:
-                    overshoot_y = max(region.y - base_y, (base_y + bh) - (region.y + region.h))
-                    overshoot_x = max(region.x - base_x, (base_x + bw) - (region.x + region.w))
-                    if overshoot_y > max(100, int(region.h * 0.45)) or overshoot_x > max(100, int(region.w * 0.45)):
-                        pad_x = 12
-                        pad_y = 4
-                        cx1 = max(0, (region.x - pad_x) - base_x)
-                        cy1 = max(0, (region.y - pad_y) - base_y)
-                        cx2 = min(bw, (region.x + region.w + pad_x) - base_x)
-                        cy2 = min(bh, (region.y + region.h + pad_y) - base_y)
-                        if cy1 > 0:
-                            interior[:cy1, :] = 0
-                        if cy2 < bh:
-                            interior[cy2:, :] = 0
-                        if cx1 > 0:
-                            interior[:, :cx1] = 0
-                        if cx2 < bw:
-                            interior[:, cx2:] = 0
+                # Keep only connected component(s) touching `region` so Voronoi cuts never leave stray islands in another lobe
+                if partitioned_2d and np.max(interior) > 0:
+                    n_cc, lbl_cc = cv2.connectedComponents((interior > 0).astype(np.uint8), connectivity=8)
+                    if n_cc > 2:
+                        rx_l0 = max(0, min(bw - 1, region.x - base_x))
+                        ry_l0 = max(0, min(bh - 1, region.y - base_y))
+                        rx_l1 = max(rx_l0 + 1, min(bw, region.x + region.w - base_x))
+                        ry_l1 = max(ry_l0 + 1, min(bh, region.y + region.h - base_y))
+                        seed_ids = [int(l) for l in np.unique(lbl_cc[ry_l0:ry_l1, rx_l0:rx_l1]) if l > 0]
+                        if seed_ids:
+                            interior = np.isin(lbl_cc, seed_ids).astype(np.uint8) * 255
+
+                # Note: `interior` is already refined to the real bubble/box via `clean_bin` and partitioned
+                # via Voronoi + connected-component filtering above, so do NOT clamp tall boxes down to `region.bbox`.
 
             seam_range = getattr(region, "_seam_y_range", None)
             if seam_range is not None:
@@ -647,6 +936,39 @@ class RendererMixin:
         except Exception:
             return None
 
+    def _split_long_word(
+        self,
+        tok: str,
+        avail_w: float,
+        font: ImageFont.FreeTypeFont,
+        emoji_font: ImageFont.FreeTypeFont,
+        draw: ImageDraw.ImageDraw,
+        min_len: int = 10,
+    ) -> Optional[tuple]:
+        """Split a long word vertically with a hyphen when a single token bottlenecks a tall box."""
+        letters_only = tok.strip(".,!?;:\"'()[]")
+        if len(letters_only) < min_len or len(tok) < 8:
+            return None
+        # Find the longest prefix tok[:k] + '-' that fits inside avail_w with >= 4 chars on each side
+        max_k = 0
+        for k in range(4, len(tok) - 3):
+            if self._get_mixed_textlength(tok[:k] + "-", font, emoji_font, draw) <= avail_w:
+                max_k = k
+            else:
+                break
+        if max_k < 4:
+            return None
+        # Prefer a clean syllable boundary near max_k (vowel -> single consonant -> vowel, or double consonant)
+        vowels = set("aeiouyAEIOUY")
+        best_k = max_k
+        for k in range(max_k, max(3, max_k - 4), -1):
+            if k + 1 < len(tok) and tok[k - 1] in vowels and tok[k] not in vowels and (
+                tok[k + 1] in vowels or tok[k] == tok[k + 1]
+            ):
+                best_k = k
+                break
+        return tok[:best_k] + "-", tok[best_k:]
+
     def _layout_text_in_region(
         self,
         region: BubbleRegion,
@@ -657,6 +979,7 @@ class RendererMixin:
         row_spans: Optional[dict] = None,
         force_all: bool = False,
         allow_top_fallback: bool = True,
+        allow_word_split: bool = False,
     ) -> tuple:
         """
         Wrap and place text lines inside *region* (or full bubble polygon via *row_spans*).
@@ -736,6 +1059,12 @@ class RendererMixin:
                         work_items[idx : idx + 1] = split_parts
                         tok, no_sp = work_items[idx]
                         word_w = self._get_mixed_textlength(tok, font, emoji_font, draw)
+                if word_w > avail_w and allow_word_split:
+                    split_pair = self._split_long_word(tok, avail_w, font, emoji_font, draw)
+                    if split_pair is not None:
+                        work_items[idx : idx + 1] = [(split_pair[0], True), (split_pair[1], no_sp)]
+                        tok, no_sp = work_items[idx]
+                        word_w = self._get_mixed_textlength(tok, font, emoji_font, draw)
                 if word_w > avail_w:
                     if not force_all:
                         return False, lines_out
@@ -793,6 +1122,10 @@ class RendererMixin:
             if allow_top_fallback and lo_ry not in offsets:
                 offsets.append(lo_ry)
             best_partial = (fits, placed)
+            best_score = (
+                len(placed),
+                -(max(0, (placed[-1][3] + line_h) - bot_ry) if placed else 0),
+            )
             mid_ry = top_ry + usable_h * 0.5
             max_center_shift = usable_h * 0.24
             for cand_ry in offsets:
@@ -804,8 +1137,14 @@ class RendererMixin:
                             continue
                     fits, placed = fits2, placed2
                     break
-                if allow_top_fallback and len(placed2) > len(best_partial[1]):
-                    best_partial = (fits2, placed2)
+                if allow_top_fallback:
+                    cand_score = (
+                        len(placed2),
+                        -(max(0, (placed2[-1][3] + line_h) - bot_ry) if placed2 else 0),
+                    )
+                    if cand_score > best_score:
+                        best_score = cand_score
+                        best_partial = (fits2, placed2)
             else:
                 if allow_top_fallback:
                     fits, placed = best_partial
@@ -816,6 +1155,46 @@ class RendererMixin:
                 fits2, placed2 = _wrap_from(centered_ry)
                 if fits2:
                     placed = placed2
+
+        # Anti-orphan balanced line wrap: if >=2 lines fit and the last line is much shorter
+        # than the widest line (ugly single-word orphan), rebalance lines for natural bubble fill.
+        if fits and len(placed) >= 2 and len(words) >= 3:
+            target_n = len(placed)
+            line_widths = [self._get_mixed_textlength(ln, font, emoji_font, draw) for ln, _, _, _ in placed]
+            max_lw = max(line_widths) if line_widths else 1.0
+            last_lw = line_widths[-1] if line_widths else 1.0
+            if max_lw > 40 and last_lw < 0.42 * max_lw:
+                total_w = sum(line_widths)
+                bal_cap = max(last_lw + 1, (total_w / target_n) * 1.18)
+                if bal_cap < max_lw * 0.92:
+                    bal_lines = []
+                    cur_ry_b = max(top_ry, top_ry + (usable_h - target_n * line_h) // 2)
+                    b_idx = 0
+                    bal_ok = True
+                    while b_idx < len(words):
+                        if cur_ry_b + line_h > bot_ry:
+                            bal_ok = False
+                            break
+                        lx, rx = _band_span(cur_ry_b, cur_ry_b + line_h)
+                        eff_w = min(float(rx - lx), bal_cap if len(bal_lines) < target_n - 1 else float(rx - lx))
+                        if self._get_mixed_textlength(words[b_idx], font, emoji_font, draw) > rx - lx:
+                            bal_ok = False
+                            break
+                        line = words[b_idx]
+                        b_idx += 1
+                        while b_idx < len(words):
+                            cand = line + " " + words[b_idx]
+                            if self._get_mixed_textlength(cand, font, emoji_font, draw) <= eff_w:
+                                line = cand
+                                b_idx += 1
+                            else:
+                                break
+                        bal_lines.append((line, lx, rx, cur_ry_b))
+                        cur_ry_b += line_h
+                    if bal_ok and len(bal_lines) == target_n:
+                        new_last = self._get_mixed_textlength(bal_lines[-1][0], font, emoji_font, draw)
+                        if new_last > last_lw * 1.15:
+                            placed = bal_lines
 
         common_cx = None
         if row_spans is not None and len(placed) > 1:
@@ -843,9 +1222,11 @@ class RendererMixin:
         row_spans: Optional[dict],
         tmp_draw: ImageDraw.ImageDraw,
         allow_top_fallback: bool,
+        allow_word_split: bool = False,
+        max_size: int = 84,
     ) -> Optional[int]:
-        """Binary-search largest font size in [8, 84] that fits under the given placement mode."""
-        lo, hi = 8, 84
+        """Binary-search largest font size in [6, max_size] that fits under the given placement mode."""
+        lo, hi = 6, max_size
         best = None
         while lo <= hi:
             mid = (lo + hi) // 2
@@ -860,6 +1241,7 @@ class RendererMixin:
                 row_spans=row_spans,
                 force_all=False,
                 allow_top_fallback=allow_top_fallback,
+                allow_word_split=allow_word_split,
             )
             if fits:
                 best = mid
@@ -874,11 +1256,12 @@ class RendererMixin:
         text: str,
         font_path: Optional[str],
         row_spans: Optional[dict] = None,
+        content_mode: str = "auto",
     ) -> int:
         """Binary-search largest font size fitting all words & wrapped lines inside region/polygon, preferring centered fit."""
         tmp_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
         if row_spans is None:
-            row_spans = self._build_bubble_row_spans(region)
+            row_spans = self._build_bubble_row_spans(region, content_mode=content_mode)
 
         best_centered = self._search_fitting_font_size(
             region, text, font_path, row_spans, tmp_draw, allow_top_fallback=False
@@ -886,11 +1269,36 @@ class RendererMixin:
         best_any = self._search_fitting_font_size(
             region, text, font_path, row_spans, tmp_draw, allow_top_fallback=True
         )
+        center_ratio = 0.82 if content_mode == "manga" else 0.85
         if best_centered is not None and (
-            best_any is None or (best_centered >= 11 and best_centered >= int(best_any * 0.85))
+            best_any is None or (best_centered >= 11 and best_centered >= int(best_any * center_ratio))
         ):
-            return best_centered
-        return best_any if best_any is not None else 8
+            whole_size = best_centered
+        else:
+            whole_size = best_any if best_any is not None else 6
+
+        region._allow_word_split = False
+        # If a tall box has a long unhyphenated bottleneck word, allow clean hyphenation to grow vertically
+        min_split_len = 9 if content_mode == "manga" else 10
+        has_long_word = any(len(w.strip(".,!?;:\"'()[]")) >= min_split_len for w in text.split())
+        if has_long_word:
+            cap_size = min(84, max(whole_size + 5, int(round(whole_size * 1.45))))
+            if cap_size > whole_size:
+                split_centered = self._search_fitting_font_size(
+                    region, text, font_path, row_spans, tmp_draw,
+                    allow_top_fallback=False, allow_word_split=True, max_size=cap_size,
+                )
+                split_any = self._search_fitting_font_size(
+                    region, text, font_path, row_spans, tmp_draw,
+                    allow_top_fallback=True, allow_word_split=True, max_size=cap_size,
+                )
+                split_size = split_centered if (
+                    split_centered is not None and (split_any is None or split_centered >= int(split_any * center_ratio))
+                ) else (split_any or whole_size)
+                if split_size > whole_size:
+                    region._allow_word_split = True
+                    return split_size
+        return whole_size
 
     def _wrap_text(
         self, text: str, font: ImageFont.FreeTypeFont, max_w: int, draw: ImageDraw.ImageDraw
@@ -1038,26 +1446,75 @@ class RendererMixin:
         box_border: bool = False,
         box_bg_color: tuple = (255, 255, 255),
         img_size: Optional[tuple] = None,
+        font_path: Optional[str] = None,
     ) -> None:
         font_size = font.size if hasattr(font, "size") else 12
         emoji_font = self._load_emoji_font(font_size)
         if row_spans is None:
             row_spans = self._build_bubble_row_spans(region)
 
+        allow_split = bool(getattr(region, "_allow_word_split", False))
         fits, placements = self._layout_text_in_region(
-            region, text, font, emoji_font, draw, row_spans=row_spans, force_all=False
+            region, text, font, emoji_font, draw, row_spans=row_spans, force_all=False, allow_word_split=allow_split
         )
+        if not fits and font_size > 6:
+            # Step down font size cleanly inside row_spans BEFORE ever allowing force_all overflow
+            # so words NEVER creep across a connected-bubble seam or outline.
+            for try_sz in range(font_size - 1, 5, -1):
+                try_font = self._load_font(font_path, try_sz)
+                try_emoji = self._load_emoji_font(try_sz)
+                f_try, p_try = self._layout_text_in_region(
+                    region,
+                    text,
+                    try_font,
+                    try_emoji,
+                    draw,
+                    row_spans=row_spans,
+                    force_all=False,
+                    allow_top_fallback=True,
+                    allow_word_split=True,
+                )
+                if f_try and p_try:
+                    font = try_font
+                    font_size = try_sz
+                    emoji_font = try_emoji
+                    fits, placements = True, p_try
+                    break
         if not fits:
-            # Never drop words if polygon/box is slightly tighter than text: force all words
+            # Last-ditch safeguard: keep every word, staying strictly inside row_spans envelope if present
             fits_fallback, placements_fallback = self._layout_text_in_region(
-                region, text, font, emoji_font, draw, row_spans=row_spans, force_all=True
+                region, text, font, emoji_font, draw, row_spans=row_spans, force_all=True, allow_word_split=True
             )
             if placements_fallback:
                 placements = placements_fallback
             else:
                 _, placements = self._layout_text_in_region(
-                    region, text, font, emoji_font, draw, row_spans=None, force_all=True
+                    region, text, font, emoji_font, draw, row_spans=None, force_all=True, allow_word_split=True
                 )
+
+        # Strictly clamp each line inside its own row_spans bounds so no line creeps into a neighbor bubble
+        if row_spans is not None and placements:
+            rs_bx = row_spans["base_x"]
+            rs_by = row_spans["base_y"]
+            rs_rows = row_spans["rows"]
+            rs_top = row_spans["top"]
+            rs_bot = row_spans["bottom"]
+            lh = max(font_size + 2, int(round(font_size * 1.12)))
+            clamped_rs = []
+            for line, lx, ly in placements:
+                lw = int(self._get_mixed_textlength(line, font, emoji_font, draw))
+                r0 = max(rs_top, min(rs_bot - 1, ly - rs_by))
+                r1 = max(r0 + 1, min(rs_bot, r0 + lh))
+                valid_r = [rs_rows[r] for r in range(r0, r1) if r < len(rs_rows) and rs_rows[r] is not None]
+                if valid_r:
+                    span_lx = rs_bx + max(s[0] for s in valid_r)
+                    span_rx = rs_bx + min(s[1] for s in valid_r)
+                    if span_rx - span_lx >= lw:
+                        lx = max(span_lx, min(lx, span_rx - lw))
+                    else:
+                        lx = span_lx + ((span_rx - span_lx) - lw) // 2
+                clamped_rs.append((line, lx, ly))
+            placements = clamped_rs
 
         if img_size is not None and placements:
             img_w, img_h = img_size

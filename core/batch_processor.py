@@ -383,6 +383,19 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
 
 # ── Main batch logic ───────────────────────────────────────────────────────────
 
+def _normalize_rel_cbz_name(name: str) -> str:
+    """Normalize a relative CBZ path (forward slashes, no traversal)."""
+    raw = str(name or "").replace("\\", "/").strip("/")
+    parts = [p.strip() for p in raw.split("/") if p.strip() and p.strip() != "."]
+    if not parts or any(p == ".." or ":" in p for p in parts):
+        raise ValueError(f"Invalid relative CBZ path: {name!r}")
+    return "/".join(parts)
+
+
+def _strip_cbz_ext(name: str) -> str:
+    return name[:-4] if name.lower().endswith(".cbz") else name
+
+
 def process_cbz(
     cbz_path: str,
     output_dir: str,
@@ -390,6 +403,7 @@ def process_cbz(
     cfg: dict,
     logger: logging.Logger,
     progress_callback=None,
+    cbz_rel_name: Optional[str] = None,
 ) -> dict:
     """
     Translate a single CBZ file.
@@ -398,8 +412,11 @@ def process_cbz(
       { success, output_path, num_bubbles, elapsed }
     """
     start_time = time.time()
-    cbz_name   = Path(cbz_path).name
-    output_cbz = os.path.join(output_dir, cbz_name)
+    cbz_name   = _normalize_rel_cbz_name(cbz_rel_name) if cbz_rel_name else Path(cbz_path).name
+    cbz_stem   = _strip_cbz_ext(cbz_name)
+    rel_parts  = cbz_name.split("/")
+    stem_parts = cbz_stem.split("/")
+    output_cbz = os.path.join(output_dir, *rel_parts)
 
     # Skip if already translated (unless force_retranslate is set)
     force = cfg.get("force_retranslate", False)
@@ -412,12 +429,10 @@ def process_cbz(
     if force and os.path.exists(output_cbz):
         logger.info("FORCE RE-TRANSLATE: removing old output for %s", cbz_name)
         os.remove(output_cbz)
-    session_path = os.path.join(_ROOT, "web", "sessions",
-                                cbz_name.replace(".cbz", "") + ".json")
+    session_path = os.path.join(_ROOT, "web", "sessions", *stem_parts) + ".json"
     if force and os.path.exists(session_path):
         os.remove(session_path)
-    crops_dir_old = os.path.join(_ROOT, "web", "sessions", "crops",
-                                 cbz_name.replace(".cbz", ""))
+    crops_dir_old = os.path.join(_ROOT, "web", "sessions", "crops", *stem_parts)
     if force and os.path.exists(crops_dir_old):
         shutil.rmtree(crops_dir_old, ignore_errors=True)
 
@@ -513,10 +528,8 @@ def process_cbz(
         all_bubble_results = []  # list of (BubbleResult, page_num, crop_url)
 
         # Directory for bubble crop images and blank background cache
-        crops_dir = os.path.join(_ROOT, "web", "sessions", "crops",
-                                 cbz_name.replace(".cbz", ""))
-        bg_cache_dir = os.path.join(_ROOT, "web", "sessions", "bg_cache",
-                                    cbz_name.replace(".cbz", ""))
+        crops_dir = os.path.join(_ROOT, "web", "sessions", "crops", *stem_parts)
+        bg_cache_dir = os.path.join(_ROOT, "web", "sessions", "bg_cache", *stem_parts)
         os.makedirs(crops_dir, exist_ok=True)
         os.makedirs(bg_cache_dir, exist_ok=True)
 
@@ -534,7 +547,7 @@ def process_cbz(
             _reassemble_chunks(output_tmp, chunk_meta, logger, all_bubble_results)
 
         # 6. Repack translated images into output CBZ (with optional compression)
-        os.makedirs(output_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(output_cbz), exist_ok=True)
         compress_fmt, compress_q = normalize_compression_options(
             compress_output=bool(cfg.get("compress_output", False)),
             output_format=cfg.get("output_format", "webp"),
@@ -553,7 +566,13 @@ def process_cbz(
         logger.info("  ✓ Output CBZ: %s (%.2f MB)", output_cbz, os.path.getsize(output_cbz) / 1e6)
 
         # 6. Save session bubble data for review page
-        _save_session_data(cbz_name, all_bubble_results, series, chunk_meta=chunk_meta)
+        _save_session_data(
+            cbz_name,
+            all_bubble_results,
+            series,
+            chunk_meta=chunk_meta,
+            cbz_path=str(Path(cbz_path).resolve()),
+        )
 
         elapsed = time.time() - start_time
         return {
@@ -1571,9 +1590,8 @@ def _process_pages_standard(
                 progress_callback(pct_prog, 1000, text=f"Rendering Page {p_num}/{total_pages}")
 
     try:
-        bg_cache_root = os.path.join(_ROOT, "web", "sessions", "bg_cache", cbz_name.replace(".cbz", ""))
-        os.makedirs(bg_cache_root, exist_ok=True)
-        with open(os.path.join(bg_cache_root, ".floating_style"), "w", encoding="utf-8") as _fsf:
+        os.makedirs(bg_cache_dir, exist_ok=True)
+        with open(os.path.join(bg_cache_dir, ".floating_style"), "w", encoding="utf-8") as _fsf:
             _fsf.write(str(cfg.get("floating_text_style", "default") or "default").strip().lower())
     except OSError:
         pass
@@ -1583,15 +1601,22 @@ def _process_pages_standard(
     return all_bubble_results
 
 
-def _save_session_data(cbz_name: str, bubble_results, series: str, chunk_meta: dict = None):
+def _save_session_data(
+    cbz_name: str,
+    bubble_results,
+    series: str,
+    chunk_meta: dict = None,
+    cbz_path: str = None,
+):
     """
     Save bubble translation results to a JSON session file for the review UI.
     bubble_results is a list of (BubbleResult, page_num, crop_url) tuples.
     Stored at: web/sessions/<cbz_name>.json
     """
     sessions_dir = os.path.join(_ROOT, "web", "sessions")
-    os.makedirs(sessions_dir, exist_ok=True)
-    out_path = os.path.join(sessions_dir, cbz_name.replace(".cbz", "") + ".json")
+    stem_parts = _strip_cbz_ext(_normalize_rel_cbz_name(cbz_name)).split("/")
+    out_path = os.path.join(sessions_dir, *stem_parts) + ".json"
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
     bubbles_data = [
         {
@@ -1622,6 +1647,7 @@ def _save_session_data(cbz_name: str, bubble_results, series: str, chunk_meta: d
     # Final bubbles data
     data = {
         "cbz_name": cbz_name,
+        "cbz_path": cbz_path,
         "series":   series,
         "created":  datetime.now().isoformat(),
         "chunk_meta": chunk_meta,
@@ -1643,9 +1669,15 @@ def _save_session_data(cbz_name: str, bubble_results, series: str, chunk_meta: d
 
 
 def run_batch(input_dir: str, output_dir: str, series: str, cfg: dict,
-              logger: logging.Logger):
-    """Process all CBZ files in input_dir."""
-    cbz_files = sorted(Path(input_dir).glob("*.cbz"))
+              logger: logging.Logger, folder_prefix: Optional[str] = None):
+    """Process all CBZ files in input_dir (including subfolders)."""
+    from core.cbz_handler import _natural_sort_key
+
+    input_root = Path(input_dir).resolve()
+    cbz_files = sorted(
+        (p for p in input_root.rglob("*") if p.is_file() and p.suffix.lower() == ".cbz"),
+        key=lambda p: _natural_sort_key(p.relative_to(input_root).as_posix()),
+    )
     if not cbz_files:
         logger.warning("No CBZ files found in: %s", input_dir)
         return
@@ -1656,8 +1688,21 @@ def run_batch(input_dir: str, output_dir: str, series: str, cfg: dict,
     successes = 0
 
     for i, cbz_path in enumerate(cbz_files, 1):
-        logger.info("\n[%d/%d] %s", i, len(cbz_files), cbz_path.name)
-        result = process_cbz(str(cbz_path), output_dir, series, cfg, logger)
+        rel_posix = cbz_path.relative_to(input_root).as_posix()
+        cbz_rel_name = f"{folder_prefix}/{rel_posix}" if folder_prefix else rel_posix
+        file_series = series
+        if (not file_series or file_series == "Unknown") and "/" in cbz_rel_name:
+            file_series = cbz_rel_name.split("/")[0]
+
+        logger.info("\n[%d/%d] %s", i, len(cbz_files), cbz_rel_name)
+        result = process_cbz(
+            str(cbz_path),
+            output_dir,
+            file_series,
+            dict(cfg),
+            logger,
+            cbz_rel_name=cbz_rel_name,
+        )
 
         if result.get("skipped"):
             continue
@@ -1665,7 +1710,7 @@ def run_batch(input_dir: str, output_dir: str, series: str, cfg: dict,
             successes    += 1
             total_bubbles += result["num_bubbles"]
         else:
-            logger.error("Failed: %s — %s", cbz_path.name, result.get("error"))
+            logger.error("Failed: %s — %s", cbz_rel_name, result.get("error"))
 
     batch_elapsed = time.time() - batch_start
 
@@ -1687,10 +1732,12 @@ def run_batch(input_dir: str, output_dir: str, series: str, cfg: dict,
 def _save_crop(image, region, page_num, b_idx, crops_dir, cbz_name) -> str:
     """Helper to save a speech bubble crop for the review UI."""
     try:
+        from urllib.parse import quote
         crop = image.crop(region.bbox)
         crop_name = f"p{page_num:04d}_b{b_idx:04d}.jpg"
         crop.save(os.path.join(crops_dir, crop_name), format="JPEG", quality=85)
-        return f"/session_crop/{cbz_name.replace('.cbz', '')}/{crop_name}"
+        cbz_stem = _strip_cbz_ext(_normalize_rel_cbz_name(cbz_name))
+        return f"/session_crop/{quote(cbz_stem, safe='/')}/{quote(crop_name)}"
     except Exception as e:
         logging.getLogger("batch_processor").debug("Crop save failed: %s", e)
         return ""
@@ -1699,7 +1746,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="CBZ Translator — Batch Processor",
     )
-    parser.add_argument("--input",  default="./input",  help="Folder with CBZ files")
+    parser.add_argument("--input",  nargs="+", default=["./input"], help="One or more folders with CBZ files")
     parser.add_argument("--output", default=None,       help="Output folder (overrides settings.yaml)")
     parser.add_argument("--series", default="Unknown",  help="Series name (for memory & font settings)")
     parser.add_argument("--config", default=None,       help="Path to settings.yaml")
@@ -1715,14 +1762,20 @@ def main():
     # Resolve relative paths from project root
     if not os.path.isabs(output_dir):
         output_dir = os.path.join(_ROOT, output_dir)
-    input_dir = args.input
-    if not os.path.isabs(input_dir):
-        input_dir = os.path.join(_ROOT, input_dir)
-
-    os.makedirs(input_dir,  exist_ok=True)
     os.makedirs(output_dir, exist_ok=True)
 
-    run_batch(input_dir, output_dir, args.series, cfg, logger)
+    default_input_dir = os.path.abspath(os.path.join(_ROOT, "input"))
+    input_dirs = args.input if isinstance(args.input, list) else [args.input]
+
+    for raw_in in input_dirs:
+        input_dir = raw_in if os.path.isabs(raw_in) else os.path.join(_ROOT, raw_in)
+        os.makedirs(input_dir, exist_ok=True)
+
+        folder_prefix = None
+        if os.path.abspath(input_dir) != default_input_dir and args.output is None:
+            folder_prefix = Path(input_dir).resolve().name
+
+        run_batch(input_dir, output_dir, args.series, cfg, logger, folder_prefix=folder_prefix)
 
 
 if __name__ == "__main__":

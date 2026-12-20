@@ -92,12 +92,37 @@
                         </div>
                         <div class="form-row">
                             <div class="form-group">
+                                <label for="content_mode">Content Mode Preset</label>
+                                {% set _scm = cfg.get('content_mode', 'auto') %}
+                                <select id="content_mode" name="content_mode">
+                                    <option value="auto" {% if _scm not in ('manga', 'manhwa') %}selected{% endif %}>✨ Auto (Balanced Mixed Comics)</option>
+                                    <option value="manga" {% if _scm == 'manga' %}selected{% endif %}>🗾 Manga Mode (B&amp;W Paged · Screentone/Speedline Guard)</option>
+                                    <option value="manhwa" {% if _scm == 'manhwa' %}selected{% endif %}>📱 Manhwa Mode (Vertical Webtoon · Anti-Bleed Strip Mode)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="form-row">
+                            <div class="form-group">
                                 <label for="detection_engine">Detection Engine</label>
                                 <select id="detection_engine" name="detection_engine">
                                     <option value="ogkalu_rtdetr" {% if cfg.get('detection_engine', 'ogkalu_rtdetr')=='ogkalu_rtdetr' %}selected{% endif %}>⚡ Ogkalu RT-DETR v2 (Default - Fast Comic Text &amp; Bubble)</option>
                                     <option value="ogkalu_stable_dual" {% if cfg.get('detection_engine')=='ogkalu_stable_dual' %}selected{% endif %}>🥇 Ogkalu Stable (YOLOv8 Dual - Text + Bubble)</option>
                                     <option value="koharu_layout" {% if cfg.get('detection_engine')=='koharu_layout' %}selected{% endif %}>🗾 Koharu Layout HighRes (Best JPN Manga - RF-DETR 2XL)</option>
                                     <option value="ogkalu_combine" {% if cfg.get('detection_engine')=='ogkalu_combine' %}selected{% endif %}>🧩 Ogkalu Combined (CTD Text + Bubble)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label for="bubble_segmenter">Bubble Shape Model</label>
+                                <select id="bubble_segmenter" name="bubble_segmenter">
+                                    <option value="default" {% if cfg.get('bubble_segmenter', 'default')=='default' %}selected{% endif %}>Standard (Built-in / YOLOv8m-seg)</option>
+                                    <option value="yolo11m_seg" {% if cfg.get('bubble_segmenter')=='yolo11m_seg' %}selected{% endif %}>🫧 YOLO11m-seg (MangaSeg 1024px — Best Bubble Shapes)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label for="text_mask_engine">Text Pixel Mask (Solid &amp; AI Inpainting)</label>
+                                <select id="text_mask_engine" name="text_mask_engine">
+                                    <option value="default" {% if cfg.get('text_mask_engine', 'default')=='default' %}selected{% endif %}>Standard (Bubble Polygon + Ink Pass)</option>
+                                    <option value="manga_text_seg_2025" {% if cfg.get('text_mask_engine')=='manga_text_seg_2025' %}selected{% endif %}>🎯 Manga-Text-Seg-2025 (UNet++ Pixel-Exact Letters)</option>
                                 </select>
                             </div>
                             <div class="form-group">

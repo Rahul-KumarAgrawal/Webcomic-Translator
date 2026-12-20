@@ -26,6 +26,28 @@
       <div class="card mb-16">
         <div class="card-title">✨ Translation Setup</div>
 
+        {% set _cm = cfg.get('content_mode', 'auto') %}
+        <div class="content-mode-bar {% if _cm == 'manga' %}mode-manga{% elif _cm == 'manhwa' %}mode-manhwa{% endif %}" id="content-mode-bar">
+          <div class="content-mode-label">
+            <strong>🎯 Reading &amp; Detection Mode</strong>
+            <span class="content-mode-hint" id="content-mode-hint">
+              {% if _cm == 'manga' %}
+              Manga Mode: Screentone/speedline noise rejection, tight oval bubble masking &amp; vertical-to-horizontal fill (uses your selected detection engine).
+              {% elif _cm == 'manhwa' %}
+              Manhwa Mode: Strip chunking ON, anti-bleed color masking &amp; balanced layout (uses your selected detection engine).
+              {% else %}
+              Auto Mode: Balanced detection, masking &amp; alignment for mixed comics (uses your selected detection engine).
+              {% endif %}
+            </span>
+          </div>
+          <div class="content-mode-group" role="group" aria-label="Content Mode">
+            <button type="button" class="mode-btn {% if _cm not in ('manga', 'manhwa') %}active{% endif %}" data-mode="auto">✨ Auto</button>
+            <button type="button" class="mode-btn {% if _cm == 'manga' %}active{% endif %}" data-mode="manga">🗾 Manga Mode</button>
+            <button type="button" class="mode-btn {% if _cm == 'manhwa' %}active{% endif %}" data-mode="manhwa">📱 Manhwa Mode</button>
+          </div>
+          <input type="hidden" id="content-mode-input" value="{{ _cm if _cm in ('auto', 'manga', 'manhwa') else 'auto' }}">
+        </div>
+
         <div class="form-group">
           <label for="series-input">Series Name</label>
           <input type="text" id="series-input" placeholder="e.g. Solo Leveling (used for translation memory &amp; fonts)" list="series-list">
@@ -62,6 +84,20 @@
               <option value="ogkalu_stable_dual" {% if cfg.get('detection_engine')=='ogkalu_stable_dual' %}selected{% endif %}>🥇 Ogkalu Stable (YOLOv8 Dual)</option>
               <option value="koharu_layout" {% if cfg.get('detection_engine')=='koharu_layout' %}selected{% endif %}>🗾 Koharu Layout HighRes (RF-DETR)</option>
               <option value="ogkalu_combine" {% if cfg.get('detection_engine')=='ogkalu_combine' %}selected{% endif %}>🧩 Ogkalu Combined (CTD)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="bubble-segmenter-select">Bubble Shape Model</label>
+            <select id="bubble-segmenter-select">
+              <option value="default" {% if cfg.get('bubble_segmenter', 'default')=='default' %}selected{% endif %}>Standard (Built-in / YOLOv8m)</option>
+              <option value="yolo11m_seg" {% if cfg.get('bubble_segmenter')=='yolo11m_seg' %}selected{% endif %}>🫧 YOLO11m-seg (MangaSeg 1024px)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="text-mask-engine-select">Text Pixel Mask</label>
+            <select id="text-mask-engine-select">
+              <option value="default" {% if cfg.get('text_mask_engine', 'default')=='default' %}selected{% endif %}>Standard (Bubble + Ink Pass)</option>
+              <option value="manga_text_seg_2025" {% if cfg.get('text_mask_engine')=='manga_text_seg_2025' %}selected{% endif %}>🎯 Manga-Text-Seg-2025 (UNet++)</option>
             </select>
           </div>
           <div class="form-group">
@@ -279,10 +315,25 @@
 
         <div id="drop-zone" class="drop-zone">
           <div class="drop-zone-icon">📁</div>
-          <h3>Drop CBZ files here</h3>
-          <p>or click to browse multiple chapters at once</p>
+          <h3>Drop CBZ files or multiple folders here</h3>
+          <p>Drag &amp; drop multiple folders at once, or choose files / multiple folders below (each folder outputs under its folder name)</p>
+          <div class="drop-zone-actions" style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap; margin-top:14px;">
+            <button type="button" class="btn btn-outline btn-sm" id="select-files-btn">📄 Select CBZ Files</button>
+            <button type="button" class="btn btn-outline btn-sm" id="select-folder-btn" title="Browser picker (1 folder at a time)">📂 Select Single Folder</button>
+            <button type="button" class="btn btn-primary btn-sm" id="browse-multi-folders-btn" title="Select and check multiple folders at once">📁 Select Multiple Folders</button>
+          </div>
         </div>
         <input type="file" id="cbz-file-input" accept=".cbz" multiple style="display:none">
+        <input type="file" id="cbz-folder-input" webkitdirectory directory multiple style="display:none">
+
+        <div class="local-folder-bar" style="display:flex; gap:8px; align-items:flex-start; flex-wrap:wrap; margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+          <span class="text-sm text-muted" style="white-space:nowrap; padding-top:8px;">🖥️ Local Folder Path(s):</span>
+          <textarea id="local-folder-path-input" rows="2" placeholder="Paste one or more folder paths (one per line or separated by ;), e.g.&#10;D:\Comics\Solo Leveling" style="flex:1; min-width:240px; resize:vertical;"></textarea>
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <button type="button" class="btn btn-primary btn-sm" id="queue-local-folder-btn">🚀 Queue Folder(s)</button>
+            <button type="button" class="btn btn-outline btn-sm" id="browse-local-folder-btn">📁 Browse...</button>
+          </div>
+        </div>
       </div>
 
       <!-- Queue card -->
@@ -308,14 +359,14 @@
               </div>
               <div class="flex-gap-8" style="flex-wrap:wrap; justify-content:flex-end;">
                 {% if job.status == 'done' or job.status == 'error' or job.status == 'cancelled' %}
-                <a class="btn btn-outline btn-sm" href="/review/{{ job.cbz_name }}">Review →</a>
+                <a class="btn btn-outline btn-sm" href="/review/{{ job.cbz_name | urlencode }}">Review →</a>
                 {% if job.status == 'done' %}
-                <button class="btn btn-success btn-sm" onclick="downloadCBZ('{{ job.cbz_name }}', this)">⬇️ Download</button>
+                <button class="btn btn-success btn-sm" data-cbz="{{ job.cbz_name }}" onclick="downloadCBZ(this.dataset.cbz, this)">⬇️ Download</button>
                 {% endif %}
                 <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="{{ job.cbz_name }}"
                   title="Delete output &amp; session data">🗑️ Delete</button>
                 {% elif job.status == 'queued' or job.status == 'processing' %}
-                <button class="btn btn-danger btn-sm" onclick="cancelJob('{{ job.id }}')" title="Cancel this job">Cancel</button>
+                <button class="btn btn-danger btn-sm" data-job-id="{{ job.id }}" onclick="cancelJob(this.dataset.jobId)" title="Cancel this job">Cancel</button>
                 {% endif %}
               </div>
             </div>
@@ -396,10 +447,10 @@
                 {% if job.status == 'done' %}
                 <span class="badge badge-done">✅ Ready</span>
                 {% endif %}
-                <a class="btn btn-outline btn-sm" href="/review/{{ job.cbz_name }}">Review →</a>
+                <a class="btn btn-outline btn-sm" href="/review/{{ job.cbz_name | urlencode }}">Review →</a>
                 {% if job.status == 'done' %}
-                <button class="btn btn-success btn-sm" onclick="downloadCBZ('{{ job.cbz_name }}', this)">⬇️ Download</button>
-                <button class="btn btn-outline btn-sm" onclick="compressSingleCBZ('{{ job.cbz_name }}', this)" title="Compress this output CBZ">🗜️ Compress</button>
+                <button class="btn btn-success btn-sm" data-cbz="{{ job.cbz_name }}" onclick="downloadCBZ(this.dataset.cbz, this)">⬇️ Download</button>
+                <button class="btn btn-outline btn-sm" data-cbz="{{ job.cbz_name }}" onclick="compressSingleCBZ(this.dataset.cbz, this)" title="Compress this output CBZ">🗜️ Compress</button>
                 {% endif %}
                 <select class="rerender-compress-select" data-cbz="{{ job.cbz_name }}" title="Compression for re-rendering this manga"
                         style="width:auto; padding:5px 10px; font-size:0.78rem;">
@@ -414,7 +465,7 @@
                 <button class="btn btn-success btn-sm" onclick="rerenderFromCard(this)" data-cbz="{{ job.cbz_name }}">🔄 Re-render</button>
                 <button class="btn btn-danger btn-sm delete-output-btn" data-cbz="{{ job.cbz_name }}" title="Delete output &amp; session data">🗑️ Delete</button>
                 {% elif job.status == 'queued' or job.status == 'processing' %}
-                <button class="btn btn-danger btn-sm" onclick="cancelJob('{{ job.id }}')" title="Cancel this job">Cancel</button>
+                <button class="btn btn-danger btn-sm" data-job-id="{{ job.id }}" onclick="cancelJob(this.dataset.jobId)" title="Cancel this job">Cancel</button>
                 {% endif %}
               </div>
             </div>
@@ -437,6 +488,44 @@
     </main>
   </div>
   <div id="toast-container"></div>
+
+  <!-- Multi-Folder Picker Modal -->
+  <div id="multi-folder-modal" class="folder-modal-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="multi-folder-modal-title">
+    <div class="folder-modal">
+      <div class="folder-modal-header">
+        <div>
+          <h3 id="multi-folder-modal-title" style="margin:0; font-size:1.05rem;">📁 Select Multiple Folders</h3>
+          <small class="text-muted">Check one or more folders (double-click or click a folder name to open it). Each folder outputs to <code>output/&lt;folder_name&gt;/</code>.</small>
+        </div>
+        <button type="button" class="btn btn-outline btn-sm" id="mfm-close-btn">✕</button>
+      </div>
+      <div class="folder-modal-body">
+        <div id="mfm-shortcuts" class="folder-shortcuts"></div>
+        <div class="folder-path-nav">
+          <button type="button" class="btn btn-outline btn-sm" id="mfm-up-btn" title="Go up one level">⬆️ Up</button>
+          <input type="text" id="mfm-path-input" placeholder="This PC / Drives" style="flex:1; min-width:200px;">
+          <button type="button" class="btn btn-outline btn-sm" id="mfm-go-btn">Go</button>
+          <button type="button" class="btn btn-outline btn-sm" id="mfm-select-all-btn">☑️ Toggle All</button>
+          <button type="button" class="btn btn-outline btn-sm" id="mfm-add-current-btn" style="display:none;">➕ Add Current</button>
+        </div>
+        <div id="mfm-folder-list" class="folder-list"></div>
+        <div>
+          <div class="flex-between mb-4" style="font-size:0.8rem;">
+            <span class="text-muted" id="mfm-selected-count">Selected folders: 0</span>
+            <button type="button" class="btn btn-outline btn-sm" id="mfm-clear-btn" style="padding:2px 8px; font-size:0.74rem;">Clear All</button>
+          </div>
+          <div id="mfm-selected-tray" class="folder-selected-tray">
+            <span class="text-sm text-muted">No folders selected yet. Check folders above to add them here.</span>
+          </div>
+        </div>
+      </div>
+      <div class="folder-modal-footer">
+        <button type="button" class="btn btn-outline btn-sm" id="mfm-cancel-btn">Cancel</button>
+        <button type="button" class="btn btn-primary btn-sm" id="mfm-queue-btn" disabled>🚀 Queue Selected Folders (0)</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/main.js"></script>
 </body>
 

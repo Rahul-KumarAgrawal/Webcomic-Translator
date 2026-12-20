@@ -62,26 +62,112 @@ class InpaintMixin:
             return image.copy()
         img_np = np.array(image).copy()
         floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
+        use_text_seg = str(self.cfg.get("text_mask_engine", "default") or "default").strip().lower() == "manga_text_seg_2025"
 
-        if floating_style in ("opencv_outline", "lama_outline", "aot_outline"):
+        # When Manga-Text-Seg-2025 is enabled on Solid Fill, precompute the pixel-exact letter mask
+        # from the original image so we can wipe any residual edge strokes inside bubbles AND erase
+        # free-floating text over artwork cleanly without stamping a box.
+        pre_seg_mask = None
+        if use_text_seg:
+            active_regs = [r for r in regions if not getattr(r, "skip_inpaint", False)]
+            if active_regs:
+                pre_seg_mask = self._generate_manga_text_seg_mask(image, active_regs, threshold=0.36, dilate_px=7)
+
+        if floating_style in ("opencv_outline", "lama_outline", "aot_outline") or (use_text_seg and floating_style == "default"):
             sfx_regions = []
+            bubble_regions = []
             for r in regions:
                 self._strip_partial_mask(img_np, r)
                 if getattr(r, "bubble_id", -1) == -1 and r.mask_pts is None:
                     sfx_regions.append(r)
                 else:
-                    self._clean_region_np(img_np, r, use_segmentation=use_segmentation, global_mask=global_mask)
+                    bubble_regions.append(r)
+                    others = [o for o in regions if o is not r]
+                    self._clean_region_np(
+                        img_np, r, use_segmentation=use_segmentation, global_mask=global_mask, other_regions=others
+                    )
+            if pre_seg_mask is not None and bubble_regions:
+                self._erase_residual_seg_mask_in_bubbles(img_np, image, bubble_regions, pre_seg_mask, regions)
             if sfx_regions:
                 ai_engine = "lama" if floating_style == "lama_outline" else ("aot" if floating_style == "aot_outline" else "none")
                 res_img = self._apply_floating_stroke_clean(
-                    Image.fromarray(img_np), sfx_regions, ai_engine=ai_engine
+                    Image.fromarray(img_np), sfx_regions, ai_engine=ai_engine, pre_seg_mask=pre_seg_mask
                 )
                 return res_img
             return Image.fromarray(img_np)
 
         for r in regions:
-            self._clean_region_np(img_np, r, use_segmentation=use_segmentation, global_mask=global_mask)
+            others = [o for o in regions if o is not r]
+            self._clean_region_np(
+                img_np, r, use_segmentation=use_segmentation, global_mask=global_mask, other_regions=others
+            )
+        if pre_seg_mask is not None:
+            bubble_regs = [r for r in regions if not getattr(r, "skip_inpaint", False) and (r.mask_pts is not None or getattr(r, "bubble_id", -1) != -1)]
+            if bubble_regs:
+                self._erase_residual_seg_mask_in_bubbles(img_np, image, bubble_regs, pre_seg_mask, regions)
         return Image.fromarray(img_np)
+
+    def _erase_residual_seg_mask_in_bubbles(
+        self,
+        img_np: np.ndarray,
+        orig_image: Image.Image,
+        bubble_regions: List[BubbleRegion],
+        seg_mask: np.ndarray,
+        all_regions: List[BubbleRegion],
+    ) -> None:
+        """Erase any remaining pixel-exact text strokes inside solid bubbles using *seg_mask*."""
+        import cv2
+
+        img_h, img_w = img_np.shape[:2]
+        orig_np = np.asarray(orig_image if orig_image.mode == "RGB" else orig_image.convert("RGB"))
+        for r in bubble_regions:
+            if getattr(r, "skip_inpaint", False):
+                continue
+            rx1 = max(0, int(r.x))
+            ry1 = max(0, int(r.y))
+            rx2 = min(img_w, int(r.x + r.w))
+            ry2 = min(img_h, int(r.y + r.h))
+            if rx2 <= rx1 or ry2 <= ry1:
+                continue
+            sm = seg_mask[ry1:ry2, rx1:rx2].copy()
+            if not np.any(sm > 0):
+                continue
+            # Never erase inside a skip_inpaint neighbor
+            for oth in all_regions:
+                if oth is r or not getattr(oth, "skip_inpaint", False):
+                    continue
+                ox1, oy1, ox2, oy2 = oth.bbox
+                if ox1 >= rx2 or ox2 <= rx1 or oy1 >= ry2 or oy2 <= ry1:
+                    continue
+                sm[max(0, oy1 - ry1) : min(ry2 - ry1, oy2 - ry1), max(0, ox1 - rx1) : min(rx2 - rx1, ox2 - rx1)] = 0
+            if not np.any(sm > 0):
+                continue
+            bg_color = self._sample_bg_color_np(img_np, r)
+            # Only fill strokes that are genuinely dark/contrasting leftovers compared to bg_color
+            patch_now = img_np[ry1:ry2, rx1:rx2]
+            diff = np.max(np.abs(patch_now.astype(np.int16) - np.array(bg_color, dtype=np.int16)), axis=2)
+            # Protect dark outer bubble borders that touch exterior of r.bbox
+            if r.mask_pts is not None and len(r.mask_pts) >= 3:
+                pts = np.asarray(r.mask_pts, dtype=np.int32).reshape(-1, 2) - np.array([rx1, ry1], dtype=np.int32)
+                pm = np.zeros((ry2 - ry1, rx2 - rx1), dtype=np.uint8)
+                cv2.fillPoly(pm, [pts], 255)
+                pm_er = cv2.erode(pm, np.ones((5, 5), np.uint8))
+                if np.any(pm_er > 0):
+                    sm = cv2.bitwise_and(sm, pm_er)
+            else:
+                orig_gray = cv2.cvtColor(orig_np[ry1:ry2, rx1:rx2], cv2.COLOR_RGB2GRAY)
+                if float(np.median(orig_gray)) >= 190.0:
+                    dark_ol = (orig_gray < 90).astype(np.uint8)
+                    n_ol, lbl_ol = cv2.connectedComponents(dark_ol, connectivity=8)
+                    if n_ol > 1:
+                        rim = np.zeros_like(dark_ol, dtype=bool)
+                        rim[:2, :] = rim[-2:, :] = rim[:, :2] = rim[:, -2:] = True
+                        ext_ids = [int(l) for l in np.unique(lbl_ol[rim]) if l > 0]
+                        if ext_ids:
+                            sm[np.isin(lbl_ol, ext_ids)] = 0
+            target = (sm > 0) & (diff > 20)
+            if np.any(target):
+                patch_now[target] = bg_color
 
     @staticmethod
     def _mask_covers_region(mask_pts, region: BubbleRegion, min_span: float = 0.78) -> bool:
@@ -171,6 +257,14 @@ class InpaintMixin:
         non_ink = in_px[luma > 100] if float(np.mean(bg)) > 120.0 else in_px[luma < 150]
         if len(non_ink) < 20:
             return False
+        # Preserve real monochrome spiky starburst bubbles (pure white/cream interior + crisp dark spikes):
+        # anti-aliased gray spike tips must NOT trigger a false "fake artwork" rejection.
+        if float(np.mean(bg)) >= 210.0:
+            pure_white_frac = float(np.mean(np.min(in_px, axis=1) >= 225))
+            dark_spike_frac = float(np.mean(luma <= 85))
+            sat_vals = np.max(non_ink, axis=1) - np.min(non_ink, axis=1)
+            if pure_white_frac >= 0.45 and dark_spike_frac >= 0.04 and float(np.percentile(sat_vals, 85)) <= 22.0:
+                return False
         ni_dist = np.max(np.abs(non_ink.astype(np.int16) - bg.astype(np.int16)), axis=1)
         if float(np.mean(ni_dist > 28)) <= 0.22:
             return False
@@ -253,15 +347,23 @@ class InpaintMixin:
         floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
         is_outline = floating_style in ("opencv_outline", "lama_outline", "aot_outline")
 
+        if cached_image.mode != "RGB":
+            cached_image = cached_image.convert("RGB")
+        if orig_image.mode != "RGB":
+            orig_image = orig_image.convert("RGB")
+        if orig_image.size != cached_image.size:
+            orig_image = orig_image.resize(cached_image.size, Image.LANCZOS)
+
         img_np = np.array(cached_image).copy()
         orig_np = np.array(orig_image)
         img_h, img_w = img_np.shape[:2]
+        orig_h, orig_w = orig_np.shape[:2]
         for r in floating_regions:
             pad = 6 if (is_outline and getattr(r, "bubble_id", -1) == -1 and r.mask_pts is None) else 4
             x1 = max(0, r.x - pad)
             y1 = max(0, r.y - pad)
-            x2 = min(img_w, r.x + r.w + pad)
-            y2 = min(img_h, r.y + r.h + pad)
+            x2 = min(img_w, orig_w, r.x + r.w + pad)
+            y2 = min(img_h, orig_h, r.y + r.h + pad)
             if x2 > x1 and y2 > y1:
                 img_np[y1:y2, x1:x2] = orig_np[y1:y2, x1:x2]
 
@@ -345,9 +447,13 @@ class InpaintMixin:
         return cv2.dilate(kept, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_k, dilate_k)))
 
     def _apply_floating_stroke_clean(
-        self, image: Image.Image, sfx_regions: List[BubbleRegion], ai_engine: str = "none"
+        self,
+        image: Image.Image,
+        sfx_regions: List[BubbleRegion],
+        ai_engine: str = "none",
+        pre_seg_mask: Optional[np.ndarray] = None,
     ) -> Image.Image:
-        """Clean floating text regions via tight stroke mask + OpenCV Telea, AOT, or Ogkalu LaMa."""
+        """Clean floating text regions via tight stroke / Manga-Text-Seg-2025 mask + Telea, AOT, or Ogkalu LaMa."""
         import cv2
 
         img_np = np.array(image).copy()
@@ -355,6 +461,9 @@ class InpaintMixin:
         sfx_mask = np.zeros((img_h, img_w), dtype=np.uint8)
         fallback_regions = []
         use_ai = ai_engine in ("lama", "aot")
+        seg_mask_all = pre_seg_mask
+        if seg_mask_all is None and str(self.cfg.get("text_mask_engine", "default") or "default").strip().lower() == "manga_text_seg_2025":
+            seg_mask_all = self._generate_manga_text_seg_mask(image, sfx_regions, threshold=0.36, dilate_px=7)
 
         for r in sfx_regions:
             pad = 6
@@ -363,11 +472,20 @@ class InpaintMixin:
             if x2 <= x1 or y2 <= y1:
                 continue
             patch_np = img_np[y1:y2, x1:x2]
-            if use_ai:
-                edge_bg = self._sample_bg_color_np(img_np, r)
-                if self._is_floating_patch_uniform(patch_np, img_np, r, edge_bg):
-                    fallback_regions.append(r)
+            edge_bg = self._sample_bg_color_np(img_np, r)
+            is_uniform = self._is_floating_patch_uniform(patch_np, img_np, r, edge_bg)
+            if seg_mask_all is not None:
+                s_mask = seg_mask_all[y1:y2, x1:x2]
+                if np.any(s_mask > 0):
+                    if is_uniform:
+                        # Exact pixel fill on uniform background: zero box, zero Telea blur!
+                        patch_np[s_mask > 0] = edge_bg
+                        continue
+                    sfx_mask[y1:y2, x1:x2] = cv2.bitwise_or(sfx_mask[y1:y2, x1:x2], s_mask)
                     continue
+            if use_ai and is_uniform:
+                fallback_regions.append(r)
+                continue
             s_mask = self._extract_floating_stroke_mask(patch_np, dilate_k=9)
             if np.max(s_mask) == 0:
                 if use_ai:
@@ -495,6 +613,155 @@ class InpaintMixin:
 
         return mask
 
+    @staticmethod
+    def _convert_bn_to_gn(module) -> None:
+        """Convert BatchNorm2d layers in decoder to GroupNorm (exact architecture of Manga-Text-Segmentation-2025)."""
+        import torch.nn as nn
+
+        for name, child in module.named_children():
+            if isinstance(child, nn.BatchNorm2d):
+                num_channels = child.num_features
+                num_groups = 8
+                if num_channels < num_groups or num_channels % num_groups != 0:
+                    for i in range(min(num_channels, 8), 1, -1):
+                        if num_channels % i == 0:
+                            num_groups = i
+                            break
+                    else:
+                        num_groups = 1
+                setattr(module, name, nn.GroupNorm(num_groups=num_groups, num_channels=num_channels))
+            else:
+                InpaintMixin._convert_bn_to_gn(child)
+
+    def _get_manga_text_seg_model(self, auto_download: bool = True):
+        """Lazy-load a-b-c-x-y-z/Manga-Text-Segmentation-2025 (UNet++ EfficientNetV2 pixel text mask)."""
+        if getattr(self, "_manga_text_seg_model", None) is not None:
+            return self._manga_text_seg_model
+
+        from pathlib import Path
+        import torch
+
+        model_dir = inpaint_path("manga-text-seg-2025")
+        weights_path = model_dir / "model.pth"
+        if not weights_path.exists():
+            if not auto_download:
+                return None
+            try:
+                from huggingface_hub import hf_hub_download
+
+                model_dir.mkdir(parents=True, exist_ok=True)
+                logger.info("[Manga-Text-Seg-2025] Downloading model.pth from HuggingFace...")
+                weights_path = Path(
+                    hf_hub_download(
+                        repo_id="a-b-c-x-y-z/Manga-Text-Segmentation-2025",
+                        filename="model.pth",
+                        local_dir=str(model_dir),
+                    )
+                )
+            except Exception as e:
+                logger.warning("[Manga-Text-Seg-2025] Model missing and download failed (%s).", e)
+                return None
+
+        try:
+            import segmentation_models_pytorch as smp
+
+            net = smp.UnetPlusPlus(
+                encoder_name="tu-efficientnetv2_rw_m",
+                encoder_weights=None,
+                in_channels=3,
+                classes=1,
+                activation=None,
+                decoder_attention_type="scse",
+            )
+            self._convert_bn_to_gn(net.decoder)
+            state_dict = torch.load(str(weights_path), map_location=self.device, weights_only=True)
+            net.load_state_dict(state_dict, strict=True)
+            net.to(self.device)
+            net.eval()
+            self._manga_text_seg_model = net
+            print(f"[Manga-Text-Seg-2025] Loaded pixel text mask model on {self.device}")
+            logger.info("[Modular] [VRAM] Loaded Manga-Text-Segmentation-2025 on %s", self.device)
+            return net
+        except Exception as e:
+            logger.error("[Manga-Text-Seg-2025] Failed to load model: %s", e)
+            self._manga_text_seg_model = None
+            return None
+
+    def _generate_manga_text_seg_mask(
+        self,
+        image: Image.Image,
+        regions: List[BubbleRegion],
+        threshold: float = 0.45,
+        dilate_px: int = 5,
+    ) -> Optional[np.ndarray]:
+        """Generate a pixel-exact letter mask using Manga-Text-Segmentation-2025 cropped per region."""
+        net = self._get_manga_text_seg_model(auto_download=True)
+        if net is None:
+            return None
+
+        import cv2
+        import torch
+        import torch.nn.functional as F
+
+        img_rgb = image if image.mode == "RGB" else image.convert("RGB")
+        img_np = np.asarray(img_rgb)
+        img_h, img_w = img_np.shape[:2]
+        mask = np.zeros((img_h, img_w), dtype=np.uint8)
+        mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
+        use_cuda = str(self.device).startswith("cuda") and torch.cuda.is_available()
+
+        ctx_pad = 32
+        keep_pad = 6
+        kernel_d = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px)) if dilate_px > 1 else None
+
+        with torch.inference_mode():
+            for r in regions:
+                if getattr(r, "skip_inpaint", False):
+                    continue
+                rx1 = max(0, int(r.x))
+                ry1 = max(0, int(r.y))
+                rx2 = min(img_w, int(r.x + r.w))
+                ry2 = min(img_h, int(r.y + r.h))
+                if rx2 <= rx1 or ry2 <= ry1:
+                    continue
+
+                cx1 = max(0, rx1 - ctx_pad)
+                cy1 = max(0, ry1 - ctx_pad)
+                cx2 = min(img_w, rx2 + ctx_pad)
+                cy2 = min(img_h, ry2 + ctx_pad)
+                patch = img_np[cy1:cy2, cx1:cx2]
+                ph, pw = patch.shape[:2]
+                if ph < 8 or pw < 8:
+                    continue
+
+                pad_h = (32 - ph % 32) % 32
+                pad_w = (32 - pw % 32) % 32
+                t = torch.from_numpy(np.ascontiguousarray(patch)).to(self.device).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+                t = (t - mean) / std
+                if pad_h > 0 or pad_w > 0:
+                    t = F.pad(t, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
+
+                if use_cuda:
+                    with torch.amp.autocast("cuda"):
+                        probs = net(t).sigmoid()
+                else:
+                    probs = net(t).sigmoid()
+
+                prob_np = probs[0, 0, :ph, :pw].float().cpu().numpy()
+                bin_patch = (prob_np > threshold).astype(np.uint8) * 255
+                # Crop strictly to region box (+ small anti-alias margin) so nearby art/borders aren't masked
+                kx1 = max(0, rx1 - keep_pad)
+                ky1 = max(0, ry1 - keep_pad)
+                kx2 = min(img_w, rx2 + keep_pad)
+                ky2 = min(img_h, ry2 + keep_pad)
+                sub_m = bin_patch[ky1 - cy1 : ky2 - cy1, kx1 - cx1 : kx2 - cx1]
+                if kernel_d is not None and np.any(sub_m):
+                    sub_m = cv2.dilate(sub_m, kernel_d, iterations=1)
+                mask[ky1:ky2, kx1:kx2] = cv2.bitwise_or(mask[ky1:ky2, kx1:kx2], sub_m)
+
+        return mask
+
     def _build_inpaint_mask(
         self,
         image: Image.Image,
@@ -502,7 +769,7 @@ class InpaintMixin:
         use_segmentation: bool = False,
         dilate_px: int = 0,
     ) -> np.ndarray:
-        """Build a binary uint8 (H, W) inpaint mask, respecting SAM masks and image bounds."""
+        """Build a binary uint8 (H, W) inpaint mask, respecting SAM / Manga-Text-Seg-2025 masks and image bounds."""
         import cv2
 
         if self.cfg.get("use_sam_masks", False):
@@ -512,12 +779,20 @@ class InpaintMixin:
             unload_sam()
             return mask
 
+        text_mask_engine = str(self.cfg.get("text_mask_engine", "default") or "default").strip().lower()
+        if text_mask_engine == "manga_text_seg_2025":
+            seg_mask = self._generate_manga_text_seg_mask(image, regions)
+            if seg_mask is not None:
+                if dilate_px > 0 and np.max(seg_mask) > 0:
+                    seg_mask = cv2.dilate(seg_mask, np.ones((dilate_px, dilate_px), np.uint8), iterations=1)
+                return seg_mask
+
         if use_segmentation:
             return self._generate_precise_text_mask(image, regions)
 
         img_h, img_w = image.height, image.width
         mask = np.zeros((img_h, img_w), dtype=np.uint8)
-        img_np_full = None
+        img_np_full = np.array(image)
         for r in regions:
             if r.mask_pts is not None and len(r.mask_pts) >= 3 and self._mask_covers_region(r.mask_pts, r):
                 pts = np.asarray(r.mask_pts, dtype=np.int32).reshape(-1, 2)
@@ -531,8 +806,19 @@ class InpaintMixin:
                     erode_px = self._resolve_mask_shrink_px(r.w, r.h, min_auto=2, max_auto=5)
                     k = erode_px * 2 + 1
                     poly_roi = cv2.erode(poly_roi, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+                    # Snap polygon strictly inside real dark bubble outline so AI inpainting never creeps out
+                    poly_roi = self._clip_mask_to_bubble_outline(img_np_full[by1:by2, bx1:bx2], poly_roi, r, bx1, by1)
                     if np.max(poly_roi) > 0:
                         mask[by1:by2, bx1:bx2] = cv2.bitwise_or(mask[by1:by2, bx1:bx2], poly_roi)
+                        # Zero-leftover-text guarantee: ensure high-contrast interior glyphs inside r.bbox are masked
+                        rx1 = max(0, r.x)
+                        ry1 = max(0, r.y)
+                        rx2 = min(img_w, r.x + r.w)
+                        ry2 = min(img_h, r.y + r.h)
+                        if rx2 > rx1 and ry2 > ry1:
+                            g_ink = self._extract_residual_text_ink_mask(img_np_full, rx1, ry1, rx2, ry2)
+                            if g_ink is not None and np.any(g_ink):
+                                mask[ry1:ry2, rx1:rx2] = cv2.bitwise_or(mask[ry1:ry2, rx1:rx2], g_ink)
                         continue
             t_pts = getattr(r, "text_mask_pts", None)
             if t_pts is not None and len(t_pts) >= 3:
@@ -555,8 +841,6 @@ class InpaintMixin:
             x2 = min(img_w, r.x + r.w)
             y2 = min(img_h, r.y + r.h)
             if x2 > x1 and y2 > y1:
-                if img_np_full is None:
-                    img_np_full = np.array(image)
                 patch_np = img_np_full[y1:y2, x1:x2]
                 _, constrained_mask = self._extract_constrained_bubble_fill(patch_np, img_np_full, r)
                 if constrained_mask is not None and np.max(constrained_mask) > 0:
@@ -1046,8 +1330,117 @@ class InpaintMixin:
             cur[m_bool] = sm[m_bool]
         img_np[by1:by2, bx1:bx2] = np.clip(cur, 0, 255).astype(np.uint8)
 
+    @staticmethod
+    def _clip_mask_to_bubble_outline(
+        patch_np: np.ndarray, poly_mask: np.ndarray, region: BubbleRegion, bx1: int, by1: int
+    ) -> np.ndarray:
+        """
+        Keep *poly_mask* strictly inside the real dark bubble border by removing any rim
+        overshoot that crosses a continuous dark outline connected to the exterior of *poly_mask*.
+        """
+        import cv2
+
+        bh, bw = poly_mask.shape[:2]
+        if bh < 16 or bw < 16 or not np.any(poly_mask > 0):
+            return poly_mask
+        gray = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY) if patch_np.ndim == 3 else patch_np
+        # Only tighten bright/light bubbles where dark outlines clearly define the boundary
+        inner_px = gray[poly_mask > 0]
+        if len(inner_px) < 30 or float(np.median(inner_px)) < 155.0:
+            return poly_mask
+
+        # Detect dark outlines touching the outer edge or exterior of the raw polygon
+        dark_ol = (gray < 105).astype(np.uint8)
+        n_d, lbl_d = cv2.connectedComponents(dark_ol, connectivity=8)
+        if n_d <= 1:
+            return poly_mask
+        rim_seed = (poly_mask == 0)
+        if not np.any(rim_seed):
+            return poly_mask
+        ext_ids = [int(l) for l in np.unique(lbl_d[rim_seed]) if l > 0]
+        if not ext_ids:
+            return poly_mask
+        ext_dark = np.isin(lbl_d, ext_ids).astype(np.uint8) * 255
+        # Only keep pixels inside poly_mask that are not ext_dark and remain connected to region center
+        # (never leaking outside the closed dark outline barrier).
+        cand = ((poly_mask > 0) & (ext_dark == 0)).astype(np.uint8) * 255
+        n_c, lbl_c = cv2.connectedComponents(cand, connectivity=8)
+        if n_c <= 2:
+            return cand if np.any(cand) else poly_mask
+        rx1 = max(0, min(bw - 1, region.x - bx1))
+        ry1 = max(0, min(bh - 1, region.y - by1))
+        rx2 = max(rx1 + 1, min(bw, region.x + region.w - bx1))
+        ry2 = max(ry1 + 1, min(bh, region.y + region.h - by1))
+        seed_ids = [int(l) for l in np.unique(lbl_c[ry1:ry2, rx1:rx2]) if l > 0]
+        if not seed_ids:
+            return poly_mask
+        kept = np.isin(lbl_c, seed_ids).astype(np.uint8) * 255
+        # Fill internal text holes enclosed inside kept interior so glyphs themselves stay masked
+        cnts, _ = cv2.findContours(kept, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            return poly_mask
+        filled = np.zeros_like(kept)
+        cv2.drawContours(filled, cnts, -1, 255, cv2.FILLED)
+        filled = cv2.bitwise_and(filled, poly_mask)
+        # Keep only if we preserve enough of region.bbox (avoid over-trimming broken-outline bubbles)
+        orig_cov = max(1, int(np.sum(poly_mask[ry1:ry2, rx1:rx2] > 0)))
+        new_cov = int(np.sum(filled[ry1:ry2, rx1:rx2] > 0))
+        if new_cov < 0.72 * orig_cov:
+            return poly_mask
+        return filled
+
+    @staticmethod
+    def _extract_residual_text_ink_mask(
+        img_np: np.ndarray, rx1: int, ry1: int, rx2: int, ry2: int
+    ) -> Optional[np.ndarray]:
+        """
+        Return a dilated mask of isolated high-contrast text glyphs strictly inside (rx1, ry1, rx2, ry2)
+        while excluding any continuous dark outline or artwork that extends past the padded box.
+        """
+        import cv2
+
+        img_h, img_w = img_np.shape[:2]
+        rw, rh = rx2 - rx1, ry2 - ry1
+        if rw < 6 or rh < 6:
+            return None
+        pad = 8
+        px1, py1 = max(0, rx1 - pad), max(0, ry1 - pad)
+        px2, py2 = min(img_w, rx2 + pad), min(img_h, ry2 + pad)
+        p_rgb = img_np[py1:py2, px1:px2]
+        p_gray = cv2.cvtColor(p_rgb, cv2.COLOR_RGB2GRAY) if p_rgb.ndim == 3 else p_rgb
+        box_gray = p_gray[ry1 - py1 : ry2 - py1, rx1 - px1 : rx2 - px1]
+        bg_med = float(np.median(box_gray))
+        if bg_med >= 120.0:
+            fg = (p_gray < min(125.0, bg_med - 45.0)).astype(np.uint8)
+        else:
+            fg = (p_gray > max(130.0, bg_med + 45.0)).astype(np.uint8)
+        n_c, lbl_c = cv2.connectedComponents(fg, connectivity=8)
+        if n_c <= 1:
+            return None
+        far_mask = np.ones_like(fg, dtype=bool)
+        far_mask[ry1 - py1 : ry2 - py1, rx1 - px1 : rx2 - px1] = False
+        ext_ids = {int(l) for l in np.unique(lbl_c[far_mask]) if l > 0}
+        sub_lbl = lbl_c[ry1 - py1 : ry2 - py1, rx1 - px1 : rx2 - px1]
+        glyphs = np.zeros((rh, rw), dtype=np.uint8)
+        for lid in np.unique(sub_lbl):
+            if lid > 0 and int(lid) not in ext_ids:
+                glyphs[sub_lbl == lid] = 255
+        if not np.any(glyphs):
+            return None
+        glyphs = cv2.dilate(glyphs, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        # Ensure dilation never creeps back onto exterior border components
+        if ext_ids:
+            ext_sub = np.isin(sub_lbl, list(ext_ids))
+            glyphs[ext_sub] = 0
+        return glyphs
+
     def _clean_region_np(
-        self, img_np: np.ndarray, region: BubbleRegion, use_segmentation: bool = False, global_mask=None
+        self,
+        img_np: np.ndarray,
+        region: BubbleRegion,
+        use_segmentation: bool = False,
+        global_mask=None,
+        other_regions: Optional[List[BubbleRegion]] = None,
     ) -> None:
         """Inpaint a single region directly inside *img_np* (H, W, 3) uint8, staying inside bubbles."""
         import cv2
@@ -1120,6 +1513,7 @@ class InpaintMixin:
                         is_translucent = True
 
                 if is_translucent:
+                    ring_lap90 = 99.0
                     ring_stat_mask = (eroded > 0) & (text_mask == 0)
                     if int(np.sum(ring_stat_mask)) < 20 and np.any(eroded > 0):
                         ring_stat_mask = (eroded > 0) & (~ink_halo)
@@ -1161,6 +1555,18 @@ class InpaintMixin:
                         bright_px = cand_px[luma_c >= hi_thresh]
                         if len(bright_px) >= 10:
                             bg_color = tuple(int(c) for c in np.median(bright_px, axis=0))
+
+                    # Faint/soft/cloud light speech bubbles (no sharp colored artwork showing through):
+                    # fill the FULL bubble interior smoothly so it looks like ONE single bubble instead
+                    # of stamping a sharp rectangular patch around only the original text box.
+                    bg_sat_f = max(bg_color) - min(bg_color)
+                    bg_mean_f = float(np.mean(bg_color))
+                    pure_white_frac = float(np.mean(np.min(cand_px, axis=1) >= 220)) if len(cand_px) >= 10 else 0.0
+                    is_soft_faint_bubble = (
+                        bg_mean_f >= 195.0
+                        and bg_sat_f <= 25
+                        and (ring_lap90 <= 24.0 or pure_white_frac >= 0.35)
+                    )
 
                     if tx2 > tx1 and ty2 > ty1:
                         # Protect outer bubble outlines strictly inside rim_zone only:
@@ -1204,14 +1610,32 @@ class InpaintMixin:
                                 ):
                                     inside_outline = reachable
 
-                        fill_mask = cv2.bitwise_and(text_fill, inside_outline)
-                        if not np.any(fill_mask):
+                        if is_soft_faint_bubble:
+                            # Fill the WHOLE faint/cloud bubble seamlessly as one single bubble!
                             fill_mask = cv2.bitwise_and(eroded, inside_outline)
-                        if not np.any(fill_mask):
-                            fill_mask = eroded
+                            if not np.any(fill_mask):
+                                fill_mask = eroded
+                            if other_regions:
+                                for oth in other_regions:
+                                    if not getattr(oth, "skip_inpaint", False):
+                                        continue
+                                    ox1, oy1, ox2, oy2 = oth.bbox
+                                    if ox1 >= bx2 or ox2 <= bx1 or oy1 >= by2 or oy2 <= by1:
+                                        continue
+                                    lx1, ly1 = max(0, ox1 - bx1 - 2), max(0, oy1 - by1 - 2)
+                                    lx2, ly2 = min(bw, ox2 - bx1 + 2), min(bh, oy2 - by1 + 2)
+                                    if lx2 > lx1 and ly2 > ly1:
+                                        fill_mask[ly1:ly2, lx1:lx2] = 0
+                        else:
+                            fill_mask = cv2.bitwise_and(text_fill, inside_outline)
+                            if not np.any(fill_mask):
+                                fill_mask = cv2.bitwise_and(eroded, inside_outline)
+                            if not np.any(fill_mask):
+                                fill_mask = eroded
                     else:
                         fill_mask = eroded
-                    blurred = cv2.GaussianBlur(fill_mask.astype(np.float32), (3, 3), 0)
+                    blur_k = (7, 7) if is_soft_faint_bubble else (3, 3)
+                    blurred = cv2.GaussianBlur(fill_mask.astype(np.float32), blur_k, 0)
                     alpha = np.where(fill_mask > 0, np.clip(blurred, 0, 255) / 255.0, 0.0)[:, :, np.newaxis]
                     bg_arr = np.array(bg_color, dtype=np.float32).reshape(1, 1, 3)
                     blended = patch_np.astype(np.float32) * (1.0 - alpha) + bg_arr * alpha
@@ -1256,18 +1680,27 @@ class InpaintMixin:
                                 if contours:
                                     filled = np.zeros_like(interior)
                                     cv2.drawContours(filled, contours, -1, 255, cv2.FILLED)
-                                    # Fill dark text glyphs surrounded by filled interior without crossing outlines
-                                    filled_nbr = cv2.boxFilter((filled > 0).astype(np.float32), -1, (13, 13))
-                                    filled = np.where(
-                                        (filled > 0) | ((eroded > 0) & (text_mask > 0) & (filled_nbr >= 0.45)),
-                                        255,
-                                        0,
-                                    ).astype(np.uint8)
                                     filled = cv2.bitwise_and(filled, eroded)
                                     text_area = max(1, int(np.sum(text_mask > 0)))
                                     covered = int(np.sum((filled > 0) & (text_mask > 0)))
-                                    if covered >= 0.7 * text_area:
+                                    if covered >= 0.65 * text_area:
                                         fill_mask = filled
+
+                    # Snap solid fill strictly inside the real dark bubble outline so coarse masks never creep out
+                    fill_mask = self._clip_mask_to_bubble_outline(patch_np, fill_mask, region, bx1, by1)
+
+                    # Do not let cleaning a bubble creep into a neighbor bubble that is marked skip_inpaint
+                    if other_regions:
+                        for oth in other_regions:
+                            if not getattr(oth, "skip_inpaint", False):
+                                continue
+                            ox1, oy1, ox2, oy2 = oth.bbox
+                            if ox1 >= bx2 or ox2 <= bx1 or oy1 >= by2 or oy2 <= by1:
+                                continue
+                            lx1, ly1 = max(0, ox1 - bx1 - 2), max(0, oy1 - by1 - 2)
+                            lx2, ly2 = min(bw, ox2 - bx1 + 2), min(bh, oy2 - by1 + 2)
+                            if lx2 > lx1 and ly2 > ly1:
+                                fill_mask[ly1:ly2, lx1:lx2] = 0
 
                     blurred = cv2.GaussianBlur(fill_mask.astype(np.float32), (3, 3), 0)
                     alpha = np.where(fill_mask > 0, np.clip(blurred, 0, 255) / 255.0, 0.0)[:, :, np.newaxis]
@@ -1405,15 +1838,65 @@ class InpaintMixin:
                                     )
                                     if u_contours:
                                         cv2.drawContours(safe_interior, u_contours, -1, 255, cv2.FILLED)
-                                        safe_nbr = cv2.boxFilter((safe_interior > 0).astype(np.float32), -1, (13, 13))
-                                        safe_interior = np.where(
-                                            (safe_interior > 0) | ((safe_nbr >= 0.45) & (covered_bridge > 0)),
-                                            255,
-                                            0,
-                                        ).astype(np.uint8)
+                            # Also absorb isolated interior text glyphs near the box edge (e.g. '?' on a starburst edge)
+                            # without ever touching bubble outlines or exterior background that extend past r_patch.
+                            if np.any(safe_interior > 0) or np.any(covered_box > 0):
+                                pad_e = 6
+                                ex1, ey1 = max(0, rx1 - pad_e), max(0, ry1 - pad_e)
+                                ex2, ey2 = min(img_w, rx2 + pad_e), min(img_h, ry2 + pad_e)
+                                e_patch = img_np[ey1:ey2, ex1:ex2]
+                                e_dist = np.max(
+                                    np.abs(e_patch.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
+                                    axis=2,
+                                )
+                                e_nonbg = (e_dist > max(bg_thresh_u, 55)).astype(np.uint8)
+                                n_eb, lbl_eb = cv2.connectedComponents(e_nonbg, connectivity=8)
+                                if n_eb > 1:
+                                    e_far = np.ones_like(e_nonbg, dtype=bool)
+                                    e_far[ry1 - ey1 : ry2 - ey1, rx1 - ex1 : rx2 - ex1] = False
+                                    ext_eb = set(int(l) for l in np.unique(lbl_eb[e_far]) if l > 0)
+                                    sub_lbl = lbl_eb[ry1 - ey1 : ry2 - ey1, rx1 - ex1 : rx2 - ex1]
+                                    near_safe = cv2.dilate(
+                                        ((safe_interior > 0) | (covered_box > 0)).astype(np.uint8) * 255,
+                                        np.ones((5, 5), np.uint8),
+                                    ) > 0
+                                    int_glyphs = np.zeros_like(safe_interior)
+                                    for l_id in np.unique(sub_lbl[near_safe]):
+                                        if l_id > 0 and int(l_id) not in ext_eb:
+                                            int_glyphs[sub_lbl == l_id] = 255
+                                    if np.any(int_glyphs):
+                                        int_glyphs = cv2.dilate(int_glyphs, np.ones((3, 3), np.uint8))
+                                        ext_mask_sub = np.isin(sub_lbl, list(ext_eb)) if ext_eb else False
+                                        int_glyphs[ext_mask_sub] = 0
+                                        safe_interior = cv2.bitwise_or(safe_interior, int_glyphs)
                             fill_u = (safe_interior > 0) & uncovered
                             if np.any(fill_u):
                                 r_patch[fill_u] = bg_color
+                    # Final zero-leftover-text pass for solid bubbles: catch any isolated interior ink stroke
+                    # left inside region.bbox (e.g. thick punctuation/tail glyphs right inside the bubble rim)
+                    # without ever touching connected exterior outlines or panel borders.
+                    if not is_translucent:
+                        res_ink = self._extract_residual_text_ink_mask(img_np, rx1, ry1, rx2, ry2)
+                        if res_ink is not None and np.any(res_ink):
+                            if other_regions:
+                                for oth in other_regions:
+                                    if not getattr(oth, "skip_inpaint", False):
+                                        continue
+                                    ox1, oy1, ox2, oy2 = oth.bbox
+                                    if ox1 >= rx2 or ox2 <= rx1 or oy1 >= ry2 or oy2 <= ry1:
+                                        continue
+                                    lx1, ly1 = max(0, ox1 - rx1 - 2), max(0, oy1 - ry1 - 2)
+                                    lx2, ly2 = min(rx2 - rx1, ox2 - rx1 + 2), min(ry2 - ry1, oy2 - ry1 + 2)
+                                    if lx2 > lx1 and ly2 > ly1:
+                                        res_ink[ly1:ly2, lx1:lx2] = 0
+                            r_patch_now = img_np[ry1:ry2, rx1:rx2]
+                            r_dist2 = np.max(
+                                np.abs(r_patch_now.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
+                                axis=2,
+                            )
+                            target_res = (res_ink > 0) & (r_dist2 > 18)
+                            if np.any(target_res):
+                                r_patch_now[target_res] = bg_color
                     # Clean narrow vertical glyph tips (<=12px wide) that poke up to 10px across
                     # a flat split seam into an adjacent panel bar (e.g. Page 9 'ー' bottom tip).
                     if (
@@ -1569,6 +2052,12 @@ class InpaintMixin:
         if getattr(region, "bubble_id", -1) == -1 and edge_border_diff < 0.10 and core_edge_diff <= 45:
             return edge_bg, None
 
+        # Detect spiky/starburst or thick-bordered light bubble: crisp bright core surrounded by dark border/spikes.
+        core_luma_est = 0.299 * core_bg[0] + 0.587 * core_bg[1] + 0.114 * core_bg[2]
+        patch_gray_est = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY)
+        border_dark_ratio = float(np.mean(patch_gray_est[border_mask] < 105)) if np.any(border_mask) else 0.0
+        is_dark_spiky_bubble = core_luma_est >= 200.0 and border_dark_ratio >= 0.12
+
         # Check outer 2px border contrast against the core background
         color_dist = np.max(
             np.abs(patch_np.astype(np.int16) - np.array(core_bg, dtype=np.int16)),
@@ -1576,10 +2065,11 @@ class InpaintMixin:
         )
         border_diff_ratio = float(np.mean(color_dist[border_mask] > 55)) if np.any(border_mask) else 0.0
 
-        if getattr(region, "bubble_id", -1) == -1 and border_diff_ratio < 0.10:
+        if getattr(region, "bubble_id", -1) == -1 and border_diff_ratio < 0.10 and not is_dark_spiky_bubble:
             return edge_bg, None
 
-        bg_like = (color_dist <= 55).astype(np.uint8) * 255
+        bg_tol = 36 if (is_dark_spiky_bubble and core_luma_est >= 230.0) else 55
+        bg_like = (color_dist <= bg_tol).astype(np.uint8) * 255
         n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(bg_like, connectivity=8)
         if n_lbl <= 1:
             return edge_bg, None
@@ -1611,13 +2101,21 @@ class InpaintMixin:
             return edge_bg, None
         span_h = (f_ys.max() - f_ys.min() + 1) / float(max(1, ph))
         span_w = (f_xs.max() - f_xs.min() + 1) / float(max(1, pw))
-        if span_h < 0.80 or span_w < 0.80:
+        min_span_req = 0.52 if is_dark_spiky_bubble else 0.80
+        if span_h < min_span_req or span_w < min_span_req:
             return edge_bg, None
-        # Reject if contrasting text glyphs remain unmasked inside the inner region
+        # Reject if contrasting isolated text glyphs remain unmasked inside the inner region
+        # (ignore dark starburst spikes connected to the outer rim).
         if ph > 12 and pw > 12:
-            core_luma = 0.299 * core_bg[0] + 0.587 * core_bg[1] + 0.114 * core_bg[2]
-            patch_gray = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY)
+            core_luma = core_luma_est
+            patch_gray = patch_gray_est
             fg_mask = (patch_gray < 80) if core_luma >= 120 else (patch_gray > 180)
+            ext_fg_ids = set()
+            if is_dark_spiky_bubble:
+                n_ef, lbl_ef = cv2.connectedComponents(fg_mask.astype(np.uint8), connectivity=8)
+                if n_ef > 1:
+                    ext_fg_ids = {int(l) for l in np.unique(lbl_ef[border_mask]) if l > 0}
+                    fg_mask = (fg_mask) & (~np.isin(lbl_ef, list(ext_fg_ids)))
             uncov = np.zeros((ph, pw), dtype=np.uint8)
             uncov[4:-4, 4:-4] = ((filled[4:-4, 4:-4] == 0) & fg_mask[4:-4, 4:-4]).astype(np.uint8) * 255
             n_g, _, g_stats, _ = cv2.connectedComponentsWithStats(uncov, connectivity=8)
@@ -1634,7 +2132,7 @@ class InpaintMixin:
         if filled_ratio > 0.94 and border_diff_ratio < 0.08:
             return core_bg, None
 
-        # Trim 1px off the outer rim so anti-aliased dark outlines stay crisp
+        # Trim 1px off the outer rim so anti-aliased dark outlines/spikes stay crisp
         eroded = cv2.erode(filled, np.ones((3, 3), np.uint8), iterations=1)
         if np.max(eroded) == 0:
             eroded = filled

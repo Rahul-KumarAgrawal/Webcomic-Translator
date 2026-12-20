@@ -347,6 +347,11 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
             del self._ogkalu_bubble_model
             self._ogkalu_bubble_model = None
             unloaded = True
+        if hasattr(self, "_yolo11_bubble_model") and self._yolo11_bubble_model is not None:
+            logger.info("[Modular] [VRAM] Unloading YOLO11m-seg Bubble model from VRAM...")
+            del self._yolo11_bubble_model
+            self._yolo11_bubble_model = None
+            unloaded = True
         if hasattr(self, "_ogkalu_rtdetr_sess") and self._ogkalu_rtdetr_sess is not None:
             logger.info("[Modular] [VRAM] Unloading Ogkalu RT-DETR v2 session...")
             del self._ogkalu_rtdetr_sess
@@ -382,6 +387,14 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
             logger.info("[Modular] [VRAM] Unloading Ogkalu Inpaint session from VRAM...")
             del self._ogkalu_inpaint_sess
             self._ogkalu_inpaint_sess = None
+        if hasattr(self, "_manga_text_seg_model") and self._manga_text_seg_model is not None:
+            logger.info("[Modular] [VRAM] Unloading Manga-Text-Segmentation-2025 from VRAM...")
+            del self._manga_text_seg_model
+            self._manga_text_seg_model = None
+        if hasattr(self, "_yolo11_bubble_model") and self._yolo11_bubble_model is not None:
+            logger.info("[Modular] [VRAM] Unloading YOLO11m-seg Bubble model from VRAM...")
+            del self._yolo11_bubble_model
+            self._yolo11_bubble_model = None
         if hasattr(self, "_aot_inpaint_sess") and self._aot_inpaint_sess is not None:
             logger.info("[Modular] [VRAM] Unloading AOT Inpaint session from VRAM...")
             del self._aot_inpaint_sess

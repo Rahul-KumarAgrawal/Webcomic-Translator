@@ -320,30 +320,86 @@ def _get_output_dir(cfg: dict = None) -> str:
     return output_dir
 
 
-def _resolve_output_file(cbz_name: str, cfg: dict = None) -> str:
-    output_dir = os.path.abspath(_get_output_dir(cfg))
-    candidate = os.path.abspath(os.path.join(output_dir, cbz_name))
-    if os.path.commonpath([output_dir, candidate]) != output_dir:
+def _normalize_rel_cbz_name(raw_name: str) -> str:
+    """Normalize a relative CBZ path (forward slashes, safe components, no traversal)."""
+    raw = str(raw_name or "").replace("\\", "/").strip("/")
+    parts = [p.strip() for p in raw.split("/") if p.strip() and p.strip() != "."]
+    bad_chars = set('<>"|?*')
+    if not parts or any(
+        p == ".." or ":" in p or "\x00" in p or any(c in bad_chars for c in p)
+        for p in parts
+    ):
         raise ValueError("Invalid CBZ path")
+    return "/".join(parts)
+
+
+def _strip_cbz_ext(cbz_name: str) -> str:
+    return cbz_name[:-4] if cbz_name.lower().endswith(".cbz") else cbz_name
+
+
+def _resolve_under_dir(base_dir: str, rel_path: str) -> str:
+    norm = _normalize_rel_cbz_name(rel_path)
+    base_abs = os.path.abspath(base_dir)
+    candidate = os.path.abspath(os.path.join(base_abs, *norm.split("/")))
+    if os.path.commonpath([base_abs, candidate]) != base_abs:
+        raise ValueError("Invalid path")
     return candidate
 
 
+def _resolve_input_file(cbz_name: str) -> str:
+    return _resolve_under_dir(os.path.join(_ROOT, "input"), cbz_name)
+
+
+def _resolve_output_file(cbz_name: str, cfg: dict = None) -> str:
+    return _resolve_under_dir(_get_output_dir(cfg), cbz_name)
+
+
+def _resolve_session_json(cbz_name: str) -> str:
+    norm = _normalize_rel_cbz_name(cbz_name)
+    stem = _strip_cbz_ext(norm)
+    return _resolve_under_dir(SESSIONS_DIR, stem + ".json")
+
+
+def _resolve_session_subdir(kind: str, cbz_name_or_stem: str) -> str:
+    norm = _normalize_rel_cbz_name(cbz_name_or_stem)
+    stem = _strip_cbz_ext(norm)
+    return _resolve_under_dir(os.path.join(SESSIONS_DIR, kind), stem)
+
+
+def _prune_empty_parents(path: str, stop_dir: str) -> None:
+    stop_abs = os.path.abspath(stop_dir)
+    cur = os.path.abspath(os.path.dirname(path))
+    while cur != stop_abs and os.path.commonpath([stop_abs, cur]) == stop_abs:
+        try:
+            os.rmdir(cur)
+        except OSError:
+            break
+        cur = os.path.dirname(cur)
+
+
 def _list_output_cbzs(cfg: dict = None) -> list:
-    output_dir = _get_output_dir(cfg)
+    output_dir = os.path.abspath(_get_output_dir(cfg))
     if not os.path.isdir(output_dir):
         return []
     files = []
-    for entry in os.scandir(output_dir):
-        if entry.is_file() and entry.name.lower().endswith(".cbz"):
-            stem = entry.name[:-4] if entry.name.lower().endswith(".cbz") else entry.name
-            session_path = os.path.join(SESSIONS_DIR, stem + ".json")
+    for root, _, fnames in os.walk(output_dir):
+        for fname in fnames:
+            if not fname.lower().endswith(".cbz"):
+                continue
+            full_path = os.path.join(root, fname)
+            rel_name = os.path.relpath(full_path, output_dir).replace("\\", "/")
             try:
-                st = entry.stat()
+                session_path = _resolve_session_json(rel_name)
+                has_session = os.path.exists(session_path)
+            except ValueError:
+                has_session = False
+            try:
+                st = os.stat(full_path)
                 files.append({
-                    "cbz_name": entry.name,
+                    "cbz_name": rel_name,
                     "size_bytes": st.st_size,
                     "mtime": st.st_mtime,
-                    "has_session": os.path.exists(session_path),
+                    "has_session": has_session,
                 })
             except OSError:
                 pass
@@ -356,6 +412,23 @@ def _normalize_floating_text_style(val: str) -> str:
     if style in ("default", "box_border", "opencv_outline", "lama_outline", "aot_outline"):
         return style
     return "default"
+
+
+def _normalize_content_mode(val: str) -> str:
+    mode = str(val or "auto").strip().lower()
+    if mode in ("auto", "manga", "manhwa"):
+        return mode
+    return "auto"
+
+
+def _normalize_bubble_segmenter(val: str) -> str:
+    seg = str(val or "default").strip().lower()
+    return seg if seg in ("default", "yolo11m_seg") else "default"
+
+
+def _normalize_text_mask_engine(val: str) -> str:
+    eng = str(val or "default").strip().lower()
+    return eng if eng in ("default", "manga_text_seg_2025") else "default"
 
 
 def _save_cfg(cfg: dict) -> None:
@@ -389,11 +462,16 @@ class TranslationQueue:
             compress_output: bool = False,
             output_format: str = "webp",
             output_quality: int = 85,
-            floating_text_style: str = "default") -> str:
-        job_id = f"{cbz_name}_{int(time.time())}"
+            floating_text_style: str = "default",
+            content_mode: str = "auto",
+            bubble_segmenter: str = "default",
+            text_mask_engine: str = "default",
+            cbz_path: str = None) -> str:
+        job_id = f"job_{int(time.time() * 1000)}_{secrets.token_hex(4)}"
         job = {
             "id":          job_id,
             "cbz_name":    cbz_name,
+            "cbz_path":    cbz_path,
             "series":      series,
             "source_lang": source_lang,
             "target_lang": target_lang,
@@ -413,6 +491,9 @@ class TranslationQueue:
             "output_format": output_format,
             "output_quality": output_quality,
             "floating_text_style": _normalize_floating_text_style(floating_text_style),
+            "content_mode": _normalize_content_mode(content_mode),
+            "bubble_segmenter": _normalize_bubble_segmenter(bubble_segmenter),
+            "text_mask_engine": _normalize_text_mask_engine(text_mask_engine),
             "output_size_bytes": 0,
             "status":      "queued",
             "progress":    0,
@@ -586,8 +667,14 @@ def _run_job(job: dict):
         cfg["output_quality"] = int(job["output_quality"])
     if "floating_text_style" in job:
         cfg["floating_text_style"] = _normalize_floating_text_style(job["floating_text_style"])
+    if "content_mode" in job:
+        cfg["content_mode"] = _normalize_content_mode(job["content_mode"])
+    if "bubble_segmenter" in job:
+        cfg["bubble_segmenter"] = _normalize_bubble_segmenter(job["bubble_segmenter"])
+    if "text_mask_engine" in job:
+        cfg["text_mask_engine"] = _normalize_text_mask_engine(job["text_mask_engine"])
 
-    cbz_path   = os.path.join(_ROOT, "input", job["cbz_name"])
+    cbz_path   = job.get("cbz_path") or _resolve_input_file(job["cbz_name"])
     output_dir = cfg.get("output_folder", "./output")
     if not os.path.isabs(output_dir):
         output_dir = os.path.join(_ROOT, output_dir)
@@ -614,6 +701,7 @@ def _run_job(job: dict):
             cfg        = cfg,
             logger     = logger,
             progress_callback=progress,
+            cbz_rel_name=job["cbz_name"],
         )
     finally:
         with _tq._lock:
@@ -654,63 +742,121 @@ def index():
     return render_template("index.html", jobs=jobs, series_list=series_list, cfg=cfg, SUPPORTED_LANGUAGES=SUPPORTED_LANGUAGES)
 
 
+def _parse_bool_opt(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    return str(val).strip().lower() in ("true", "1", "on", "yes")
+
+
+def _extract_job_options(source_map, cfg_defaults: dict) -> dict:
+    source_lang = str(source_map.get("source_lang", "") or "").strip()
+    target_lang = str(source_map.get("target_lang", "eng_Latn") or "").strip() or "eng_Latn"
+    engine = str(source_map.get("translation_engine", "") or "").strip() or cfg_defaults.get("translation_engine", "nllb")
+    ocr_engine = str(source_map.get("ocr_engine", "") or "").strip() or cfg_defaults.get("ocr_engine", "auto")
+    detection_engine = str(source_map.get("detection_engine", "") or "").strip() or cfg_defaults.get("detection_engine", "ogkalu_rtdetr")
+    inpaint_engine = str(source_map.get("inpaint_engine", "") or "").strip() or cfg_defaults.get("inpaint_engine", "lama")
+    force_retranslate = _parse_bool_opt(source_map.get("force_retranslate"), False)
+
+    default_chunk_on = bool(cfg_defaults.get("manhwa_chunking", int(cfg_defaults.get("chunk_height", 0)) > 0))
+    if "chunk_height" in source_map:
+        try:
+            chunk_height = int(str(source_map.get("chunk_height") or "0").strip() or 0)
+        except (TypeError, ValueError):
+            chunk_height = 0
+        try:
+            chunk_overlap = int(str(source_map.get("chunk_overlap") or "0").strip() or 0)
+        except (TypeError, ValueError):
+            chunk_overlap = 0
+    else:
+        chunk_height = int(cfg_defaults.get("chunk_height", 0)) if default_chunk_on else 0
+        chunk_overlap = int(cfg_defaults.get("chunk_overlap", 0)) if default_chunk_on else 0
+
+    if "dynamic_page_cut" in source_map:
+        dynamic_page_cut = _parse_bool_opt(source_map.get("dynamic_page_cut"), True)
+    else:
+        dynamic_page_cut = bool(cfg_defaults.get("dynamic_page_cut", True))
+
+    ocr_super_res = _parse_bool_opt(source_map.get("ocr_super_res"), True)
+    ocr_upscale_factor = str(source_map.get("ocr_upscale_factor", "2") or "2").strip()
+    global_upscale_impl = str(source_map.get("global_upscale_mode", "none") or "none").strip().lower()
+    global_upscale = global_upscale_impl != "none"
+
+    if "compress_output" in source_map:
+        compress_output = _parse_bool_opt(source_map.get("compress_output"), False)
+    else:
+        compress_output = bool(cfg_defaults.get("compress_output", False))
+    output_format = str(source_map.get("output_format", "") or "").strip().lower() or cfg_defaults.get("output_format", "webp")
+    try:
+        output_quality = int(source_map.get("output_quality", cfg_defaults.get("output_quality", 85)))
+    except (TypeError, ValueError):
+        output_quality = int(cfg_defaults.get("output_quality", 85))
+    floating_text_style = _normalize_floating_text_style(
+        source_map.get("floating_text_style") or cfg_defaults.get("floating_text_style", "default")
+    )
+    content_mode = _normalize_content_mode(
+        source_map.get("content_mode") or cfg_defaults.get("content_mode", "auto")
+    )
+    bubble_segmenter = _normalize_bubble_segmenter(
+        source_map.get("bubble_segmenter") or cfg_defaults.get("bubble_segmenter", "default")
+    )
+    text_mask_engine = _normalize_text_mask_engine(
+        source_map.get("text_mask_engine") or cfg_defaults.get("text_mask_engine", "default")
+    )
+
+    return {
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "translation_engine": engine,
+        "ocr_engine": ocr_engine,
+        "detection_engine": detection_engine,
+        "inpaint_engine": inpaint_engine,
+        "force_retranslate": force_retranslate,
+        "chunk_height": chunk_height,
+        "chunk_overlap": chunk_overlap,
+        "dynamic_page_cut": dynamic_page_cut,
+        "ocr_super_res": ocr_super_res,
+        "ocr_upscale_factor": ocr_upscale_factor,
+        "global_upscale": global_upscale,
+        "global_upscale_impl": global_upscale_impl,
+        "compress_output": compress_output,
+        "output_format": output_format,
+        "output_quality": output_quality,
+        "floating_text_style": floating_text_style,
+        "content_mode": content_mode,
+        "bubble_segmenter": bubble_segmenter,
+        "text_mask_engine": text_mask_engine,
+    }
+
+
 @app.route("/upload", methods=["POST"])
 def upload():
     if "cbz_file" not in request.files:
         return jsonify({"error": "No file provided"}), 400
-    f           = request.files["cbz_file"]
-    series      = request.form.get("series", "Unknown").strip() or "Unknown"
-    source_lang = request.form.get("source_lang", "").strip()   # "" = auto-detect
-    target_lang = request.form.get("target_lang", "eng_Latn").strip() or "eng_Latn"
-    engine      = request.form.get("translation_engine", "").strip() or _load_cfg().get("translation_engine", "nllb")
-    ocr_engine  = request.form.get("ocr_engine", "").strip() or _load_cfg().get("ocr_engine", "auto")
-    detection_engine = request.form.get("detection_engine", "").strip() or _load_cfg().get("detection_engine", "ogkalu_rtdetr")
-    inpaint_engine = request.form.get("inpaint_engine", "").strip() or _load_cfg().get("inpaint_engine", "lama")
-
-    # Force re-translate flag
-    force_str = request.form.get("force_retranslate", "false").strip().lower()
-    force_retranslate = force_str in ("true", "1", "on", "yes")
-
-    # Manhwa chunking params
-    cfg_defaults = _load_cfg()
-    default_chunk_on = bool(cfg_defaults.get("manhwa_chunking", int(cfg_defaults.get("chunk_height", 0)) > 0))
-    if "chunk_height" in request.form:
-        chunk_height = int(request.form.get("chunk_height", "0").strip() or 0)
-        chunk_overlap = int(request.form.get("chunk_overlap", "0").strip() or 0)
-    else:
-        chunk_height = int(cfg_defaults.get("chunk_height", 0)) if default_chunk_on else 0
-        chunk_overlap = int(cfg_defaults.get("chunk_overlap", 0)) if default_chunk_on else 0
-    if "dynamic_page_cut" in request.form:
-        dynamic_page_cut = request.form.get("dynamic_page_cut", "true").strip().lower() in ("true", "1", "on", "yes")
-    else:
-        dynamic_page_cut = bool(cfg_defaults.get("dynamic_page_cut", True))
-
-    # OCR Quality params
-    ocr_super_res_str = request.form.get("ocr_super_res", "true").strip().lower()
-    ocr_super_res = ocr_super_res_str in ("true", "1", "on", "yes")
-    ocr_upscale_factor = request.form.get("ocr_upscale_factor", "2").strip()
-    
-    global_upscale_impl = request.form.get("global_upscale_mode", "none").strip().lower()
-    global_upscale = global_upscale_impl != "none"
-
-    if "compress_output" in request.form:
-        compress_output = request.form.get("compress_output", "false").strip().lower() in ("true", "1", "on", "yes")
-    else:
-        compress_output = bool(cfg_defaults.get("compress_output", False))
-    output_format = request.form.get("output_format", "").strip().lower() or cfg_defaults.get("output_format", "webp")
-    try:
-        output_quality = int(request.form.get("output_quality", cfg_defaults.get("output_quality", 85)))
-    except (TypeError, ValueError):
-        output_quality = int(cfg_defaults.get("output_quality", 85))
-    floating_text_style = _normalize_floating_text_style(
-        request.form.get("floating_text_style") or cfg_defaults.get("floating_text_style", "default")
-    )
-
-    if not f.filename.lower().endswith(".cbz"):
+    f = request.files["cbz_file"]
+    raw_name = request.form.get("relative_path", "").strip() or f.filename
+    if not raw_name.lower().endswith(".cbz"):
         return jsonify({"error": "Only .cbz files are accepted"}), 400
 
-    save_path = os.path.join(_ROOT, "input", f.filename)
-    
+    try:
+        cbz_name = _normalize_rel_cbz_name(raw_name)
+        save_path = _resolve_input_file(cbz_name)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    cfg_defaults = _load_cfg()
+    opts = _extract_job_options(request.form, cfg_defaults)
+    series_raw = request.form.get("series", "").strip()
+    if series_raw:
+        series = series_raw
+    elif "/" in cbz_name:
+        series = cbz_name.split("/")[0]
+    else:
+        series = "Unknown"
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
     # Retry save if file is locked (common on Windows if worker is still aborting previous job)
     saved = False
     for attempt in range(5):
@@ -719,36 +865,241 @@ def upload():
             saved = True
             break
         except OSError as e:
-            logger.warning("Upload retry %d: file locked (%s)", attempt+1, e)
+            logger.warning("Upload retry %d: file locked (%s)", attempt + 1, e)
             time.sleep(1.0)
 
     if not saved:
         return jsonify({"error": "The file is currently locked by a background process (likely a cancelling job). Please wait a few seconds and try again."}), 503
 
-    job_id = _tq.add(
-        f.filename, series, source_lang=source_lang,
-        target_lang=target_lang, translation_engine=engine,
-        ocr_engine=ocr_engine,
-        detection_engine=detection_engine,
-        inpaint_engine=inpaint_engine,
-        force_retranslate=force_retranslate,
-        chunk_height=chunk_height,
-        chunk_overlap=chunk_overlap,
-        dynamic_page_cut=dynamic_page_cut,
-        ocr_super_res=ocr_super_res,
-        ocr_upscale_factor=ocr_upscale_factor,
-        global_upscale=global_upscale,
-        global_upscale_impl=global_upscale_impl,
-        compress_output=compress_output,
-        output_format=output_format,
-        output_quality=output_quality,
-        floating_text_style=floating_text_style,
-    )
+    job_id = _tq.add(cbz_name, series, **opts)
     logger.info(
         "Queued: %s (series=%s, src=%s, tgt=%s, engine=%s, det=%s, ocr=%s, inpaint=%s, force=%s, chunk=%d/%d, job=%s)",
-        f.filename, series, source_lang or "auto", target_lang, engine, detection_engine, ocr_engine, inpaint_engine, force_retranslate, chunk_height, chunk_overlap, job_id,
+        cbz_name, series, opts["source_lang"] or "auto", opts["target_lang"], opts["translation_engine"],
+        opts["detection_engine"], opts["ocr_engine"], opts["inpaint_engine"], opts["force_retranslate"],
+        opts["chunk_height"], opts["chunk_overlap"], job_id,
     )
-    return jsonify({"ok": True, "job_id": job_id, "cbz_name": f.filename})
+    return jsonify({"ok": True, "job_id": job_id, "cbz_name": cbz_name})
+
+
+def _list_windows_drives() -> list:
+    drives = []
+    if os.name == "nt":
+        import string
+        try:
+            import ctypes
+            bitmask = ctypes.windll.kernel32.GetLogicalDrives()
+            for idx, letter in enumerate(string.ascii_uppercase):
+                if bitmask & (1 << idx):
+                    p = f"{letter}:\\"
+                    if os.path.isdir(p):
+                        drives.append({"name": f"Drive ({letter}:)", "path": p, "cbz_count": 0, "has_subdirs": True, "is_drive": True})
+        except Exception:
+            for letter in string.ascii_uppercase:
+                p = f"{letter}:\\"
+                if os.path.isdir(p):
+                    drives.append({"name": f"Drive ({letter}:)", "path": p, "cbz_count": 0, "has_subdirs": True, "is_drive": True})
+    else:
+        drives.append({"name": "/", "path": "/", "cbz_count": 0, "has_subdirs": True, "is_drive": True})
+    return drives
+
+
+def _quick_folder_stats(dir_path: str) -> tuple:
+    """Fast 1-level scan returning (immediate_cbz_count, has_subdirs)."""
+    cbz_count = 0
+    has_subdirs = False
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                try:
+                    if entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".cbz"):
+                        cbz_count += 1
+                    elif not has_subdirs and entry.is_dir(follow_symlinks=False):
+                        has_subdirs = True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return cbz_count, has_subdirs
+
+
+@app.route("/fs/list_dirs", methods=["GET"])
+@require_auth
+def fs_list_dirs():
+    """Browse directories on the backend machine for multi-folder selection."""
+    from core.cbz_handler import _natural_sort_key
+
+    raw_path = str(request.args.get("path", "") or "").strip()
+    shortcuts = []
+    input_dir = os.path.abspath(os.path.join(_ROOT, "input"))
+    if os.path.isdir(input_dir):
+        shortcuts.append({"label": "📥 Project input/", "path": input_dir})
+    home_dir = os.path.expanduser("~")
+    if os.path.isdir(home_dir):
+        shortcuts.append({"label": "🏠 Home", "path": home_dir})
+        for label, sub in (("⬇️ Downloads", "Downloads"), ("🖥️ Desktop", "Desktop"), ("📁 Documents", "Documents")):
+            cand = os.path.join(home_dir, sub)
+            if os.path.isdir(cand):
+                shortcuts.append({"label": label, "path": cand})
+
+    if not raw_path:
+        return jsonify({
+            "ok": True,
+            "path": "",
+            "name": "This PC / Drives",
+            "parent": "",
+            "current_cbz_count": 0,
+            "dirs": _list_windows_drives(),
+            "shortcuts": shortcuts,
+        })
+
+    target = os.path.abspath(raw_path)
+    if not os.path.isdir(target):
+        return jsonify({"error": f"Folder not found: {raw_path}"}), 404
+
+    parent = os.path.dirname(target)
+    if parent == target:
+        parent = ""
+
+    current_cbz_count = 0
+    dirs = []
+    try:
+        with os.scandir(target) as it:
+            entries = list(it)
+    except PermissionError:
+        return jsonify({"error": f"Permission denied: {target}"}), 403
+    except OSError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    for entry in entries:
+        try:
+            if entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".cbz"):
+                current_cbz_count += 1
+            elif entry.is_dir(follow_symlinks=False):
+                cbz_cnt, has_sub = _quick_folder_stats(entry.path)
+                dirs.append({
+                    "name": entry.name,
+                    "path": entry.path,
+                    "cbz_count": cbz_cnt,
+                    "has_subdirs": has_sub,
+                    "is_drive": False,
+                })
+        except OSError:
+            continue
+
+    dirs.sort(key=lambda d: _natural_sort_key(d["name"]))
+    return jsonify({
+        "ok": True,
+        "path": target,
+        "name": os.path.basename(target) or target,
+        "parent": parent,
+        "current_cbz_count": current_cbz_count,
+        "dirs": dirs,
+        "shortcuts": shortcuts,
+    })
+
+
+def _parse_folder_paths_payload(data: dict) -> list:
+    paths = []
+    raw_list = data.get("folder_paths")
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            cleaned = str(item or "").strip().strip('"').strip("'")
+            if cleaned:
+                paths.append(cleaned)
+    raw_single = str(data.get("folder_path", "") or "").strip()
+    if raw_single:
+        for line in raw_single.replace(";", "\n").splitlines():
+            cleaned = line.strip().strip('"').strip("'")
+            if cleaned:
+                paths.append(cleaned)
+    # Deduplicate preserving order
+    seen = set()
+    unique = []
+    for p in paths:
+        norm_key = os.path.normcase(os.path.abspath(p))
+        if norm_key not in seen:
+            seen.add(norm_key)
+            unique.append(p)
+    return unique
+
+
+def _queue_folders_impl(data: dict):
+    from core.cbz_handler import _natural_sort_key
+
+    folder_paths = _parse_folder_paths_payload(data)
+    if not folder_paths:
+        return jsonify({"error": "Please select or enter at least one folder path."}), 400
+
+    missing = [p for p in folder_paths if not os.path.isdir(p)]
+    if missing:
+        return jsonify({"error": f"Folder not found: {missing[0]}"}), 400
+
+    cfg_defaults = _load_cfg()
+    opts = _extract_job_options(data, cfg_defaults)
+    explicit_series = str(data.get("series", "") or "").strip()
+
+    folder_summaries = []
+    all_queued_names = []
+
+    for raw_folder in folder_paths:
+        folder_root = Path(raw_folder).resolve()
+        raw_folder_name = folder_root.name or "Folder"
+        try:
+            folder_name = _normalize_rel_cbz_name(raw_folder_name)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        cbz_files = sorted(
+            (p for p in folder_root.rglob("*") if p.is_file() and p.suffix.lower() == ".cbz"),
+            key=lambda p: _natural_sort_key(p.relative_to(folder_root).as_posix()),
+        )
+        if not cbz_files:
+            continue
+
+        series = explicit_series or folder_name
+        count_for_folder = 0
+        for cbz_file in cbz_files:
+            rel_inside = cbz_file.relative_to(folder_root).as_posix()
+            cbz_name = _normalize_rel_cbz_name(f"{folder_name}/{rel_inside}")
+            job_id = _tq.add(cbz_name, series, **opts, cbz_path=str(cbz_file))
+            all_queued_names.append(cbz_name)
+            count_for_folder += 1
+            logger.info("Queued from folder: %s (series=%s, job=%s)", cbz_name, series, job_id)
+
+        folder_summaries.append({
+            "folder_name": folder_name,
+            "folder_path": str(folder_root),
+            "queued_count": count_for_folder,
+        })
+
+    if not all_queued_names:
+        return jsonify({"error": "No .cbz files found inside the selected folder(s)."}), 404
+
+    first_name = folder_summaries[0]["folder_name"] if folder_summaries else ""
+    return jsonify({
+        "ok": True,
+        "folder_name": first_name,
+        "folder_count": len(folder_summaries),
+        "folders": folder_summaries,
+        "queued_count": len(all_queued_names),
+        "cbz_names": all_queued_names,
+    })
+
+
+@app.route("/queue_folder", methods=["POST"])
+@require_auth
+def queue_folder():
+    """Queue all .cbz files inside one or more local folders sequentially."""
+    data = request.get_json(silent=True) or {}
+    return _queue_folders_impl(data)
+
+
+@app.route("/queue_folders", methods=["POST"])
+@require_auth
+def queue_folders():
+    """Queue all .cbz files inside multiple local folders sequentially."""
+    data = request.get_json(silent=True) or {}
+    return _queue_folders_impl(data)
 
 
 @app.route("/download/<path:cbz_name>")
@@ -819,6 +1170,64 @@ def save_floating_style_setting():
     return jsonify({"ok": True, "floating_text_style": style})
 
 
+@app.route("/settings/mask_models", methods=["POST"])
+@require_auth
+def save_mask_models_setting():
+    """Persist Bubble Shape Model and Text Pixel Mask selections quickly from the home UI."""
+    data = request.get_json(silent=True) or {}
+    cfg = _load_cfg()
+    if "bubble_segmenter" in data:
+        cfg["bubble_segmenter"] = _normalize_bubble_segmenter(data.get("bubble_segmenter"))
+    if "text_mask_engine" in data:
+        cfg["text_mask_engine"] = _normalize_text_mask_engine(data.get("text_mask_engine"))
+    _save_cfg(cfg)
+    return jsonify({
+        "ok": True,
+        "bubble_segmenter": cfg.get("bubble_segmenter", "default"),
+        "text_mask_engine": cfg.get("text_mask_engine", "default"),
+    })
+
+
+@app.route("/settings/content_mode", methods=["POST"])
+@require_auth
+def save_content_mode_setting():
+    """Persist Manga/Manhwa/Auto mode and apply tuned detection & chunking defaults."""
+    data = request.get_json(silent=True) or {}
+    cfg = _load_cfg()
+    mode = _normalize_content_mode(data.get("content_mode", "auto"))
+    cfg["content_mode"] = mode
+
+    if mode == "manga":
+        cfg["manhwa_chunking"] = False
+        cfg["detection_confidence"] = 0.25
+        cfg["sfx_strictness"] = 0.82
+        cfg["enable_nuisance_filter"] = True
+        cfg["mask_shrink_px"] = 0
+        cfg["solid_bg_threshold"] = 30
+    elif mode == "manhwa":
+        cfg["manhwa_chunking"] = True
+        cfg["chunk_height"] = max(2500, int(cfg.get("chunk_height", 0) or 4000))
+        cfg["chunk_overlap"] = max(400, int(cfg.get("chunk_overlap", 0) or 1000))
+        cfg["dynamic_page_cut"] = True
+        cfg["detection_confidence"] = 0.22
+        cfg["sfx_strictness"] = 0.80
+        cfg["enable_nuisance_filter"] = True
+        cfg["mask_shrink_px"] = 0
+        cfg["solid_bg_threshold"] = 36
+
+    _save_cfg(cfg)
+    return jsonify({
+        "ok": True,
+        "content_mode": mode,
+        "manhwa_chunking": bool(cfg.get("manhwa_chunking", False)),
+        "chunk_height": int(cfg.get("chunk_height", 4000) or 4000),
+        "chunk_overlap": int(cfg.get("chunk_overlap", 1000) or 1000),
+        "dynamic_page_cut": bool(cfg.get("dynamic_page_cut", True)),
+        "detection_confidence": cfg.get("detection_confidence", 0.22),
+        "sfx_strictness": cfg.get("sfx_strictness", 0.60),
+    })
+
+
 @app.route("/settings/compression", methods=["POST"])
 @require_auth
 def save_compression_settings():
@@ -876,7 +1285,7 @@ def compress_single_output(cbz_name: str):
 
     try:
         res = compress_cbz_file(file_path, output_format=fmt, quality=quality)
-        _update_job_output_size(os.path.basename(file_path), res["after_bytes"])
+        _update_job_output_size(_normalize_rel_cbz_name(cbz_name), res["after_bytes"])
         _tq._broadcast({"type": "outputs_updated"})
         logger.info(
             "Compressed %s (%s q=%d): %.2f MB → %.2f MB (-%.1f%%)",
@@ -941,7 +1350,7 @@ def compress_all_outputs():
         try:
             for idx, item in enumerate(output_files, 1):
                 fname = item["cbz_name"]
-                fpath = os.path.join(output_dir, fname)
+                fpath = _resolve_output_file(fname, cfg)
                 with _compress_all_lock:
                     _compress_all_state["current"] = idx - 1
                     _compress_all_state["current_file"] = fname
@@ -990,47 +1399,52 @@ def compress_all_status():
         return jsonify({"ok": True, **dict(_compress_all_state)})
 
 
-@app.route("/delete_output/<cbz_name>", methods=["POST"])
+@app.route("/delete_output/<path:cbz_name>", methods=["POST"])
 def delete_output(cbz_name: str):
     """Delete the translated output CBZ + session data so the file can be re-translated."""
     cfg = _load_cfg()
-    output_dir = cfg.get("output_folder", "./output")
-    if not os.path.isabs(output_dir):
-        output_dir = os.path.join(_ROOT, output_dir)
+    output_dir = _get_output_dir(cfg)
+    try:
+        norm_name = _normalize_rel_cbz_name(cbz_name)
+        output_cbz = _resolve_output_file(norm_name, cfg)
+        session_path = _resolve_session_json(norm_name)
+        crops_dir = _resolve_session_subdir("crops", norm_name)
+        bg_cache_dir = _resolve_session_subdir("bg_cache", norm_name)
+    except ValueError:
+        return jsonify({"error": "Invalid filename"}), 400
 
     deleted = []
 
     # 1. Delete output CBZ
-    output_cbz = os.path.join(output_dir, cbz_name)
     if os.path.exists(output_cbz):
         os.remove(output_cbz)
+        _prune_empty_parents(output_cbz, output_dir)
         deleted.append("output_cbz")
 
     # 2. Delete session JSON
-    stem = cbz_name.replace(".cbz", "")
-    session_path = os.path.join(SESSIONS_DIR, stem + ".json")
     if os.path.exists(session_path):
         os.remove(session_path)
+        _prune_empty_parents(session_path, SESSIONS_DIR)
         deleted.append("session_json")
 
     # 3. Delete crop images
-    crops_dir = os.path.join(SESSIONS_DIR, "crops", stem)
     if os.path.exists(crops_dir):
         shutil.rmtree(crops_dir, ignore_errors=True)
+        _prune_empty_parents(crops_dir, os.path.join(SESSIONS_DIR, "crops"))
         deleted.append("crops")
 
     # 4. Delete bg_cache
-    bg_cache_dir = os.path.join(SESSIONS_DIR, "bg_cache", stem)
     if os.path.exists(bg_cache_dir):
         shutil.rmtree(bg_cache_dir, ignore_errors=True)
+        _prune_empty_parents(bg_cache_dir, os.path.join(SESSIONS_DIR, "bg_cache"))
         deleted.append("bg_cache")
 
     # 5. Remove from queue
-    _tq.remove(cbz_name)
+    _tq.remove(norm_name)
     _tq._broadcast({"type": "outputs_updated"})
 
-    logger.info("Deleted output for %s: %s", cbz_name, deleted or "nothing found")
-    return jsonify({"ok": True, "deleted": deleted, "cbz_name": cbz_name})
+    logger.info("Deleted output for %s: %s", norm_name, deleted or "nothing found")
+    return jsonify({"ok": True, "deleted": deleted, "cbz_name": norm_name})
 
 @app.route("/progress_stream")
 def progress_stream():
@@ -1061,9 +1475,13 @@ def progress_stream():
     )
 
 
-@app.route("/review/<cbz_name>")
+@app.route("/review/<path:cbz_name>")
 def review(cbz_name: str):
-    session_path = os.path.join(SESSIONS_DIR, cbz_name.replace(".cbz", "") + ".json")
+    try:
+        cbz_name = _normalize_rel_cbz_name(cbz_name)
+        session_path = _resolve_session_json(cbz_name)
+    except ValueError:
+        return render_template("review.html", cbz_name=cbz_name, bubbles=[], cfg=_load_cfg(), error="Invalid CBZ path.")
     if not os.path.exists(session_path):
         return render_template("review.html", cbz_name=cbz_name, bubbles=[], cfg=_load_cfg(), error="No session data found. Process the file first.")
     with open(session_path, "r", encoding="utf-8") as f:
@@ -1182,7 +1600,10 @@ def edit_ocr():
     if not cbz_name or not new_source:
         return jsonify({"error": "Missing cbz_name or new_source_text"}), 400
 
-    session_path = os.path.join(SESSIONS_DIR, cbz_name.replace(".cbz", "") + ".json")
+    try:
+        session_path = _resolve_session_json(cbz_name)
+    except ValueError:
+        return jsonify({"error": "Invalid cbz_name"}), 400
     if not os.path.exists(session_path):
         return jsonify({"error": "Session not found"}), 404
 
@@ -1259,7 +1680,7 @@ def ignore_page_bulk():
     items = data.get("items") or []
     try:
         if cbz_name and items:
-            session_path = os.path.join(SESSIONS_DIR, cbz_name.replace(".cbz", "") + ".json")
+            session_path = _resolve_session_json(cbz_name)
             if os.path.exists(session_path):
                 with _session_lock:
                     with open(session_path, "r", encoding="utf-8") as f:
@@ -1320,7 +1741,7 @@ def edit_bubble_bulk():
         # Bulk update sessions
         with _session_lock:
             for cbz_name, updates in cbz_session_updates.items():
-                session_path = os.path.join(SESSIONS_DIR, cbz_name.replace(".cbz", "") + ".json")
+                session_path = _resolve_session_json(cbz_name)
                 if os.path.exists(session_path):
                     with open(session_path, "r", encoding="utf-8") as f:
                         session = json.load(f)
@@ -1348,21 +1769,28 @@ def edit_bubble_bulk():
 
 
 
-@app.route("/session_crop/<cbz_stem>/<filename>")
+@app.route("/session_crop/<path:cbz_stem>/<filename>")
 def session_crop(cbz_stem: str, filename: str):
     """Serve a bubble crop image saved during processing."""
-    crop_path = os.path.join(_ROOT, "web", "sessions", "crops", cbz_stem, filename)
+    from flask import abort
+    try:
+        crop_path = _resolve_under_dir(os.path.join(SESSIONS_DIR, "crops"), f"{cbz_stem}/{filename}")
+    except ValueError:
+        abort(404)
     if not os.path.exists(crop_path):
-        from flask import abort
         abort(404)
     return send_file(crop_path, mimetype="image/jpeg")
 
 
-@app.route("/rerender/<cbz_name>", methods=["POST"])
+@app.route("/rerender/<path:cbz_name>", methods=["POST"])
 @require_auth
 def rerender_cbz(cbz_name: str):
     """Re-render the CBZ using reviewed/edited translations from the session JSON."""
-    session_path = os.path.join(SESSIONS_DIR, cbz_name.replace(".cbz", "") + ".json")
+    try:
+        cbz_name = _normalize_rel_cbz_name(cbz_name)
+        session_path = _resolve_session_json(cbz_name)
+    except ValueError:
+        return jsonify({"error": "Invalid CBZ path."}), 400
     if not os.path.exists(session_path):
         return jsonify({"error": "No session data found. Process the file first."}), 404
 
@@ -1372,6 +1800,9 @@ def rerender_cbz(cbz_name: str):
     req_output_format = payload.get("output_format")
     req_output_quality = payload.get("output_quality")
     req_floating_style = payload.get("floating_text_style") or request.form.get("floating_text_style")
+    req_content_mode = payload.get("content_mode") or request.form.get("content_mode")
+    req_bubble_seg = payload.get("bubble_segmenter") or request.form.get("bubble_segmenter")
+    req_text_mask = payload.get("text_mask_engine") or request.form.get("text_mask_engine")
 
     # Create a new job in the SSE queue for tracking
     with open(session_path, "r", encoding="utf-8") as f:
@@ -1409,6 +1840,9 @@ def rerender_cbz(cbz_name: str):
                 req_floating_style or cfg.get("floating_text_style", "default")
             )
             cfg["floating_text_style"] = floating_style
+            cfg["content_mode"] = _normalize_content_mode(req_content_mode or cfg.get("content_mode", "auto"))
+            cfg["bubble_segmenter"] = _normalize_bubble_segmenter(req_bubble_seg or cfg.get("bubble_segmenter", "default"))
+            cfg["text_mask_engine"] = _normalize_text_mask_engine(req_text_mask or cfg.get("text_mask_engine", "default"))
             inpainter = Inpainter(cfg=cfg)
             font_cfg = {
                 **(cfg.get("default_font") or {"family": None, "color": "auto", "size": "auto"}),
@@ -1416,7 +1850,7 @@ def rerender_cbz(cbz_name: str):
             }
 
             # Check if bg_cache exists
-            bg_cache_dir = os.path.join(SESSIONS_DIR, "bg_cache", cbz_name.replace(".cbz", ""))
+            bg_cache_dir = _resolve_session_subdir("bg_cache", cbz_name)
             cached_bg_pages = sorted(Path(bg_cache_dir).glob("page_*.png")) if os.path.isdir(bg_cache_dir) else []
             has_cache = len(cached_bg_pages) > 0
             cached_floating_style = "default"
@@ -1460,7 +1894,9 @@ def rerender_cbz(cbz_name: str):
 
             # Skip re-extracting/re-stitching the original CBZ whenever bg_cache
             # already holds all pages/chunks and no bubble needs restore-from-original.
-            cbz_path = os.path.join(_ROOT, "input", cbz_name)
+            cbz_path = _resolve_input_file(cbz_name)
+            if not os.path.exists(cbz_path) and session.get("cbz_path"):
+                cbz_path = session.get("cbz_path")
             import tempfile
             chunk_meta = session.get("chunk_meta")
             cache_matches_chunks = (
@@ -1644,6 +2080,8 @@ def rerender_cbz(cbz_name: str):
                             if tmp_dir is not None and os.path.exists(img_path):
                                 if orig_img is None:
                                     orig_img = Image.open(img_path).convert("RGB")
+                                    if orig_img.size != inpainted_image.size:
+                                        orig_img = orig_img.resize(inpainted_image.size, Image.LANCZOS)
                                 ref_np = np.array(orig_img)
                             else:
                                 ref_np = np.array(inpainted_image)
@@ -1679,6 +2117,8 @@ def rerender_cbz(cbz_name: str):
                 if (reclean_floating or repaired_regions) and tmp_dir is not None and os.path.exists(img_path):
                     if orig_img is None:
                         orig_img = Image.open(img_path).convert("RGB")
+                        if orig_img.size != inpainted_image.size:
+                            orig_img = orig_img.resize(inpainted_image.size, Image.LANCZOS)
                     if reclean_floating:
                         inpainted_image = inpainter._clean_floating_regions_only(
                             inpainted_image, orig_img, regions, include_regions=repaired_regions
@@ -1780,11 +2220,8 @@ def rerender_cbz(cbz_name: str):
                     _tq.update(jid, progress=page_num)
 
             # Repack into output CBZ
-            output_dir = cfg.get("output_folder", "./output")
-            if not os.path.isabs(output_dir):
-                output_dir = os.path.join(_ROOT, output_dir)
-            os.makedirs(output_dir, exist_ok=True)
-            output_cbz = os.path.join(output_dir, cbz_name)
+            output_cbz = _resolve_output_file(cbz_name, cfg)
+            os.makedirs(os.path.dirname(output_cbz), exist_ok=True)
 
             # Reassemble overlapping chunks if chunking was used (and not already trimmed inline)
             if chunk_meta and chunk_meta.get("chunk_overlap", 0) > 0 and not chunk_meta.get("already_trimmed") and (not inline_trimmed or trim_fallback_needed):
@@ -1855,6 +2292,9 @@ def settings_save():
     cfg["source_lang"]   = request.form.get("source_lang", "").strip()
     cfg["target_lang"]   = request.form.get("target_lang", "eng_Latn").strip()
     cfg["detection_engine"] = request.form.get("detection_engine", "ogkalu_rtdetr").strip()
+    cfg["content_mode"] = _normalize_content_mode(request.form.get("content_mode", cfg.get("content_mode", "auto")))
+    cfg["bubble_segmenter"] = _normalize_bubble_segmenter(request.form.get("bubble_segmenter", cfg.get("bubble_segmenter", "default")))
+    cfg["text_mask_engine"] = _normalize_text_mask_engine(request.form.get("text_mask_engine", cfg.get("text_mask_engine", "default")))
     cfg["inpaint_engine"] = request.form.get("inpaint_engine", "lama").strip()
     cfg["auto_detect_engine"] = request.form.get("auto_detect_engine", "gemini").strip()
     cfg["auto_ocr_japanese"] = request.form.get("auto_ocr_japanese", "hayai_ocr").strip()
@@ -2015,7 +2455,10 @@ def _update_session_bubble(cbz_name: str, source_text: str, translated_text: str
                            approved: bool, edited: bool, skip_inpaint: bool = False,
                            rejected: bool = False, bubble_index: int = None):
     """Update a bubble in the session JSON so edits persist across page refreshes."""
-    session_path = os.path.join(SESSIONS_DIR, cbz_name.replace(".cbz", "") + ".json")
+    try:
+        session_path = _resolve_session_json(cbz_name)
+    except ValueError:
+        return
     if not os.path.exists(session_path):
         return
     try:

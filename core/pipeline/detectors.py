@@ -18,8 +18,14 @@ logger = logging.getLogger("core.inpainter")
 class DetectorMixin:
     """Detection engines and region merge/dedup/SFX filters for Inpainter."""
 
+    def _get_content_mode(self) -> str:
+        """Return normalized content mode: 'manga', 'manhwa', or 'auto'."""
+        mode = str(self.cfg.get("content_mode", "auto") or "auto").strip().lower()
+        return mode if mode in ("manga", "manhwa") else "auto"
+
     def _resolve_detection_thresholds(self, default_conf: float = 0.25) -> dict:
-        """Compute per-detector text/bubble/SFX thresholds across confidence and sfx_strictness ranges."""
+        """Compute per-detector text/bubble/SFX thresholds across confidence, sfx_strictness, and content_mode."""
+        content_mode = self._get_content_mode()
         try:
             raw_conf = float(self.cfg.get("detection_confidence", default_conf))
         except (TypeError, ValueError):
@@ -30,28 +36,42 @@ class DetectorMixin:
         except (TypeError, ValueError):
             raw_sfx = 0.55
         sfx_strictness = max(0.0, min(0.95, raw_sfx))
+        # In Manga & Manhwa modes, strongly suppress floating SFX noise unless user explicitly set Keep SFX (<=0.35)
+        if content_mode in ("manga", "manhwa") and sfx_strictness > 0.35:
+            sfx_strictness = max(sfx_strictness, 0.80)
+
+        # Mode-specific anti-hallucination tuning (keeps bubble dialogue sensitive while cutting art/SFX noise)
+        free_noise_bump = 0.16 if (content_mode in ("manga", "manhwa") and sfx_strictness >= 0.70) else (
+            0.12 if content_mode == "manga" else (0.09 if content_mode == "manhwa" else 0.05)
+        )
 
         # Lower free-floating text thresholds when sfx_strictness is in Keep SFX range (0.00-0.35)
         keep_sfx_boost = 0.12 * (1.0 - sfx_strictness / 0.35) if sfx_strictness <= 0.35 else 0.0
         rtdetr_text_free = (
             max(0.08, user_conf - keep_sfx_boost)
             if sfx_strictness <= 0.35
-            else min(0.95, user_conf + 0.05)
+            else min(0.95, max(0.45 if sfx_strictness >= 0.75 else 0.0, user_conf + free_noise_bump))
         )
-        stable_text_free = max(0.08, user_conf - keep_sfx_boost) if sfx_strictness <= 0.35 else user_conf
+        stable_text_free = (
+            max(0.08, user_conf - keep_sfx_boost)
+            if sfx_strictness <= 0.35
+            else min(0.92, max(0.38 if sfx_strictness >= 0.75 else 0.0, user_conf + (0.12 if content_mode == "manga" else (0.10 if content_mode == "manhwa" else 0.0))))
+        )
         ctd_eff_conf = stable_text_free if sfx_strictness <= 0.35 else user_conf
+        bubble_bias = 0.02 if content_mode == "manhwa" else (0.08 if content_mode == "manga" else 0.05)
 
         return {
+            "content_mode": content_mode,
             "user_conf": user_conf,
             "sfx_strictness": sfx_strictness,
             "rtdetr_text_bubble": user_conf,
             "rtdetr_text_free": rtdetr_text_free,
-            "rtdetr_bubble": min(0.95, max(0.15, user_conf + 0.12)),
+            "rtdetr_bubble": min(0.95, max(0.15, user_conf + (0.14 if content_mode == "manga" else 0.10))),
             "stable_text": user_conf,
             "stable_text_free": stable_text_free,
-            "stable_bubble": min(0.50, max(0.12, user_conf + 0.05)),
-            "ctd_text_thresh": max(0.16, min(0.55, 0.20 + 0.38 * ctd_eff_conf)),
-            "ctd_box_thresh": max(0.28, min(0.85, 0.38 + 0.52 * ctd_eff_conf)),
+            "stable_bubble": min(0.55, max(0.12, user_conf + bubble_bias)),
+            "ctd_text_thresh": max(0.16, min(0.58, 0.20 + 0.38 * ctd_eff_conf)),
+            "ctd_box_thresh": max(0.28, min(0.88, 0.38 + 0.52 * ctd_eff_conf)),
         }
 
     @staticmethod
@@ -68,6 +88,66 @@ class DetectorMixin:
             y_offsets = [0]
         return tile_h, y_offsets
 
+    def _get_yolo11_bubble_model(self, auto_download: bool = True):
+        """Return (YOLO11m-seg model, speech_bubble_cls_id) from anonimkaq4/manga-page-element-segmentation."""
+        if getattr(self, "_yolo11_bubble_model", None) is not None:
+            return self._yolo11_bubble_model, getattr(self, "_yolo11_bubble_cls_id", 2)
+
+        import json
+        from safetensors import safe_open
+        from safetensors.torch import load_file
+        from ultralytics import YOLO
+
+        model_dir = detection_path("manga-yolo11m-seg")
+        sub = "snapshots/yolo11m_1024_synthetic_mangaseg"
+        weights_path = model_dir / sub / "best.safetensors"
+        yaml_path = model_dir / sub / "yolo11m-seg.yaml"
+        if not weights_path.exists() or not yaml_path.exists():
+            if not auto_download:
+                return None, 2
+            try:
+                from huggingface_hub import hf_hub_download
+
+                model_dir.mkdir(parents=True, exist_ok=True)
+                logger.info("[YOLO11m-seg] Downloading anonimkaq4/manga-page-element-segmentation...")
+                weights_path = Path(
+                    hf_hub_download(
+                        repo_id="anonimkaq4/manga-page-element-segmentation",
+                        filename=f"{sub}/best.safetensors",
+                        local_dir=str(model_dir),
+                    )
+                )
+                yaml_path = Path(
+                    hf_hub_download(
+                        repo_id="anonimkaq4/manga-page-element-segmentation",
+                        filename=f"{sub}/yolo11m-seg.yaml",
+                        local_dir=str(model_dir),
+                    )
+                )
+            except Exception as e:
+                logger.warning("[YOLO11m-seg] Model missing and download failed (%s).", e)
+                return None, 2
+
+        try:
+            model = YOLO(str(yaml_path), task="segment")
+            model.model.load_state_dict(load_file(str(weights_path)), strict=True)
+            names = {0: "character", 1: "frame", 2: "speech_bubble"}
+            with safe_open(str(weights_path), framework="pt", device="cpu") as f:
+                meta = f.metadata() or {}
+                if "names" in meta:
+                    names = {int(k): v for k, v in json.loads(meta["names"]).items()}
+            model.model.names = names
+            cls_id = next((k for k, v in names.items() if "bubble" in str(v).lower()), 2)
+            self._yolo11_bubble_model = model
+            self._yolo11_bubble_cls_id = cls_id
+            print(f"[YOLO11m-seg] Loaded bubble shape model (speech_bubble cls={cls_id})")
+            logger.info("[Modular] [VRAM] Loaded YOLO11m-seg bubble segmenter (speech_bubble cls=%d)", cls_id)
+            return model, cls_id
+        except Exception as e:
+            logger.error("[YOLO11m-seg] Failed to load bubble segmenter: %s", e)
+            self._yolo11_bubble_model = None
+            return None, 2
+
     def _append_yolo_bubble_masks(
         self,
         bubble_res,
@@ -80,8 +160,9 @@ class DetectorMixin:
         tile_h: int = 0,
         img_h: int = 0,
         bubble_clipped: list = None,
+        target_cls_id: int = None,
     ) -> None:
-        """Append deduplicated, non-full-page YOLOv8 bubble polygons from one tile, preferring unclipped boxes."""
+        """Append deduplicated, non-full-page YOLOv8/YOLO11 bubble polygons from one tile, preferring unclipped boxes."""
         if not bubble_res:
             return
         y_end = min(img_h, y_off + tile_h) if (tile_h > 0 and img_h > 0) else 0
@@ -90,6 +171,9 @@ class DetectorMixin:
                 continue
             boxes = getattr(r, "boxes", None)
             for idx, m in enumerate(r.masks.xy):
+                if target_cls_id is not None and boxes is not None and idx < len(boxes) and boxes[idx].cls is not None:
+                    if int(boxes[idx].cls[0]) != int(target_cls_id):
+                        continue
                 if len(m) <= 2:
                     continue
                 shifted = m.copy()
@@ -314,14 +398,95 @@ class DetectorMixin:
         if score < 0.50 and min_side <= 40 and comp_cnt <= 1 and max_span >= 0.85:
             return True
 
+        # Manga screentone / halftone dot-grid hallucination guard:
+        # Pure regular halftone dots produce dozens of tiny (<18px) blobs with almost no glyph-sized strokes.
+        gh_p, gw_p = gray.shape[:2]
+        if gh_p >= 20 and gw_p >= 20 and score < 0.72:
+            raw_ink = (np.abs(gray.astype(np.float32) - med) > 38.0).astype(np.uint8) * 255
+            n_st, _ls, st_s, _ = cv2.connectedComponentsWithStats(raw_ink, connectivity=8)
+            tiny_dots = 0
+            glyph_blobs = 0
+            for si in range(1, n_st):
+                sa = int(st_s[si, cv2.CC_STAT_AREA])
+                if 2 <= sa <= 16:
+                    tiny_dots += 1
+                elif sa >= 28:
+                    glyph_blobs += 1
+            if tiny_dots >= 18 and glyph_blobs <= 1 and score < 0.65:
+                return True
+            # High-frequency alternating texture / hatching with almost zero solid interior glyphs
+            if tiny_dots >= 30 and tiny_dots >= glyph_blobs * 10:
+                return True
+
+        # Parallel diagonal/vertical/horizontal speedline hatching (many thin long strokes, zero letters)
+        if score < 0.62 and gh_p >= 28 and gw_p >= 28:
+            gx = cv2.Sobel(gray.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
+            mag_x = float(np.mean(np.abs(gx)))
+            mag_y = float(np.mean(np.abs(gy)))
+            dom_ratio = max(mag_x, mag_y) / max(1e-3, min(mag_x, mag_y))
+            if dom_ratio >= 3.8 and max(mag_x, mag_y) >= 22.0:
+                if comp_cnt <= 3:
+                    return True
+                # Multi-line parallel speedline cluster: dominant axis is full-height or full-width continuous strokes
+                dom_axis_h = mag_x >= mag_y  # strong horizontal gradient => vertical lines
+                long_lines = 0
+                for l_idx in range(1, n_l):
+                    if int(stats[l_idx, cv2.CC_STAT_AREA]) >= 10:
+                        c_len = int(stats[l_idx, cv2.CC_STAT_HEIGHT if dom_axis_h else cv2.CC_STAT_WIDTH])
+                        c_thk = int(stats[l_idx, cv2.CC_STAT_WIDTH if dom_axis_h else cv2.CC_STAT_HEIGHT])
+                        c_ref = gh_p if dom_axis_h else gw_p
+                        if c_len >= 0.75 * c_ref and c_thk <= max(10, int(0.12 * c_ref)):
+                            long_lines += 1
+                if long_lines >= max(2, int(comp_cnt * 0.70)):
+                    return True
+
+        # Low-contrast blurry art/gradient patch with no real ink strokes
+        if score < 0.52 and gh_p >= 18 and gw_p >= 18:
+            g_std = float(np.std(gray))
+            ink_ratio = float(np.mean(ink > 0))
+            if g_std < 16.0 or ink_ratio < 0.015:
+                return True
+
         return False
 
     def _detect_bubble_polygons(self, image: Image.Image, bubble_conf: float) -> list:
-        """Detect speech-bubble polygons via YOLOv8 bubble seg or RT-DETR bubble fallback."""
+        """Detect speech-bubble polygons via YOLO11m-seg, YOLOv8 bubble seg, or RT-DETR fallback."""
         img_w, img_h = image.size
         tile_h, y_offsets = self._compute_strip_tiles(img_w, img_h)
         ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
         use_half = str(self.device).startswith("cuda")
+
+        seg_mode = str(self.cfg.get("bubble_segmenter", "default") or "default").strip().lower()
+        if seg_mode == "yolo11m_seg":
+            y11_model, y11_cls = self._get_yolo11_bubble_model(auto_download=True)
+            if y11_model is not None:
+                all_bubbles = []
+                bubble_bboxes = []
+                bubble_clipped = []
+                for y_off in y_offsets:
+                    tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
+                    try:
+                        bubble_res = y11_model(
+                            tile, verbose=False, conf=bubble_conf, imgsz=1024, device=self.device, half=use_half, retina_masks=True
+                        )
+                    except Exception as e:
+                        logger.error("[YOLO11m-seg] Inference failed: %s", e)
+                        bubble_res = []
+                    self._append_yolo_bubble_masks(
+                        bubble_res,
+                        y_off,
+                        img_w,
+                        ref_h,
+                        all_bubbles,
+                        bubble_bboxes,
+                        tile_h=tile_h,
+                        img_h=img_h,
+                        bubble_clipped=bubble_clipped,
+                        target_cls_id=y11_cls,
+                    )
+                if all_bubbles:
+                    return all_bubbles
 
         bubble_path = detection_path("ogkalu-stable", "comic-speech-bubble-detector.pt")
         if (not hasattr(self, "_ogkalu_bubble_model") or self._ogkalu_bubble_model is None) and bubble_path.exists():
@@ -1111,7 +1276,59 @@ class DetectorMixin:
             )
 
         self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
+        if str(self.cfg.get("bubble_segmenter", "default") or "default").strip().lower() == "yolo11m_seg":
+            self._apply_yolo11_bubble_upgrade(image, regions, thresh["stable_bubble"])
         return regions
+
+    def _apply_yolo11_bubble_upgrade(self, image: Image.Image, regions: List[BubbleRegion], bubble_conf: float) -> None:
+        """Upgrade/attach bubble polygons on *regions* using YOLO11m-seg (MangaSeg high-precision masks)."""
+        if not regions:
+            return
+        y11_model, y11_cls = self._get_yolo11_bubble_model(auto_download=True)
+        if y11_model is None:
+            return
+        img_w, img_h = image.size
+        tile_h, y_offsets = self._compute_strip_tiles(img_w, img_h)
+        ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+        use_half = str(self.device).startswith("cuda")
+        y11_bubbles = []
+        y11_bboxes = []
+        y11_clipped = []
+        for y_off in y_offsets:
+            tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, min(img_h, y_off + tile_h)))
+            try:
+                res = y11_model(
+                    tile, verbose=False, conf=max(0.20, bubble_conf), imgsz=1024, device=self.device, half=use_half, retina_masks=True
+                )
+            except Exception as e:
+                logger.warning("[YOLO11m-seg] Upgrade inference failed: %s", e)
+                return
+            self._append_yolo_bubble_masks(
+                res,
+                y_off,
+                img_w,
+                ref_h,
+                y11_bubbles,
+                y11_bboxes,
+                tile_h=tile_h,
+                img_h=img_h,
+                bubble_clipped=y11_clipped,
+                target_cls_id=y11_cls,
+            )
+        if not y11_bubbles:
+            return
+        upgraded = 0
+        for r in regions:
+            bid_y, mpts_y = self._match_bubble_for_box(r.x, r.y, r.x + r.w, r.y + r.h, y11_bubbles)
+            if bid_y != -1 and mpts_y is not None:
+                r.bubble_id = bid_y
+                r.mask_pts = mpts_y
+                r.is_bubble_text = True
+                upgraded += 1
+        if upgraded > 0:
+            self._last_bubble_masks = [m.astype(int).tolist() for m in y11_bubbles]
+            print(f"[YOLO11m-seg] Upgraded {upgraded}/{len(regions)} regions with MangaSeg bubble shapes")
+            logger.info("[YOLO11m-seg] Upgraded %d/%d regions with high-precision MangaSeg bubble polygons", upgraded, len(regions))
 
     @staticmethod
     def _box_iou(a, b) -> float:
@@ -1240,13 +1457,24 @@ class DetectorMixin:
             logger.error(f"[Ogkalu Stable Dual] Failed to load text model: {e}")
             return self._run_mit_detect("", image)
 
-        try:
-            if not hasattr(self, "_ogkalu_bubble_model") or self._ogkalu_bubble_model is None:
-                logger.info("[Modular] [VRAM] Loading Ogkalu Stable Bubble model...")
-                self._ogkalu_bubble_model = YOLO(str(bubble_path))
-        except Exception as e:
-            logger.error(f"[Ogkalu Stable Dual] Failed to load bubble model: {e}")
-            self._ogkalu_bubble_model = None
+        seg_mode = str(self.cfg.get("bubble_segmenter", "default") or "default").strip().lower()
+        use_y11_bubble = seg_mode == "yolo11m_seg"
+        y11_cls_id = None
+        active_bubble_model = None
+        if use_y11_bubble:
+            y11_m, y11_c = self._get_yolo11_bubble_model(auto_download=True)
+            if y11_m is not None:
+                active_bubble_model = y11_m
+                y11_cls_id = y11_c
+        if active_bubble_model is None:
+            try:
+                if not hasattr(self, "_ogkalu_bubble_model") or self._ogkalu_bubble_model is None:
+                    logger.info("[Modular] [VRAM] Loading Ogkalu Stable Bubble model...")
+                    self._ogkalu_bubble_model = YOLO(str(bubble_path))
+                active_bubble_model = self._ogkalu_bubble_model
+            except Exception as e:
+                logger.error(f"[Ogkalu Stable Dual] Failed to load bubble model: {e}")
+                self._ogkalu_bubble_model = None
 
         img_w, img_h = image.size
         # Tile very tall webtoon strips so small bubbles are not downscaled below recognition size
@@ -1303,11 +1531,13 @@ class DetectorMixin:
 
                         cand_text_boxes.append((tb, score, t_poly, is_clipped))
 
-            if self._ogkalu_bubble_model is not None:
+            if active_bubble_model is not None:
                 try:
-                    bubble_res = self._ogkalu_bubble_model(
-                        tile, verbose=False, conf=bubble_conf, imgsz=640, device=self.device, half=use_half
-                    )
+                    b_imgsz = 1024 if y11_cls_id is not None else 640
+                    b_kwargs = {"verbose": False, "conf": bubble_conf, "imgsz": b_imgsz, "device": self.device, "half": use_half}
+                    if y11_cls_id is not None:
+                        b_kwargs["retina_masks"] = True
+                    bubble_res = active_bubble_model(tile, **b_kwargs)
                 except Exception as e:
                     logger.error(f"[Ogkalu Stable Dual] Bubble inference failed: {e}")
                     bubble_res = []
@@ -1323,6 +1553,7 @@ class DetectorMixin:
                     tile_h=tile_h,
                     img_h=img_h,
                     bubble_clipped=bubble_clipped,
+                    target_cls_id=y11_cls_id,
                 )
 
         # Deduplicate across overlapping strip tiles: prioritize unclipped detections and full enclosing boxes
@@ -1502,6 +1733,9 @@ class DetectorMixin:
                 img_np, rx1, ry1, rx2, ry2, r_score, is_bubble_text=(r_cid == 1)
             ):
                 continue
+            # Suppress unbubbled SFX/text_free rescues in strict SFX modes (keep high-confidence narration)
+            if bubble_id == -1 and r_cid == 2 and thresh["sfx_strictness"] >= 0.75 and r_score < 0.72:
+                continue
             if bubble_id == -1 or (
                 this_mask_pts is not None and self._mask_ink_coverage(img_np, this_mask_pts, rx1, ry1, rx2, ry2) < 0.90
             ):
@@ -1567,11 +1801,25 @@ class DetectorMixin:
                 er_px = max(3, min(8, int(min(bw, bh) * 0.16)))
                 er_mask = cv2.erode(pmask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (er_px * 2 + 1, er_px * 2 + 1)))
                 interior_px = gray_img[by1:by2, bx1:bx2][er_mask > 0]
-                if len(interior_px) < 16 or float(np.std(interior_px)) < 10.0:
+                if len(interior_px) < 16 or float(np.std(interior_px)) < 11.0:
                     continue
                 int_med = float(np.median(interior_px))
-                ink_cnt = int(np.sum(np.abs(interior_px.astype(np.float32) - int_med) > 45.0))
+                ink_map = ((np.abs(gray_img[by1:by2, bx1:bx2].astype(np.float32) - int_med) > 45.0) & (er_mask > 0)).astype(np.uint8)
+                ink_cnt = int(np.sum(ink_map))
                 if ink_cnt < 18:
+                    continue
+                # Reject single large dark art blobs or sparkle/gradient shading inside unmatched bubbles
+                n_fb, _lfb, st_fb, _ = cv2.connectedComponentsWithStats(ink_map, connectivity=8)
+                fb_glyphs = sum(
+                    1
+                    for fi in range(1, n_fb)
+                    if 8 <= int(st_fb[fi, cv2.CC_STAT_AREA]) <= max(200, int(0.30 * max(1, int(np.sum(er_mask > 0)))))
+                )
+                if fb_glyphs == 0:
+                    continue
+                # In Manhwa/Manga mode, require slightly stronger evidence (at least 2 distinct stroke components
+                # or high contrast) for fallback bubbles that neither text detector saw.
+                if thresh.get("content_mode") in ("manga", "manhwa") and fb_glyphs < 2 and float(np.std(interior_px)) < 20.0:
                     continue
                 fb = BubbleRegion(
                     x=ix1,
@@ -1675,9 +1923,10 @@ class DetectorMixin:
         ps = int(getattr(rf.model_config, "patch_size", 12))
         nw = int(getattr(rf.model_config, "num_windows", 2))
         block_size = max(24, ps * nw)
+        default_koharu_res = 1440 if thresh.get("content_mode") == "manga" else 1152
         max_side_cap = min(
             int(getattr(rf.model, "resolution", 1920)),
-            max(720, int(self.cfg.get("koharu_resolution", 1152))),
+            max(720, int(self.cfg.get("koharu_resolution", default_koharu_res))),
         )
         num_select = int(getattr(rf.model.args, "num_select", 160))
 
@@ -1843,6 +2092,7 @@ class DetectorMixin:
             if not overlapped:
                 kept.append((sbox, sscore, scid, spoly))
 
+        img_np_k = np.asarray(img_rgb)
         regions = []
         for box, score, cid, t_poly in kept:
             x1 = max(0, int(round(box[0])))
@@ -1850,6 +2100,8 @@ class DetectorMixin:
             x2 = min(img_w, int(round(box[2])))
             y2 = min(img_h, int(round(box[3])))
             if x2 <= x1 or y2 <= y1:
+                continue
+            if self._is_blank_region_np(img_np_k, x1, y1, x2, y2):
                 continue
 
             cx = min(img_w - 1, max(0, int((x1 + x2) * 0.5)))
@@ -1876,6 +2128,10 @@ class DetectorMixin:
 
             if cid == 1 and bubble_id == -1 and strictness >= 0.70:
                 continue
+            if bubble_id == -1 and self._is_noise_or_speedline_box(
+                img_np_k, x1, y1, x2, y2, score, is_bubble_text=False
+            ):
+                continue
 
             regions.append(
                 BubbleRegion(
@@ -1891,6 +2147,78 @@ class DetectorMixin:
                     is_sfx=(cid == 1 and bubble_id == -1),
                 )
             )
+
+        # In Manga Mode, cross-assist with Ogkalu RT-DETR (if local detector.onnx exists)
+        # to rescue missed horizontal captions, faint/edge bubbles, and tight bubble contours.
+        if thresh.get("content_mode") == "manga":
+            rt_sess = self._get_rtdetr_session(auto_download=False)
+            if rt_sess is not None:
+                try:
+                    rt_bubbles, rt_texts = self._collect_rtdetr_candidates(
+                        rt_sess,
+                        img_np_k,
+                        tile_h,
+                        y_offsets,
+                        img_w,
+                        img_h,
+                        thresh["rtdetr_bubble"],
+                        max(0.28, thresh["rtdetr_text_bubble"]),
+                        max(0.42, thresh["rtdetr_text_free"]),
+                    )
+                    all_b_polys = [np.asarray(p) for p in self._last_bubble_masks if p is not None and len(p) >= 3]
+                    for r_score, r_cid, (rx1, ry1, rx2, ry2) in rt_texts:
+                        if self._is_blank_region_np(img_np_k, rx1, ry1, rx2, ry2):
+                            continue
+                        r_area = max(1, (rx2 - rx1) * (ry2 - ry1))
+                        overlaps = any(
+                            self._box_iou((rx1, ry1, rx2, ry2), reg.bbox) > 0.18
+                            or (
+                                max(0, min(rx2, reg.x + reg.w) - max(rx1, reg.x))
+                                * max(0, min(ry2, reg.y + reg.h) - max(ry1, reg.y))
+                                > 0.35 * min(r_area, max(1, reg.w * reg.h))
+                            )
+                            for reg in regions
+                        )
+                        if overlaps:
+                            continue
+                        # Only rescue high-confidence free text OR text clearly inside a speech bubble
+                        bid_r, mpts_r = self._match_bubble_for_box(rx1, ry1, rx2, ry2, all_b_polys)
+                        if bid_r == -1 and r_cid == 1:
+                            rcx, rcy = (rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5
+                            for bb, _ in sorted(rt_bubbles, key=lambda it: (it[0][2] - it[0][0]) * (it[0][3] - it[0][1])):
+                                if bb[0] <= rcx <= bb[2] and bb[1] <= rcy <= bb[3]:
+                                    poly = self._extract_rtdetr_bubble_poly(img_np_k, *bb, text_box=(rx1, ry1, rx2, ry2))
+                                    if poly is not None and self._mask_covers_box(poly, rx1, ry1, rx2, ry2):
+                                        all_b_polys.append(poly)
+                                        self._last_bubble_masks.append(poly.astype(int).tolist())
+                                        bid_r = len(self._last_bubble_masks) - 1
+                                        mpts_r = poly.astype(int).tolist()
+                                        break
+                        if bid_r == -1:
+                            if strictness >= 0.70 and r_cid == 2:
+                                continue
+                            if r_score < max(0.55, thresh["rtdetr_text_free"]) or self._is_noise_or_speedline_box(
+                                img_np_k, rx1, ry1, rx2, ry2, r_score, is_bubble_text=False
+                            ):
+                                continue
+                        regions.append(
+                            BubbleRegion(
+                                x=rx1,
+                                y=ry1,
+                                w=rx2 - rx1,
+                                h=ry2 - ry1,
+                                source_text="",
+                                bubble_id=bid_r,
+                                mask_pts=mpts_r,
+                                is_bubble_text=(bid_r != -1 and r_cid == 1),
+                                is_sfx=(bid_r == -1 and r_cid == 2),
+                            )
+                        )
+                except Exception as e:
+                    logger.debug("[Koharu Layout] Manga RT-DETR cross-assist skipped: %s", e)
+
+        if str(self.cfg.get("bubble_segmenter", "default") or "default").strip().lower() == "yolo11m_seg":
+            self._apply_yolo11_bubble_upgrade(image, regions, bubble_thresh)
 
         return regions
 
@@ -2698,11 +3026,41 @@ class DetectorMixin:
                     return sym_v_gap < 8
 
                 # Same segmented bubble (bid >= 0):
+                # Connected/figure-8 bubble guard: if two distinct text blocks sit separated by a
+                # dark outline or clear white/uniform pinch gutter, keep them separate so text never merges across bubbles.
+                def _has_connected_bubble_divider(ra: BubbleRegion, rb: BubbleRegion) -> bool:
+                    if gray_img is None:
+                        return False
+                    img_h_g, img_w_g = gray_img.shape[:2]
+                    # Check vertical divider between left/right blocks
+                    if max(ra.x, rb.x) >= min(ra.x + ra.w, rb.x + rb.w) - 4:
+                        lr, rr = (ra, rb) if ra.x <= rb.x else (rb, ra)
+                        oy1, oy2 = max(ra.y, rb.y), min(ra.y + ra.h, rb.y + rb.h)
+                        gx1, gx2 = max(0, lr.x + lr.w - 4), min(img_w_g, rr.x + 4)
+                        if oy2 - oy1 >= 18 and gx2 - gx1 >= 4:
+                            band = gray_img[oy1:oy2, gx1:gx2]
+                            if float(np.max(np.mean(band < 110, axis=0))) >= 0.58:
+                                return True
+                    # Check horizontal divider between top/bottom blocks
+                    if max(ra.y, rb.y) >= min(ra.y + ra.h, rb.y + rb.h) - 4:
+                        tr, br = (ra, rb) if ra.y <= rb.y else (rb, ra)
+                        ox1, ox2 = max(ra.x, rb.x), min(ra.x + ra.w, rb.x + rb.w)
+                        gy1, gy2 = max(0, tr.y + tr.h - 4), min(img_h_g, br.y + 4)
+                        if ox2 - ox1 >= 18 and gy2 - gy1 >= 4:
+                            band = gray_img[gy1:gy2, ox1:ox2]
+                            if float(np.max(np.mean(band < 110, axis=1))) >= 0.58:
+                                return True
+                    return False
+
                 if overlap_x > 0.5 * min_w and sym_v_gap < 15:
                     if pair_is_vertical and a.h >= 60 and b.h >= 60 and sym_v_gap >= -4 and _has_horiz_border_and_gutter(a, b):
                         return False
+                    if sym_v_gap >= -2 and _has_connected_bubble_divider(a, b):
+                        return False
                     return True
                 if (not pair_is_vertical) and overlap_x > 0.5 * min_w and -6 <= sym_v_gap < 12:
+                    if sym_v_gap >= -2 and _has_connected_bubble_divider(a, b):
+                        return False
                     return True
                 # Horizontal edge slivers only merge into wide prose bubbles (>= 240px wide),
                 # never gluing adjacent exterior SFX (e.g. "WHISPE") onto normal narrow speech bubbles.
@@ -2898,12 +3256,14 @@ class DetectorMixin:
         """Filter out 1-character bubble-tail/artifact text and strictness-scaled free-floating SFX."""
         import re
 
-        from core.ocr_postprocessor import is_garbage_ocr_text
+        from core.ocr_postprocessor import is_garbage_ocr_text, is_sfx_or_non_meaningful_floating
 
         try:
             strictness = max(0.0, min(0.95, float(self.cfg.get("sfx_strictness", 0.55))))
         except (TypeError, ValueError):
             strictness = 0.55
+        if self._get_content_mode() in ("manga", "manhwa") and strictness > 0.35:
+            strictness = max(strictness, 0.80)
 
         img_w, img_h = image.size
         ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
@@ -2925,7 +3285,7 @@ class DetectorMixin:
             raw_txt = r.source_text.strip() if r.source_text else ""
             compact_txt = re.sub(r"\s+", "", raw_txt)
             r_conf = float(getattr(r, "confidence", 1.0) or 0.0)
-            if len(compact_txt) <= 1 or is_garbage_ocr_text(raw_txt, conf=r_conf):
+            if len(compact_txt) <= 1 or is_garbage_ocr_text(raw_txt, conf=r_conf, in_bubble=(r.bubble_id != -1)):
                 print(f"[SFX Filter] Dropping noise/1-char text: '{raw_txt}' (bid={r.bubble_id}), bbox=({r.x},{r.y},{r.w}x{r.h})")
                 dropped += 1
                 continue
@@ -3076,10 +3436,27 @@ class DetectorMixin:
             )
             is_narrow_vertical_col = (r.h >= r.w * 1.6) and (r.w < max(200, int(img_w * 0.22)))
             has_prose_punct = any(ch in compact_txt for ch in "，。,.；;：:")
+            # Distinct CJK dialogue vs SFX/watermark classification:
+            # In Chinese/Japanese/Korean, even 3-6 distinct chars (or a vertical sentence with >= 6 unique chars)
+            # is real dialogue/narration — NOT SFX! Only drop genuine SFX, repetitive screams, and huge sparse banners.
+            unique_cjk = len(set(cjk_chars))
+            has_dialogue_mark = any(ch in compact_txt for ch in "，。,.；;：:！？!?…♡♥")
+            has_hangul_dialogue = any("\uac00" <= ch <= "\ud7af" for ch in compact_txt) and len(set(compact_txt)) >= 3
+            is_repeated_sfx = bool(
+                re.fullmatch(r"(.{1,3})\1+[ッっーァィゥェォぁぃぅぇぉ♡♥!！?？…\.]*", compact_txt)
+            )
+            is_real_cjk_dialogue = (not is_repeated_sfx) and (
+                (unique_cjk >= 6 and (is_narrow_vertical_col or has_dialogue_mark or region_area <= ref_area * 0.08))
+                or (cjk_count >= 3 and unique_cjk >= 3 and has_dialogue_mark and not re.search(r"(.{1,2})\1{2,}", compact_txt))
+                or (cjk_count >= 2 and unique_cjk >= 2 and is_narrow_vertical_col and area_per_char <= 8500 and region_area <= ref_area * 0.06)
+                or (unique_cjk >= 8 and region_area <= ref_area * 0.08 and area_per_char <= 9500)
+                or (has_hangul_dialogue and len(compact_txt) >= 5 and area_per_char <= 9500 and region_area <= ref_area * 0.08)
+            )
             is_giant_sparse_art = (
                 not is_narrow_vertical_col
                 and not is_cjk_title_banner
                 and not has_prose_punct
+                and not is_real_cjk_dialogue
                 and eff_len <= 8
                 and region_area > ref_area * 0.030
                 and area_per_char >= 5500
@@ -3097,10 +3474,17 @@ class DetectorMixin:
             if is_multiline_prose:
                 filtered.append(r)
                 continue
+            if strictness >= 0.35 and not is_cjk_title_banner and not is_real_cjk_dialogue and is_sfx_or_non_meaningful_floating(raw_txt, conf=r_conf):
+                print(
+                    f"[SFX Filter] Dropping outside-bubble SFX/non-meaningful text: '{raw_txt}' "
+                    f"(strictness={strictness:.2f}), bbox=({r.x},{r.y},{r.w}x{r.h})"
+                )
+                dropped += 1
+                continue
             if (
                 min(r.w, r.h) < min_side
                 or (region_area < min_area and text_len <= 3)
-                or (r_conf > 0.0 and r_conf < min_conf_short and text_len <= 8)
+                or (r_conf > 0.0 and r_conf < min_conf_short and text_len <= 8 and not is_real_cjk_dialogue)
             ):
                 print(
                     f"[SFX Filter] Dropping tiny/low-conf free-floating text: '{raw_txt}' "
@@ -3111,7 +3495,12 @@ class DetectorMixin:
 
             has_label_colon = bool(re.search(r"[^\s:：][:：][^\s:：]", raw_txt))
             is_compact_cjk_phrase = (cjk_count >= 4 or has_label_colon) and area_per_char < 1500 and region_area <= ref_area * 0.03
-            if text_len <= short_len_cutoff and not is_compact_cjk_phrase:
+            if (
+                strictness >= 0.75
+                and text_len <= short_len_cutoff
+                and not is_compact_cjk_phrase
+                and not is_real_cjk_dialogue
+            ):
                 print(
                     f"[SFX Filter] Dropping short outside-bubble text: '{r.source_text}' "
                     f"({text_len}<=cutoff {short_len_cutoff}), bbox=({r.x},{r.y},{r.w}x{r.h})"
@@ -3119,7 +3508,12 @@ class DetectorMixin:
                 dropped += 1
                 continue
 
-            if region_area > ref_area * max_area_ratio and eff_len <= max_sfx_len and not is_cjk_title_banner:
+            if (
+                region_area > ref_area * max_area_ratio
+                and eff_len <= max_sfx_len
+                and not is_cjk_title_banner
+                and not is_real_cjk_dialogue
+            ):
                 print(
                     f"[SFX Filter] Dropping oversized SFX/artwork: '{r.source_text[:30]}' "
                     f"area={region_area}px ({region_area*100/ref_area:.1f}% of ref_area, {area_per_char:.0f}px/char)"
