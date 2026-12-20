@@ -1540,19 +1540,32 @@ class RendererMixin:
                 cx1, cy1, cx2, cy2 = region.x - 4, region.y - 4, region.x + region.w + 4, region.y + region.h + 4
                 fill_tuple = box_bg_color
 
-            bx1 = min(cx1, min_tx - 7)
-            by1 = min(cy1, min_ty - 6)
-            bx2 = max(cx2, max_tx + 7)
-            by2 = max(cy2, max_ty + 6)
+            pad_bx = max(18, int(round(font_size * 0.85)))
+            pad_by = max(12, int(round(font_size * 0.55)))
+            bx1 = min(cx1, min_tx - pad_bx)
+            by1 = min(cy1, min_ty - pad_by)
+            bx2 = max(cx2, max_tx + pad_bx)
+            by2 = max(cy2, max_ty + pad_by)
             if img_size is not None:
                 img_w, img_h = img_size
-                bx1 = max(1, bx1)
-                by1 = max(1, by1)
-                bx2 = min(img_w - 2, bx2)
-                by2 = min(img_h - 2, by2)
+                bx1 = max(2, bx1)
+                by1 = max(2, by1)
+                bx2 = min(img_w - 3, bx2)
+                by2 = min(img_h - 3, by2)
+            bw_box = max(1, bx2 - bx1)
+            bh_box = max(1, by2 - by1)
+            # Authentic comic-bubble thickness & smooth rounded corners (not a thin boxy rectangle)
+            border_w = max(3, min(6, int(round(min(bw_box, bh_box) * 0.035))))
+            bubble_radius = max(18, min(46, int(round(min(bw_box, bh_box) * 0.40))))
             fill_hex = f"#{fill_tuple[0]:02X}{fill_tuple[1]:02X}{fill_tuple[2]:02X}"
-            border_hex = "#FFFFFF" if self._is_dark_background(fill_tuple) else "#111111"
-            draw.rounded_rectangle([bx1, by1, bx2, by2], radius=8, fill=fill_hex, outline=border_hex, width=2)
+            border_hex = "#FFFFFF" if self._is_dark_background(fill_tuple) else "#0F0F0F"
+            draw.rounded_rectangle(
+                [bx1, by1, bx2, by2],
+                radius=bubble_radius,
+                fill=fill_hex,
+                outline=border_hex,
+                width=border_w,
+            )
             outline_color = fill_hex
             stroke_width = 1
 

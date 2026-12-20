@@ -571,6 +571,10 @@ function initMultiFolderModal() {
       const resp = await fetch(`/fs/list_dirs${qs}`);
       const data = await resp.json();
       if (!resp.ok || !data.ok) {
+        if (targetPath && targetPath === _savedLastDir()) {
+          try { localStorage.removeItem("mfm_last_dir"); } catch (_) {}
+          return loadDir("");
+        }
         showToast(`❌ ${data.error || "Could not open folder"}`, "error");
         return;
       }
@@ -579,6 +583,9 @@ function initMultiFolderModal() {
       currentName = data.name || currentPath;
       currentDirs = data.dirs || [];
       currentCbzCount = data.current_cbz_count || 0;
+      try {
+        localStorage.setItem("mfm_last_dir", currentPath);
+      } catch (_) {}
 
       if (pathInput) pathInput.value = currentPath;
       if (upBtn) upBtn.disabled = !currentPath;
@@ -618,9 +625,14 @@ function initMultiFolderModal() {
     }
   }
 
+  function _savedLastDir() {
+    try { return localStorage.getItem("mfm_last_dir") || ""; } catch (_) { return ""; }
+  }
+
   function openModal() {
     modal.style.display = "flex";
     renderSelectedTray();
+    if (!currentPath) currentPath = _savedLastDir();
     loadDir(currentPath);
   }
 

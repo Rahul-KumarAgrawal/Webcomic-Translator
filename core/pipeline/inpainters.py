@@ -64,15 +64,10 @@ class InpaintMixin:
         floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
         use_text_seg = str(self.cfg.get("text_mask_engine", "default") or "default").strip().lower() == "manga_text_seg_2025"
 
-        # When Manga-Text-Seg-2025 is enabled on Solid Fill, precompute the pixel-exact letter mask
-        # from the original image so we can wipe any residual edge strokes inside bubbles AND erase
-        # free-floating text over artwork cleanly without stamping a box.
-        pre_seg_mask = None
-        if use_text_seg:
-            active_regs = [r for r in regions if not getattr(r, "skip_inpaint", False)]
-            if active_regs:
-                pre_seg_mask = self._generate_manga_text_seg_mask(image, active_regs, threshold=0.36, dilate_px=7)
-
+        # When Manga-Text-Seg-2025 is enabled on Solid Fill, ONLY run the neural model on regions that
+        # actually need it: (1) free-floating text over artwork (non-box_border), or (2) solid bubbles
+        # that still have any leftover high-contrast pixels after fast solid fill.
+        # This keeps Solid Fill near-instant while preserving exact pixel-mask cleanup where needed.
         if floating_style in ("opencv_outline", "lama_outline", "aot_outline") or (use_text_seg and floating_style == "default"):
             sfx_regions = []
             bubble_regions = []
@@ -86,12 +81,16 @@ class InpaintMixin:
                     self._clean_region_np(
                         img_np, r, use_segmentation=use_segmentation, global_mask=global_mask, other_regions=others
                     )
-            if pre_seg_mask is not None and bubble_regions:
-                self._erase_residual_seg_mask_in_bubbles(img_np, image, bubble_regions, pre_seg_mask, regions)
+            if use_text_seg and bubble_regions:
+                dirty_bubbles = self._find_dirty_solid_bubbles(img_np, image, bubble_regions)
+                if dirty_bubbles:
+                    b_seg = self._generate_manga_text_seg_mask(image, dirty_bubbles, threshold=0.36, dilate_px=7)
+                    if b_seg is not None:
+                        self._erase_residual_seg_mask_in_bubbles(img_np, image, dirty_bubbles, b_seg, regions)
             if sfx_regions:
                 ai_engine = "lama" if floating_style == "lama_outline" else ("aot" if floating_style == "aot_outline" else "none")
                 res_img = self._apply_floating_stroke_clean(
-                    Image.fromarray(img_np), sfx_regions, ai_engine=ai_engine, pre_seg_mask=pre_seg_mask
+                    Image.fromarray(img_np), sfx_regions, ai_engine=ai_engine
                 )
                 return res_img
             return Image.fromarray(img_np)
@@ -101,11 +100,39 @@ class InpaintMixin:
             self._clean_region_np(
                 img_np, r, use_segmentation=use_segmentation, global_mask=global_mask, other_regions=others
             )
-        if pre_seg_mask is not None:
-            bubble_regs = [r for r in regions if not getattr(r, "skip_inpaint", False) and (r.mask_pts is not None or getattr(r, "bubble_id", -1) != -1)]
+        if use_text_seg:
+            bubble_regs = [
+                r for r in regions
+                if not getattr(r, "skip_inpaint", False) and (r.mask_pts is not None or getattr(r, "bubble_id", -1) != -1)
+            ]
             if bubble_regs:
-                self._erase_residual_seg_mask_in_bubbles(img_np, image, bubble_regs, pre_seg_mask, regions)
+                dirty_bubbles = self._find_dirty_solid_bubbles(img_np, image, bubble_regs)
+                if dirty_bubbles:
+                    b_seg = self._generate_manga_text_seg_mask(image, dirty_bubbles, threshold=0.36, dilate_px=7)
+                    if b_seg is not None:
+                        self._erase_residual_seg_mask_in_bubbles(img_np, image, dirty_bubbles, b_seg, regions)
         return Image.fromarray(img_np)
+
+    def _find_dirty_solid_bubbles(
+        self, img_np: np.ndarray, orig_image: Image.Image, bubble_regions: List[BubbleRegion]
+    ) -> List[BubbleRegion]:
+        """Fast CPU check: return only bubbles that may still have leftover ink strokes after solid fill."""
+        img_h, img_w = img_np.shape[:2]
+        dirty = []
+        for r in bubble_regions:
+            if getattr(r, "skip_inpaint", False):
+                continue
+            rx1, ry1 = max(0, int(r.x)), max(0, int(r.y))
+            rx2, ry2 = min(img_w, int(r.x + r.w)), min(img_h, int(r.y + r.h))
+            if rx2 - rx1 < 6 or ry2 - ry1 < 6:
+                continue
+            bg_color = self._sample_bg_color_np(img_np, r)
+            patch = img_np[ry1:ry2, rx1:rx2]
+            diff = np.max(np.abs(patch.astype(np.int16) - np.array(bg_color, dtype=np.int16)), axis=2)
+            # Only invoke UNet++ if >= 12 pixels still contrast noticeably against the bubble background
+            if int(np.sum(diff > 28)) >= 12:
+                dirty.append(r)
+        return dirty
 
     def _erase_residual_seg_mask_in_bubbles(
         self,
@@ -635,57 +662,60 @@ class InpaintMixin:
 
     def _get_manga_text_seg_model(self, auto_download: bool = True):
         """Lazy-load a-b-c-x-y-z/Manga-Text-Segmentation-2025 (UNet++ EfficientNetV2 pixel text mask)."""
-        if getattr(self, "_manga_text_seg_model", None) is not None:
-            return self._manga_text_seg_model
+        if not hasattr(self, "_text_seg_lock"):
+            self._text_seg_lock = threading.Lock()
+        with self._text_seg_lock:
+            if getattr(self, "_manga_text_seg_model", None) is not None:
+                return self._manga_text_seg_model
 
-        from pathlib import Path
-        import torch
+            from pathlib import Path
+            import torch
 
-        model_dir = inpaint_path("manga-text-seg-2025")
-        weights_path = model_dir / "model.pth"
-        if not weights_path.exists():
-            if not auto_download:
-                return None
-            try:
-                from huggingface_hub import hf_hub_download
+            model_dir = inpaint_path("manga-text-seg-2025")
+            weights_path = model_dir / "model.pth"
+            if not weights_path.exists():
+                if not auto_download:
+                    return None
+                try:
+                    from huggingface_hub import hf_hub_download
 
-                model_dir.mkdir(parents=True, exist_ok=True)
-                logger.info("[Manga-Text-Seg-2025] Downloading model.pth from HuggingFace...")
-                weights_path = Path(
-                    hf_hub_download(
-                        repo_id="a-b-c-x-y-z/Manga-Text-Segmentation-2025",
-                        filename="model.pth",
-                        local_dir=str(model_dir),
+                    model_dir.mkdir(parents=True, exist_ok=True)
+                    logger.info("[Manga-Text-Seg-2025] Downloading model.pth from HuggingFace...")
+                    weights_path = Path(
+                        hf_hub_download(
+                            repo_id="a-b-c-x-y-z/Manga-Text-Segmentation-2025",
+                            filename="model.pth",
+                            local_dir=str(model_dir),
+                        )
                     )
+                except Exception as e:
+                    logger.warning("[Manga-Text-Seg-2025] Model missing and download failed (%s).", e)
+                    return None
+
+            try:
+                import segmentation_models_pytorch as smp
+
+                net = smp.UnetPlusPlus(
+                    encoder_name="tu-efficientnetv2_rw_m",
+                    encoder_weights=None,
+                    in_channels=3,
+                    classes=1,
+                    activation=None,
+                    decoder_attention_type="scse",
                 )
+                self._convert_bn_to_gn(net.decoder)
+                state_dict = torch.load(str(weights_path), map_location=self.device, weights_only=True)
+                net.load_state_dict(state_dict, strict=True)
+                net.to(self.device)
+                net.eval()
+                self._manga_text_seg_model = net
+                print(f"[Manga-Text-Seg-2025] Loaded pixel text mask model on {self.device}")
+                logger.info("[Modular] [VRAM] Loaded Manga-Text-Segmentation-2025 on %s", self.device)
+                return net
             except Exception as e:
-                logger.warning("[Manga-Text-Seg-2025] Model missing and download failed (%s).", e)
+                logger.error("[Manga-Text-Seg-2025] Failed to load model: %s", e)
+                self._manga_text_seg_model = None
                 return None
-
-        try:
-            import segmentation_models_pytorch as smp
-
-            net = smp.UnetPlusPlus(
-                encoder_name="tu-efficientnetv2_rw_m",
-                encoder_weights=None,
-                in_channels=3,
-                classes=1,
-                activation=None,
-                decoder_attention_type="scse",
-            )
-            self._convert_bn_to_gn(net.decoder)
-            state_dict = torch.load(str(weights_path), map_location=self.device, weights_only=True)
-            net.load_state_dict(state_dict, strict=True)
-            net.to(self.device)
-            net.eval()
-            self._manga_text_seg_model = net
-            print(f"[Manga-Text-Seg-2025] Loaded pixel text mask model on {self.device}")
-            logger.info("[Modular] [VRAM] Loaded Manga-Text-Segmentation-2025 on %s", self.device)
-            return net
-        except Exception as e:
-            logger.error("[Manga-Text-Seg-2025] Failed to load model: %s", e)
-            self._manga_text_seg_model = None
-            return None
 
     def _generate_manga_text_seg_mask(
         self,
@@ -711,11 +741,15 @@ class InpaintMixin:
         std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
         use_cuda = str(self.device).startswith("cuda") and torch.cuda.is_available()
 
-        ctx_pad = 32
+        # Lock model loading & CUDA inference so parallel Phase 3 threads don't thrash GPU memory
+        if not hasattr(self, "_text_seg_lock"):
+            self._text_seg_lock = threading.Lock()
+
+        ctx_pad = 16
         keep_pad = 6
         kernel_d = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px)) if dilate_px > 1 else None
 
-        with torch.inference_mode():
+        with self._text_seg_lock, torch.inference_mode():
             for r in regions:
                 if getattr(r, "skip_inpaint", False):
                     continue
