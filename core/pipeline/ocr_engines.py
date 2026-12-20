@@ -257,12 +257,465 @@ class OCRMixin:
         fill_color = tuple(int(c) for c in np.median(edge_pixels, axis=0))
         return ImageOps.expand(crop_pil, border=border, fill=fill_color)
 
+    @staticmethod
+    def _upscale_and_pad_crop(
+        crop_pil: Image.Image,
+        border: int = 10,
+        fill_color: tuple = None,
+        upscale_small: bool = False,
+        upscale_factor: float = 2.0,
+    ) -> Image.Image:
+        """Optionally upscale small text crops and pad with background color."""
+        cw, ch = crop_pil.size
+        if upscale_small and upscale_factor > 1.0 and cw > 0 and ch > 0:
+            # Upscale small/narrow crops (matching paddle/easyocr super-res behavior)
+            if min(cw, ch) < 80 or (cw * ch) < 40000:
+                scale = min(float(upscale_factor), 2.5)
+                if (cw * scale) * (ch * scale) <= 320000:
+                    nw = max(1, int(round(cw * scale)))
+                    nh = max(1, int(round(ch * scale)))
+                    crop_pil = crop_pil.resize((nw, nh), resample=Image.LANCZOS)
+        if fill_color is None:
+            crop_np = np.asarray(crop_pil)
+            edge_pixels = np.concatenate(
+                [crop_np[0, :], crop_np[-1, :], crop_np[:, 0], crop_np[:, -1]], axis=0
+            )
+            fill_color = tuple(int(c) for c in np.median(edge_pixels, axis=0))
+        return ImageOps.expand(crop_pil, border=border, fill=fill_color)
+
+    @staticmethod
+    def _clean_bubble_crop_interior(
+        crop_pil: Image.Image,
+        region: BubbleRegion = None,
+        crop_origin: tuple = (0, 0),
+        min_bg_frac: float = 0.25,
+    ) -> tuple:
+        """
+        Clean non-text border/artwork clutter from a speech-bubble crop in a
+        comic-agnostic, scale-invariant way:
+          1) Primary: if *region* carries a full-span ML text segmentation polygon
+             (`region.text_mask_pts`), mask out everything outside it using the
+             bubble's interior median color. Works identically across any resolution,
+             language, bubble shape, or art style.
+          2) Fallback (no/partial text polygon): topologically remove exterior
+             background pockets touching the crop border and border-connected
+             hollow curves/arcs/bars (no hardcoded pixel-size thresholds).
+        Returns (cleaned_rgb_pil, fill_color_rgb_or_None).
+        """
+        rgb = crop_pil if crop_pil.mode == "RGB" else crop_pil.convert("RGB")
+        w, h = rgb.size
+        if w < 16 or h < 16:
+            return rgb, None
+
+        arr = np.asarray(rgb, dtype=np.float32)
+
+        try:
+            import cv2
+        except Exception:
+            bg = np.median(arr.reshape(-1, 3), axis=0)
+            return rgb, tuple(int(c) for c in np.clip(bg, 0, 255))
+
+        # ── Pass 1: Scale-invariant topological border/notch/pocket cleanup ──
+        # Runs BEFORE text_mask_pts so border-connected bubble notches (e.g. cloud/double-lobed
+        # V/Λ notches), corner arcs, panel bars, and exterior pockets are erased while they
+        # still touch the crop edge (never prematurely disconnected by polygon masking).
+        bg = np.median(arr.reshape(-1, 3), axis=0)
+        fill_color = tuple(int(c) for c in np.clip(bg, 0, 255))
+        diff = np.linalg.norm(arr - bg, axis=2)
+
+        is_bg = (diff <= 42.0).astype(np.uint8)
+        n_bg, bg_labels, bg_stats, _ = cv2.connectedComponentsWithStats(is_bg, connectivity=4)
+        if n_bg > 1:
+            bg_areas = bg_stats[1:, cv2.CC_STAT_AREA]
+            main_bg_id = int(np.argmax(bg_areas)) + 1
+            main_bg_area = int(bg_stats[main_bg_id, cv2.CC_STAT_AREA])
+            if main_bg_area >= min_bg_frac * w * h:
+                ink = (diff > 45.0).astype(np.uint8)
+                n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+
+                # Detect edges that clip across a real line of text (>= 2 distinct non-corner
+                # ink components touching the same single edge, e.g. a clipped horizontal row
+                # "迷宫传送口。" or vertical column). Never treat background pockets trapped
+                # between those clipped characters as exterior bubble cutouts.
+                edge_noncorner = {"L": 0, "R": 0, "T": 0, "B": 0}
+                for cid in range(1, n_cc):
+                    cx, cy, cw, ch, c_area = cc_stats[cid]
+                    if c_area < 20:
+                        continue
+                    tl = cx == 0
+                    tr = (cx + cw) >= w
+                    tt = cy == 0
+                    tb = (cy + ch) >= h
+                    if (tl or tr) and (tt or tb):
+                        continue  # corner component, not a clipped text line
+                    if tl:
+                        edge_noncorner["L"] += 1
+                    if tr:
+                        edge_noncorner["R"] += 1
+                    if tt:
+                        edge_noncorner["T"] += 1
+                    if tb:
+                        edge_noncorner["B"] += 1
+                clipped_edges = {k for k, cnt in edge_noncorner.items() if cnt >= 2}
+
+                # Any background pocket != main_bg_id touching an unclipped crop border is exterior
+                # (enclosed holes inside glyphs like 口/日/這 never touch the crop border).
+                ext_bg_mask = np.zeros((h, w), dtype=bool)
+                for bid in range(1, n_bg):
+                    if bid == main_bg_id:
+                        continue
+                    bx, by, bw, bh, _b_area = bg_stats[bid]
+                    bl_t = bx == 0
+                    br_t = (bx + bw) >= w
+                    bt_t = by == 0
+                    bb_t = (by + bh) >= h
+                    if not (bl_t or br_t or bt_t or bb_t):
+                        continue
+                    # Skip pockets sitting strictly on a single text-clipped edge
+                    is_corner_p = (bl_t or br_t) and (bt_t or bb_t)
+                    if not is_corner_p:
+                        if (
+                            (bl_t and "L" in clipped_edges)
+                            or (br_t and "R" in clipped_edges)
+                            or (bt_t and "T" in clipped_edges)
+                            or (bb_t and "B" in clipped_edges)
+                        ):
+                            continue
+                    ext_bg_mask |= bg_labels == bid
+
+                ext_touch = (
+                    cv2.dilate(ext_bg_mask.astype(np.uint8), np.ones((5, 5), dtype=np.uint8)) > 0
+                    if ext_bg_mask.any()
+                    else None
+                )
+
+                erase_mask = ext_bg_mask.copy()
+                crop_area = float(max(1, w * h))
+                for cid in range(1, n_cc):
+                    cx, cy, cw, ch, c_area = cc_stats[cid]
+                    if c_area == 0:
+                        continue
+                    tl = cx == 0
+                    tr = (cx + cw) >= w
+                    tt = cy == 0
+                    tb = (cy + ch) >= h
+                    tx = tl or tr
+                    ty = tt or tb
+                    if not (tx or ty):
+                        continue
+
+                    fill_ratio = c_area / max(1, cw * ch)
+                    area_frac = c_area / crop_area
+                    w_frac = cw / max(1, w)
+                    h_frac = ch / max(1, h)
+                    cc_m = cc_labels == cid
+                    on_clipped_only = (not (tx and ty)) and (
+                        (tl and "L" in clipped_edges)
+                        or (tr and "R" in clipped_edges)
+                        or (tt and "T" in clipped_edges)
+                        or (tb and "B" in clipped_edges)
+                    )
+
+                    # Purely scale-invariant structural rules:
+                    # 1) Outline/artwork/notch sealing an exterior background pocket
+                    is_wall_to_ext = (
+                        (not on_clipped_only)
+                        and (ext_touch is not None)
+                        and bool(np.any(cc_m & ext_touch))
+                        and (fill_ratio < 0.42 or area_frac <= 0.045)
+                    )
+                    # 2) Corner-touching hollow curve/frame or small corner arc
+                    is_corner_arc = tx and ty and (
+                        (fill_ratio < 0.38 and area_frac <= 0.08)
+                        or (fill_ratio < 0.65 and area_frac <= 0.045)
+                    )
+                    # 3) Wide thin top/bottom panel border bar
+                    is_panel_bar = ty and (w_frac >= 0.50) and (h_frac <= 0.10) and (area_frac <= 0.08)
+                    # 4) Thin side-edge sliver hugging left/right crop border
+                    is_side_sliver = (not on_clipped_only) and tx and (w_frac <= 0.05) and (area_frac <= 0.015)
+
+                    if is_wall_to_ext or is_corner_arc or is_panel_bar or is_side_sliver:
+                        erase_mask |= cc_m
+
+                if erase_mask.any():
+                    kept_ink = (ink > 0) & ~erase_mask
+                    paint_mask = cv2.dilate(erase_mask.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0
+                    paint_mask &= ~kept_ink
+                    out_arr = np.asarray(rgb).copy()
+                    out_arr[paint_mask] = fill_color
+                    rgb = Image.fromarray(out_arr)
+                    arr = np.asarray(rgb, dtype=np.float32)
+
+        # ── Pass 2: Exact ML text segmentation polygon (resolution- & style-independent) ──
+        t_pts_raw = getattr(region, "text_mask_pts", None) if region is not None else None
+        if t_pts_raw and len(t_pts_raw) >= 3:
+            ox, oy = crop_origin
+            pts = np.asarray(t_pts_raw, dtype=np.float32).copy()
+            pts[:, 0] -= ox
+            pts[:, 1] -= oy
+            poly_w = float(pts[:, 0].max() - pts[:, 0].min())
+            poly_h = float(pts[:, 1].max() - pts[:, 1].min())
+            # Guard against partial polygons left behind when two text boxes merged
+            if poly_w >= 0.78 * max(1, region.w) and poly_h >= 0.78 * max(1, region.h):
+                text_mask = np.zeros((h, w), dtype=np.uint8)
+                cv2.fillPoly(text_mask, [np.round(pts).astype(np.int32)], 255)
+                if np.sum(text_mask > 0) >= 0.20 * w * h:
+                    inside_px = arr[text_mask > 0]
+                    bg = np.median(inside_px, axis=0)
+                    fill_color = tuple(int(c) for c in np.clip(bg, 0, 255))
+                    out_arr = np.asarray(rgb).copy()
+                    out_arr[text_mask == 0] = fill_color
+                    rgb = Image.fromarray(out_arr)
+
+        return rgb, fill_color
+
+    @staticmethod
+    def _split_vertical_cjk_columns(
+        crop_pil: Image.Image,
+        clean_interior: bool = True,
+        region: BubbleRegion = None,
+        crop_origin: tuple = (0, 0),
+    ) -> tuple:
+        """
+        Split a vertical multi-column CJK bubble crop into tight per-column crops
+        ordered right-to-left (RTL), keeping a single BubbleRegion downstream.
+        Handles both clean ink-free vertical gutters and mixed-size side columns
+        slightly touching a taller main column.
+        Returns (column_crops_rtl, bg_fill_rgb).
+        """
+        if clean_interior:
+            rgb, clean_fill = OCRMixin._clean_bubble_crop_interior(
+                crop_pil, region=region, crop_origin=crop_origin
+            )
+        else:
+            rgb = crop_pil if crop_pil.mode == "RGB" else crop_pil.convert("RGB")
+            clean_fill = None
+        w, h = rgb.size
+        if w < 36 or h < 48 or (h / max(1, w)) < 0.65:
+            return [rgb], clean_fill
+
+        arr = np.asarray(rgb, dtype=np.float32)
+        bg = np.median(arr.reshape(-1, 3), axis=0)
+        fill_color = clean_fill if clean_fill is not None else tuple(int(c) for c in np.clip(bg, 0, 255))
+        diff = np.linalg.norm(arr - bg, axis=2)
+        ink = diff > 55.0
+
+        total_ink = int(ink.sum())
+        if total_ink < 30:
+            return [rgb], fill_color
+
+        # Guard against edge-attached dark frames (e.g. thick bubble outlines touching crop edge)
+        # by ignoring border strips that are almost completely solid (>88% ink).
+        col_sum = ink.sum(axis=0)
+        row_sum = ink.sum(axis=1)
+        valid_col = col_sum < int(0.88 * h)
+        valid_row = row_sum < int(0.88 * w)
+        if valid_col.sum() < 24 or valid_row.sum() < 24:
+            return [rgb], fill_color
+
+        col_sum_clean = np.where(valid_col, col_sum, 0)
+        # Reject clearly horizontal multi-line bubbles where wide horizontal lines
+        # span most of the width separated by full-width blank horizontal rows.
+        active_xs = np.where(col_sum_clean >= 2)[0]
+        if len(active_xs) < 20:
+            return [rgb], fill_color
+        tx1, tx2 = int(active_xs[0]), int(active_xs[-1]) + 1
+        tw = tx2 - tx1
+        if tw < 30:
+            return [rgb], fill_color
+
+        # Build clean active-column runs (ignore isolated 1-2px edge specks)
+        def _runs_from_mask(mask, min_w=1):
+            out = []
+            in_r = False
+            s = 0
+            for idx, val in enumerate(mask):
+                if val and not in_r:
+                    s = idx
+                    in_r = True
+                elif not val and in_r:
+                    if idx - s >= min_w:
+                        out.append((s, idx))
+                    in_r = False
+            if in_r and len(mask) - s >= min_w:
+                out.append((s, len(mask)))
+            return out
+
+        def _drop_edge_specks(runs):
+            kept = []
+            for rx1, rx2 in runs:
+                rw = rx2 - rx1
+                sub_ink = int(ink[:, rx1:rx2].sum())
+                # Drop 1-3px slivers sitting right on the crop edge (bubble outline artifacts)
+                if rw <= 4 and (rx1 <= 2 or rx2 >= w - 2) and sub_ink < 60:
+                    continue
+                if rw < 4 or sub_ink < 20:
+                    continue
+                kept.append((rx1, rx2))
+            return kept
+
+        def _col_y_span(rx1, rx2):
+            sub = ink[:, rx1:rx2]
+            ys = np.where(sub.sum(axis=1) >= 1)[0]
+            if len(ys) == 0:
+                return 0, 0, 0
+            return int(ys[0]), int(ys[-1]) + 1, int(ys[-1] - ys[0] + 1)
+
+        # Quick horizontal-text guard: if most columns span ~same height with >0
+        # clean horizontal line gutters across >65% of the width, leave unsplit.
+        sub_row_sum = ink[:, tx1:tx2].sum(axis=1)
+        active_ys = np.where(sub_row_sum >= 2)[0]
+        if len(active_ys) < 20:
+            return [rgb], fill_color
+        ty1, ty2 = int(active_ys[0]), int(active_ys[-1]) + 1
+        th = ty2 - ty1
+        if th < 32 or (th / max(1, tw)) < 0.70:
+            return [rgb], fill_color
+
+        # Restrict ink mask to content box for accurate span/valley checks
+        sub_col_sum = col_sum_clean.copy()
+        sub_col_sum[:tx1] = 0
+        sub_col_sum[tx2:] = 0
+
+        # Step 1: Split on clean vertical gutters (<= 1 ink px) wide enough not to slice a glyph's radicals
+        raw_runs = _drop_edge_specks(_runs_from_mask(sub_col_sum >= 2, min_w=1))
+        if not raw_runs:
+            return [rgb], fill_color
+
+        # Merge pairs separated only by narrow intra-character radical gaps
+        merged_runs = [raw_runs[0]]
+        for rx1, rx2 in raw_runs[1:]:
+            px1, px2 = merged_runs[-1]
+            gap = rx1 - px2
+            min_rw = min(px2 - px1, rx2 - rx1)
+            _, _, ph = _col_y_span(px1, px2)
+            _, _, ch_r = _col_y_span(rx1, rx2)
+            min_gap = max(3, int(0.14 * min_rw))
+            # If both sides are tiny radical slivers (< 10px wide), keep them merged
+            if gap < min_gap or (min_rw < 10 and gap <= 6 and max(ph, ch_r) < 36):
+                merged_runs[-1] = (px1, rx2)
+            else:
+                merged_runs.append((rx1, rx2))
+
+        # Step 2: Check each merged run for a tall main column glued (by 1-2px touching stroke)
+        # to a much shorter side wing (e.g. "這" tail touching small "呀" in a mixed-size bubble).
+        final_runs = []
+        for rx1, rx2 in merged_runs:
+            rw = rx2 - rx1
+            if rw < 28:
+                final_runs.append((rx1, rx2))
+                continue
+
+            # Identify core (tall dense column) vs potential low-span side wings
+            def _try_split_wing(start_x, end_x):
+                loc_cnt = col_sum_clean[start_x:end_x]
+                loc_w = end_x - start_x
+                if loc_w < 28:
+                    return [(start_x, end_x)]
+                # Compute spans inside [start_x, end_x)
+                loc_spans = np.zeros(loc_w, dtype=np.int32)
+                loc_ymin = np.full(loc_w, h, dtype=np.int32)
+                loc_ymax = np.zeros(loc_w, dtype=np.int32)
+                for i in range(loc_w):
+                    ys = np.where(ink[ty1:ty2, start_x + i])[0]
+                    if len(ys):
+                        loc_ymin[i] = int(ys[0]) + ty1
+                        loc_ymax[i] = int(ys[-1]) + 1 + ty1
+                        loc_spans[i] = int(ys[-1] - ys[0] + 1)
+                m_cnt = int(loc_cnt.max())
+                m_span = int(loc_spans.max())
+                if m_cnt < 30 or m_span < 50:
+                    return [(start_x, end_x)]
+                core_mask = (loc_spans >= int(0.60 * m_span)) & (loc_cnt >= int(0.35 * m_cnt))
+                core_idx = np.where(core_mask)[0]
+                if len(core_idx) < 8:
+                    return [(start_x, end_x)]
+                c_left = int(core_idx[0])
+                c_right = int(core_idx[-1]) + 1
+                c_w = c_right - c_left
+                if m_span < 1.8 * c_w:
+                    return [(start_x, end_x)]
+
+                pieces = []
+                # Left side wing?
+                if c_left >= 10:
+                    # Trim 1-2px transition bridge immediately adjacent to core
+                    w_end = c_left
+                    while w_end > 0 and loc_spans[w_end - 1] > 0.50 * m_span:
+                        w_end -= 1
+                    if w_end >= 10:
+                        w_span = int(loc_spans[:w_end].max())
+                        w_cnt_max = int(loc_cnt[:w_end].max())
+                        w_ink = int(ink[ty1:ty2, start_x : start_x + w_end].sum())
+                        if w_span <= 0.45 * m_span and w_cnt_max <= 0.35 * m_cnt and w_ink >= 35:
+                            # Confirm zero/negligible ink outside the wing's vertical band
+                            pieces.extend(_try_split_wing(start_x, start_x + w_end))
+                            c_start_abs = start_x + w_end
+                        else:
+                            c_start_abs = start_x
+                    else:
+                        c_start_abs = start_x
+                else:
+                    c_start_abs = start_x
+
+                # Right side wing?
+                if (loc_w - c_right) >= 10:
+                    w_start = c_right
+                    while w_start < loc_w and loc_spans[w_start] > 0.50 * m_span:
+                        w_start += 1
+                    if (loc_w - w_start) >= 10:
+                        w_span = int(loc_spans[w_start:].max())
+                        w_cnt_max = int(loc_cnt[w_start:].max())
+                        w_ink = int(ink[ty1:ty2, start_x + w_start : end_x].sum())
+                        if w_span <= 0.45 * m_span and w_cnt_max <= 0.35 * m_cnt and w_ink >= 35:
+                            pieces.append((c_start_abs, start_x + w_start))
+                            pieces.extend(_try_split_wing(start_x + w_start, end_x))
+                            return pieces
+                if pieces:
+                    pieces.append((c_start_abs, end_x))
+                    return pieces
+                return [(start_x, end_x)]
+
+            final_runs.extend(_try_split_wing(rx1, rx2))
+
+        if len(final_runs) <= 1:
+            return [rgb], fill_color
+
+        # Sanity check: reject false split if pieces look like a horizontal sentence sliced up
+        # (i.e. many tiny uniform-height fragments with very small gaps)
+        if len(final_runs) > 6:
+            return [rgb], fill_color
+
+        # Build tight per-column crops ordered right-to-left (RTL)
+        col_crops = []
+        for rx1, rx2 in sorted(final_runs, key=lambda pair: -pair[0]):
+            cy1, cy2, ch_c = _col_y_span(rx1, rx2)
+            if ch_c < 6 or (rx2 - rx1) < 5:
+                continue
+            pad = 2
+            crop = rgb.crop(
+                (max(0, rx1 - pad), max(0, cy1 - pad), min(w, rx2 + pad), min(h, cy2 + pad))
+            )
+            col_crops.append(crop)
+
+        if len(col_crops) <= 1:
+            return [rgb], fill_color
+        return col_crops, fill_color
+
     def _build_line_aware_crops(
-        self, image: Image.Image, regions: List[BubbleRegion], expand_px: int = 4, border: int = 10
+        self,
+        image: Image.Image,
+        regions: List[BubbleRegion],
+        expand_px: int = 4,
+        border: int = 10,
+        split_vertical_cjk: bool = False,
+        upscale_small: bool = False,
+        upscale_factor: float = 2.0,
     ) -> tuple:
         """
         Build OCR crops for *regions*, expanding multi-line horizontal prose blocks into
-        per-line crops so single-bubble manga OCR models never truncate or collapse.
+        per-line crops (and optionally vertical multi-column CJK bubbles into RTL column crops)
+        so single-bubble manga OCR models never truncate or collapse.
         Returns (crops, region_slices) where region_slices maps each region index to (start, end).
         """
         crops = []
@@ -276,14 +729,41 @@ class OCRMixin:
                         x=lx1, y=ly1, w=max(1, lx2 - lx1), h=max(1, ly2 - ly1), source_text=""
                     )
                     crops.append(self._prepare_ocr_crop(image, line_reg, expand_px=expand_px, border=border))
+            elif split_vertical_cjk:
+                img_w, img_h = image.size
+                cx1 = max(0, region.x - expand_px)
+                cy1 = max(0, region.y - expand_px)
+                cx2 = min(img_w, region.x + region.w + expand_px)
+                cy2 = min(img_h, region.y + region.h + expand_px)
+                base_crop = (
+                    image.crop((cx1, cy1, cx2, cy2)).convert("RGB")
+                    if (cx2 > cx1 and cy2 > cy1)
+                    else region.crop(image).convert("RGB")
+                )
+                col_crops, fill_color = self._split_vertical_cjk_columns(
+                    base_crop,
+                    clean_interior=(region.bubble_id != -1),
+                    region=region,
+                    crop_origin=(cx1, cy1) if (cx2 > cx1 and cy2 > cy1) else (region.x, region.y),
+                )
+                for col_crop in col_crops:
+                    crops.append(
+                        self._upscale_and_pad_crop(
+                            col_crop,
+                            border=border,
+                            fill_color=fill_color,
+                            upscale_small=upscale_small,
+                            upscale_factor=upscale_factor,
+                        )
+                    )
             else:
                 crops.append(self._prepare_ocr_crop(image, region, expand_px=expand_px, border=border))
             region_slices.append((start, len(crops)))
         return crops, region_slices
 
     @staticmethod
-    def _join_prose_lines(lines: List[str]) -> str:
-        """Join OCR'd horizontal lines into natural prose without fusing Latin words or bullets."""
+    def _join_prose_lines(lines: List[str], tight_cjk: bool = False) -> str:
+        """Join OCR'd lines into natural prose without fusing Latin words or bullets."""
         cleaned = [ln.strip() for ln in lines if ln and ln.strip()]
         if not cleaned:
             return ""
@@ -295,12 +775,12 @@ class OCRMixin:
             nxt_ch = nxt[0]
             is_cjk_prev = ("\u3040" <= prev_ch <= "\u30ff") or ("\u4e00" <= prev_ch <= "\u9fff") or (
                 "\u3000" <= prev_ch <= "\u303f"
-            ) or prev_ch in "！？：；・〜ー"
+            ) or prev_ch in "！？：；・〜ー—"
             is_cjk_nxt = ("\u3040" <= nxt_ch <= "\u30ff") or ("\u4e00" <= nxt_ch <= "\u9fff") or (
                 "\u3000" <= nxt_ch <= "\u303f"
-            ) or nxt_ch in "！？：；・〜ー"
+            ) or nxt_ch in "！？：；・〜ー—"
             is_bullet_break = nxt_ch in "■●◆▪※<" or prev_ch == ">"
-            is_short_heading = len(cleaned[0]) <= 10 and out == cleaned[0] and prev_ch not in "、。,.!?！？…」』"
+            is_short_heading = (not tight_cjk) and len(cleaned[0]) <= 10 and out == cleaned[0] and prev_ch not in "、。,.!?！？…」』"
             if is_bullet_break or is_short_heading or not (is_cjk_prev and is_cjk_nxt):
                 out += " " + nxt
             else:
@@ -397,6 +877,14 @@ class OCRMixin:
             for raw in texts
         ]
 
+    def _hayai_crop_options(self) -> tuple:
+        """Return (split_vertical_cjk, upscale_small, upscale_factor) for Hayai OCR."""
+        src_lang = (self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or "").lower()
+        split_vert = (src_lang == "") or any(k in src_lang for k in ("jp", "japan", "zh", "ch"))
+        upscale_small = bool(self.cfg.get("ocr_super_res", False))
+        upscale_factor = float(self.cfg.get("ocr_upscale_factor", 2.0))
+        return split_vert, upscale_small, upscale_factor
+
     def _run_hayai_ocr(self, image: Image.Image, regions: List[BubbleRegion]) -> List[BubbleRegion]:
         """Hayai OCR v2.7 Supernova (JPN / CHN / KOR / ENG)."""
         if not regions:
@@ -410,12 +898,22 @@ class OCRMixin:
         if not non_blank:
             return regions
         self._ensure_hayai_loaded()
-        crops, slices = self._build_line_aware_crops(image, non_blank, expand_px=4, border=10)
+        split_vert, upscale_small, upscale_factor = self._hayai_crop_options()
+        crops, slices = self._build_line_aware_crops(
+            image,
+            non_blank,
+            expand_px=4,
+            border=10,
+            split_vertical_cjk=split_vert,
+            upscale_small=upscale_small,
+            upscale_factor=upscale_factor,
+        )
         max_tokens = 256 if any(max(r.w, r.h) > 350 and not getattr(r, "_prose_lines", None) for r in non_blank) else 128
         norm_texts = self._run_hayai_batch_crops(crops, max_tokens=max_tokens)
 
         for region, (s_i, e_i) in zip(non_blank, slices):
-            joined = self._join_prose_lines(norm_texts[s_i:e_i])
+            is_vert_split = (e_i - s_i) > 1 and not getattr(region, "_prose_lines", None)
+            joined = self._join_prose_lines(norm_texts[s_i:e_i], tight_cjk=is_vert_split)
             region.source_text = joined
             region.confidence = 0.92 if joined else 0.0
         return regions
@@ -429,6 +927,7 @@ class OCRMixin:
         if not items:
             return
         self._ensure_hayai_loaded()
+        split_vert, upscale_small, upscale_factor = self._hayai_crop_options()
 
         # Collect crops grouped by max_tokens bucket: 128 vs 256
         buckets = {128: [], 256: []}  # token_limit -> [(region, crops_list)]
@@ -445,7 +944,15 @@ class OCRMixin:
                     active_regions.append(r)
             if not active_regions:
                 continue
-            crops, slices = self._build_line_aware_crops(image, active_regions, expand_px=4, border=10)
+            crops, slices = self._build_line_aware_crops(
+                image,
+                active_regions,
+                expand_px=4,
+                border=10,
+                split_vertical_cjk=split_vert,
+                upscale_small=upscale_small,
+                upscale_factor=upscale_factor,
+            )
             for region, (s_i, e_i) in zip(active_regions, slices):
                 reg_crops = crops[s_i:e_i]
                 tok = 256 if (max(region.w, region.h) > 350 and not getattr(region, "_prose_lines", None)) else 128
@@ -484,7 +991,8 @@ class OCRMixin:
                     progress_callback(done_crops, total_crops)
 
             for region, s_i, e_i in entry_slices:
-                joined = self._join_prose_lines(norm_texts[s_i:e_i])
+                is_vert_split = (e_i - s_i) > 1 and not getattr(region, "_prose_lines", None)
+                joined = self._join_prose_lines(norm_texts[s_i:e_i], tight_cjk=is_vert_split)
                 region.source_text = joined
                 region.confidence = 0.92 if joined else 0.0
 
