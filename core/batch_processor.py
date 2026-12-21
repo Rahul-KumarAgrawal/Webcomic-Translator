@@ -33,6 +33,7 @@ configure_cache_env()
 
 from core.cbz_handler import extract_cbz, normalize_compression_options, repack_cbz
 from core.inpainter import Inpainter
+from core.pipeline.detectors import DetectorMixin, is_overlapping_text_duplicate
 from core.notifier import notify_batch_done, notify_finetune_done
 from core.translator import Translator
 from core.google_vision import GoogleVisionDetector, GOOGLE_TO_NLLB
@@ -746,12 +747,17 @@ def _dedup_global_regions(page_data_list: list, chunks_info: list) -> list:
                     full_x2 = max(full_x2, max(xs))
                     full_y1 = min(full_y1, min(ys))
                     full_y2 = max(full_y2, max(ys))
-            was_clipped = (c_idx > 0 and r.y <= 6) or (c_idx < num_chunks - 1 and (r.y + r.h) >= c_h - 6)
+            local_top = full_y1 - y_off
+            local_bot = full_y2 - y_off
+            was_clipped = (
+                (c_idx > 0 and (r.y <= 10 or local_top <= 6))
+                or (c_idx < num_chunks - 1 and ((r.y + r.h) >= c_h - 10 or local_bot >= c_h - 6))
+            )
             score = (
                 not was_clipped,
                 1 if getattr(r, "mask_pts", None) is not None else 0,
-                int(r.w) * int(r.h),
                 len((r.source_text or "").strip()),
+                int(r.w) * int(r.h),
                 float(getattr(r, "confidence", 0.0) or 0.0),
             )
             candidates.append({
@@ -775,7 +781,7 @@ def _dedup_global_regions(page_data_list: list, chunks_info: list) -> list:
     for cand in candidates:
         c_area = max(1, (cand["gx2"] - cand["gx1"]) * (cand["gy2"] - cand["gy1"]))
         is_dup = False
-        for prev in kept:
+        for prev_idx, prev in enumerate(kept):
             if prev["c_idx"] == cand["c_idx"]:
                 continue
             ix1 = max(cand["gx1"], prev["gx1"])
@@ -796,6 +802,28 @@ def _dedup_global_regions(page_data_list: list, chunks_info: list) -> list:
                 and (ix2 - ix1) >= 0.45 * min_w
             )
             if is_seam_clipped_dup:
+                is_dup = True
+                break
+            text_dup = is_overlapping_text_duplicate(
+                (cand["gx1"], cand["gy1"], cand["gx2"], cand["gy2"]),
+                getattr(cand["region"], "source_text", ""),
+                (prev["gx1"], prev["gy1"], prev["gx2"], prev["gy2"]),
+                getattr(prev["region"], "source_text", ""),
+            )
+            if text_dup == "a":
+                is_dup = True
+                break
+            if text_dup == "b" and (not cand["was_clipped"] or prev["was_clipped"]):
+                c_reg = cand["region"]
+                p_reg = prev["region"]
+                if c_reg.bubble_id == -1 and p_reg.bubble_id != -1:
+                    if p_reg.mask_pts is None or DetectorMixin._mask_covers_box(
+                        p_reg.mask_pts, c_reg.x, c_reg.y, c_reg.x + c_reg.w, c_reg.y + c_reg.h
+                    ):
+                        c_reg.bubble_id = p_reg.bubble_id
+                        if c_reg.mask_pts is None:
+                            c_reg.mask_pts = p_reg.mask_pts
+                kept[prev_idx] = cand
                 is_dup = True
                 break
             if (inter / max(1, union)) > 0.35 or inter > 0.55 * min(c_area, p_area):

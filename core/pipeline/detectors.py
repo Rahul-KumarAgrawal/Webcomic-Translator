@@ -2,8 +2,9 @@
 
 import logging
 import re
+from difflib import SequenceMatcher
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 import torch
@@ -13,6 +14,57 @@ from core.model_paths import detection_path
 from core.pipeline.types import BubbleRegion, close_clipped_edge_bays
 
 logger = logging.getLogger("core.inpainter")
+
+_DEDUP_PUNCT_RE = re.compile(r"[\s\.,!?，。！？…:：;；'\"`~·•\-—–\(\)\[\]（）【】「」『』]+")
+
+
+def is_overlapping_text_duplicate(
+    box_a: tuple, text_a: str, box_b: tuple, text_b: str
+) -> Optional[str]:
+    """Return 'a' or 'b' if two spatially overlapping boxes have subset/duplicate OCR text."""
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return None
+
+    area_a = max(1, (ax2 - ax1) * (ay2 - ay1))
+    area_b = max(1, (bx2 - bx1) * (by2 - by1))
+    min_w = max(1, min(ax2 - ax1, bx2 - bx1))
+    min_h = max(1, min(ay2 - ay1, by2 - by1))
+    if inter < 0.15 * min(area_a, area_b) and not (iw >= 0.45 * min_w and ih >= 0.18 * min_h):
+        return None
+
+    na = _DEDUP_PUNCT_RE.sub("", text_a or "").lower()
+    nb = _DEDUP_PUNCT_RE.sub("", text_b or "").lower()
+    if not na or not nb:
+        return None
+
+    if len(na) == len(nb):
+        if na == nb or SequenceMatcher(None, na, nb).ratio() >= 0.85:
+            return "b" if area_a >= area_b else "a"
+        return None
+
+    if len(na) < len(nb):
+        short_t, long_t, drop_target = na, nb, "a"
+    else:
+        short_t, long_t, drop_target = nb, na, "b"
+
+    if len(short_t) < 2:
+        return None
+    if len(short_t) < 4 and inter < 0.35 * min(area_a, area_b):
+        return None
+
+    if short_t in long_t:
+        return drop_target
+
+    matched = sum(b.size for b in SequenceMatcher(None, short_t, long_t).get_matching_blocks())
+    if matched / len(short_t) >= 0.75:
+        return drop_target
+    return None
 
 
 class DetectorMixin:
@@ -1044,6 +1096,7 @@ class DetectorMixin:
         bubble_thresh: float,
         text_bubble_thresh: float,
         text_free_thresh: float,
+        include_clipped: bool = False,
     ) -> tuple:
         """Run RT-DETR across tiles and return deduplicated (kept_bubble_boxes, kept_texts)."""
         ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
@@ -1123,15 +1176,26 @@ class DetectorMixin:
                 continue
 
             dup = False
-            for _ks, _kc, eb in kept_texts:
+            for _ks, _kc, eb, e_clipped in kept_texts:
                 iou = self._box_iou(tb, eb)
-                inter = max(0, min(tx2, eb[2]) - max(tx1, eb[0])) * max(0, min(ty2, eb[3]) - max(ty1, eb[1]))
+                ix1, iy1 = max(tx1, eb[0]), max(ty1, eb[1])
+                ix2, iy2 = min(tx2, eb[2]), min(ty2, eb[3])
+                inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
                 eb_area = max(1, (eb[2] - eb[0]) * (eb[3] - eb[1]))
-                if iou > 0.55 or inter > 0.75 * min(tb_area, eb_area):
+                min_w = max(1, min(tx2 - tx1, eb[2] - eb[0]))
+                min_h = max(1, min(ty2 - ty1, eb[3] - eb[1]))
+                is_clipped_dup = (t_clipped or e_clipped) and (
+                    inter > 0.65 * min(tb_area, eb_area)
+                    or ((iy2 - iy1) >= 0.55 * min_h and (ix2 - ix1) >= 0.45 * min_w)
+                )
+                if iou > 0.55 or inter > 0.75 * min(tb_area, eb_area) or is_clipped_dup:
                     dup = True
                     break
             if not dup:
-                kept_texts.append((score, cid, tb))
+                kept_texts.append((score, cid, tb, t_clipped))
+
+        if not include_clipped:
+            kept_texts = [(s, c, tb) for s, c, tb, _tc in kept_texts]
 
         return kept_bubble_boxes, kept_texts
 
@@ -1624,6 +1688,7 @@ class DetectorMixin:
                     thresh["rtdetr_bubble"],
                     max(0.25, conf),
                     rt_free_thresh,
+                    include_clipped=True,
                 )
             except Exception as e:
                 logger.debug(f"[Ogkalu Stable Dual] RT-DETR assist skipped: {e}")
@@ -1686,16 +1751,27 @@ class DetectorMixin:
 
         # Merge in non-overlapping RT-DETR missed bubble text & real SFX,
         # and expand clipped YOLO text boxes when an RT-DETR box cleanly encloses them.
-        for r_score, r_cid, (rx1, ry1, rx2, ry2) in rt_texts:
+        for r_score, r_cid, (rx1, ry1, rx2, ry2), r_clipped in rt_texts:
             if self._is_blank_region_np(img_np, rx1, ry1, rx2, ry2):
                 continue
             r_area = max(1, (rx2 - rx1) * (ry2 - ry1))
+            rw, rh = max(1, rx2 - rx1), max(1, ry2 - ry1)
             overlapping_regs = []
             for reg in regions:
                 ex1, ey1, ex2, ey2 = reg.bbox
-                inter = max(0, min(rx2, ex2) - max(rx1, ex1)) * max(0, min(ry2, ey2) - max(ry1, ey1))
-                if self._box_iou((rx1, ry1, rx2, ry2), (ex1, ey1, ex2, ey2)) > 0.18 or inter > 0.35 * min(
-                    r_area, max(1, reg.w * reg.h)
+                ix1, iy1 = max(rx1, ex1), max(ry1, ey1)
+                ix2, iy2 = min(rx2, ex2), min(ry2, ey2)
+                inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                min_w = max(1, min(rw, max(1, reg.w)))
+                min_h = max(1, min(rh, max(1, reg.h)))
+                clipped_overlap = r_clipped and inter > 0 and (
+                    inter > 0.20 * min(r_area, max(1, reg.w * reg.h))
+                    or ((iy2 - iy1) >= 0.45 * min_h and (ix2 - ix1) >= 0.45 * min_w)
+                )
+                if (
+                    self._box_iou((rx1, ry1, rx2, ry2), (ex1, ey1, ex2, ey2)) > 0.18
+                    or inter > 0.35 * min(r_area, max(1, reg.w * reg.h))
+                    or clipped_overlap
                 ):
                     overlapping_regs.append((reg, inter))
             if overlapping_regs:
@@ -1712,7 +1788,7 @@ class DetectorMixin:
                     bounded_vert = (uy2 - uy1) <= max(int(reg.h * 1.35), reg.h + 36) and ov_y >= 0.65 * max(
                         1, ry2 - ry1
                     )
-                    if inter >= 0.72 * reg_area and expands_horiz and bounded_vert:
+                    if not r_clipped and inter >= 0.72 * reg_area and expands_horiz and bounded_vert:
                         fits_cleanly = True
                         if reg.bubble_id != -1 and reg.mask_pts is not None:
                             if not self._mask_covers_box(reg.mask_pts, ux1, uy1, ux2, uy2, min_span=0.55):
@@ -1726,6 +1802,29 @@ class DetectorMixin:
                             fits_cleanly = False
                         if fits_cleanly:
                             reg.x, reg.y, reg.w, reg.h = ux1, uy1, ux2 - ux1, uy2 - uy1
+                    elif (
+                        reg.bubble_id == -1
+                        and r_cid == 1
+                        and not r_clipped
+                        and r_score >= 0.65
+                        and inter >= 0.70 * r_area
+                        and r_area < reg_area * 0.90
+                    ):
+                        # Trim an unbubbled YOLO box that swallowed adjacent outside SFX back to RT-DETR's
+                        # clean in-bubble dialogue box and attach the enclosing speech bubble polygon.
+                        nb_id, nb_pts = _rescue_bubble_for_box(rx1, ry1, rx2, ry2, -1, None)
+                        if (
+                            nb_id != -1
+                            and nb_pts is not None
+                            and not self._mask_covers_box(nb_pts, ex1, ey1, ex2, ey2)
+                            and self._mask_ink_coverage(img_np, nb_pts, rx1, ry1, rx2, ry2) >= 0.82
+                        ):
+                            reg.x, reg.y, reg.w, reg.h = rx1, ry1, rx2 - rx1, ry2 - ry1
+                            reg.bubble_id = nb_id
+                            reg.mask_pts = nb_pts
+                            reg.text_mask_pts = None
+                            reg.is_bubble_text = True
+                            matched_bubble_ids.add(nb_id)
                 continue
 
             bubble_id, this_mask_pts = self._match_bubble_for_box(rx1, ry1, rx2, ry2, all_bubbles)
@@ -1776,6 +1875,8 @@ class DetectorMixin:
                 bw, bh = bx2 - bx1, by2 - by1
                 if bw < 30 or bh < 30 or (bw * bh) < 1400:
                     continue
+                b_clipped = bool(bubble_clipped[j]) if j < len(bubble_clipped) else False
+                overlap_frac = 0.18 if b_clipped else 0.35
                 if any(
                     cv2.pointPolygonTest(
                         mask_pts.astype(np.float32),
@@ -1785,7 +1886,7 @@ class DetectorMixin:
                     or (
                         max(0, min(bx2, r.x + r.w) - max(bx1, r.x))
                         * max(0, min(by2, r.y + r.h) - max(by1, r.y))
-                        > 0.35 * max(1, min(bw * bh, r.w * r.h))
+                        > overlap_frac * max(1, min(bw * bh, r.w * r.h))
                     )
                     for r in regions
                 ):
@@ -2164,21 +2265,32 @@ class DetectorMixin:
                         thresh["rtdetr_bubble"],
                         max(0.28, thresh["rtdetr_text_bubble"]),
                         max(0.42, thresh["rtdetr_text_free"]),
+                        include_clipped=True,
                     )
                     all_b_polys = [np.asarray(p) for p in self._last_bubble_masks if p is not None and len(p) >= 3]
-                    for r_score, r_cid, (rx1, ry1, rx2, ry2) in rt_texts:
+                    for r_score, r_cid, (rx1, ry1, rx2, ry2), r_clipped in rt_texts:
                         if self._is_blank_region_np(img_np_k, rx1, ry1, rx2, ry2):
                             continue
                         r_area = max(1, (rx2 - rx1) * (ry2 - ry1))
-                        overlaps = any(
-                            self._box_iou((rx1, ry1, rx2, ry2), reg.bbox) > 0.18
-                            or (
-                                max(0, min(rx2, reg.x + reg.w) - max(rx1, reg.x))
-                                * max(0, min(ry2, reg.y + reg.h) - max(ry1, reg.y))
-                                > 0.35 * min(r_area, max(1, reg.w * reg.h))
+                        rw_r, rh_r = max(1, rx2 - rx1), max(1, ry2 - ry1)
+                        overlaps = False
+                        for reg in regions:
+                            ix1, iy1 = max(rx1, reg.x), max(ry1, reg.y)
+                            ix2, iy2 = min(rx2, reg.x + reg.w), min(ry2, reg.y + reg.h)
+                            inter_r = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                            min_wr = max(1, min(rw_r, max(1, reg.w)))
+                            min_hr = max(1, min(rh_r, max(1, reg.h)))
+                            clipped_ov = r_clipped and inter_r > 0 and (
+                                inter_r > 0.20 * min(r_area, max(1, reg.w * reg.h))
+                                or ((iy2 - iy1) >= 0.45 * min_hr and (ix2 - ix1) >= 0.45 * min_wr)
                             )
-                            for reg in regions
-                        )
+                            if (
+                                self._box_iou((rx1, ry1, rx2, ry2), reg.bbox) > 0.18
+                                or inter_r > 0.35 * min(r_area, max(1, reg.w * reg.h))
+                                or clipped_ov
+                            ):
+                                overlaps = True
+                                break
                         if overlaps:
                             continue
                         # Only rescue high-confidence free text OR text clearly inside a speech bubble
@@ -3211,8 +3323,28 @@ class DetectorMixin:
 
         return self._deduplicate_contained_regions(merged)
 
+    def _transfer_region_metadata(self, keep_reg: BubbleRegion, drop_reg: BubbleRegion) -> None:
+        """Preserve bubble/text masks and OCR text on *keep_reg* when dropping an overlapping duplicate."""
+        if keep_reg.bubble_id == -1 and drop_reg.bubble_id != -1:
+            kx2, ky2 = keep_reg.x + keep_reg.w, keep_reg.y + keep_reg.h
+            if drop_reg.mask_pts is None or self._mask_covers_box(
+                drop_reg.mask_pts, keep_reg.x, keep_reg.y, kx2, ky2
+            ):
+                keep_reg.bubble_id = drop_reg.bubble_id
+                if keep_reg.mask_pts is None:
+                    keep_reg.mask_pts = drop_reg.mask_pts
+        if keep_reg.text_mask_pts is None and drop_reg.text_mask_pts is not None:
+            keep_reg.text_mask_pts = drop_reg.text_mask_pts
+        if keep_reg.bubble_id != -1 and drop_reg.is_bubble_text:
+            keep_reg.is_bubble_text = True
+        if not (keep_reg.source_text or "").strip() and (drop_reg.source_text or "").strip():
+            keep_reg.source_text = drop_reg.source_text
+            if not (keep_reg.translated_text or "").strip() and (drop_reg.translated_text or "").strip():
+                keep_reg.translated_text = drop_reg.translated_text
+            keep_reg.confidence = max(float(keep_reg.confidence or 0.0), float(drop_reg.confidence or 0.0))
+
     def _deduplicate_contained_regions(self, regions: List[BubbleRegion]) -> List[BubbleRegion]:
-        """Remove smaller regions that are >80% contained within larger parent regions."""
+        """Remove smaller contained regions or overlapping partial-OCR duplicate slices."""
         if not regions:
             return []
 
@@ -3225,6 +3357,23 @@ class DetectorMixin:
             for j, r_large in enumerate(sorted_regions):
                 if i == j or j in remove_indices:
                     continue
+                if r_large.w * r_large.h < r_small.w * r_small.h:
+                    continue
+                if r_large.w * r_large.h == r_small.w * r_small.h and j < i:
+                    continue
+
+                text_dup = is_overlapping_text_duplicate(
+                    r_small.bbox, r_small.source_text, r_large.bbox, r_large.source_text
+                )
+                if text_dup == "a":
+                    self._transfer_region_metadata(r_large, r_small)
+                    remove_indices.add(i)
+                    break
+                if text_dup == "b":
+                    self._transfer_region_metadata(r_small, r_large)
+                    remove_indices.add(j)
+                    continue
+
                 if r_large.w * r_large.h <= r_small.w * r_small.h:
                     continue
 
@@ -3236,16 +3385,7 @@ class DetectorMixin:
                 inter_area = max(0, inter_x2 - inter_x1) * max(0, inter_y2 - inter_y1)
                 small_area = r_small.w * r_small.h
                 if inter_area > 0.8 * small_area:
-                    if r_large.bubble_id == -1 and r_small.bubble_id != -1:
-                        lx2, ly2 = r_large.x + r_large.w, r_large.y + r_large.h
-                        if r_small.mask_pts is None or self._mask_covers_box(r_small.mask_pts, r_large.x, r_large.y, lx2, ly2):
-                            r_large.bubble_id = r_small.bubble_id
-                            if r_large.mask_pts is None:
-                                r_large.mask_pts = r_small.mask_pts
-                    if r_large.text_mask_pts is None and r_small.text_mask_pts is not None:
-                        r_large.text_mask_pts = r_small.text_mask_pts
-                    if r_large.bubble_id != -1 and r_small.is_bubble_text:
-                        r_large.is_bubble_text = True
+                    self._transfer_region_metadata(r_large, r_small)
                     remove_indices.add(i)
                     break
 
@@ -3421,7 +3561,7 @@ class DetectorMixin:
                 dropped += 1
                 continue
 
-            eff_txt = re.sub(r"(.{1,4})\1{2,}", r"\1", compact_txt)
+            eff_txt = re.sub(r"([^\W_\.\…\-\—\~\〜!！?？]{1,4})\1{2,}", r"\1", compact_txt)
             eff_len = max(1, len(eff_txt))
             area_per_char = region_area / eff_len
             cjk_chars = [ch for ch in compact_txt if "\u4e00" <= ch <= "\u9fff"]
@@ -3437,9 +3577,12 @@ class DetectorMixin:
             is_narrow_vertical_col = (r.h >= r.w * 1.6) and (r.w < max(200, int(img_w * 0.22)))
             has_prose_punct = any(ch in compact_txt for ch in "，。,.；;：:")
             # Distinct CJK dialogue vs SFX/watermark classification:
-            # In Chinese/Japanese/Korean, even 3-6 distinct chars (or a vertical sentence with >= 6 unique chars)
-            # is real dialogue/narration — NOT SFX! Only drop genuine SFX, repetitive screams, and huge sparse banners.
+            # In Chinese/Japanese/Korean, even 3-6 distinct chars (or a vertical sentence with >= 6 unique chars,
+            # including Japanese Kanji+Hiragana sentences like 'こんなこと親子じゃないと') is real dialogue — NOT SFX!
             unique_cjk = len(set(cjk_chars))
+            jp_hira_chars = [ch for ch in compact_txt if "\u3040" <= ch <= "\u309f"]
+            jp_prose_chars = cjk_chars + jp_hira_chars
+            unique_jp_prose = len(set(jp_prose_chars))
             has_dialogue_mark = any(ch in compact_txt for ch in "，。,.；;：:！？!?…♡♥")
             has_hangul_dialogue = any("\uac00" <= ch <= "\ud7af" for ch in compact_txt) and len(set(compact_txt)) >= 3
             is_repeated_sfx = bool(
@@ -3447,9 +3590,10 @@ class DetectorMixin:
             )
             is_real_cjk_dialogue = (not is_repeated_sfx) and (
                 (unique_cjk >= 6 and (is_narrow_vertical_col or has_dialogue_mark or region_area <= ref_area * 0.08))
-                or (cjk_count >= 3 and unique_cjk >= 3 and has_dialogue_mark and not re.search(r"(.{1,2})\1{2,}", compact_txt))
+                or (cjk_count >= 3 and unique_cjk >= 3 and has_dialogue_mark and not re.search(r"([^\W_\.\…\-\—\~\〜!！?？]{1,2})\1{2,}", compact_txt))
                 or (cjk_count >= 2 and unique_cjk >= 2 and is_narrow_vertical_col and area_per_char <= 8500 and region_area <= ref_area * 0.06)
                 or (unique_cjk >= 8 and region_area <= ref_area * 0.08 and area_per_char <= 9500)
+                or (cjk_count >= 1 and len(jp_hira_chars) >= 4 and unique_jp_prose >= 6 and len(jp_prose_chars) >= 7 and region_area <= ref_area * 0.09)
                 or (has_hangul_dialogue and len(compact_txt) >= 5 and area_per_char <= 9500 and region_area <= ref_area * 0.08)
             )
             is_giant_sparse_art = (

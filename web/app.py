@@ -2041,6 +2041,14 @@ def rerender_cbz(cbz_name: str):
                     for ob in page_bubbles
                     if ob is not None
                 ]
+                active_page_bubbles = [
+                    ob for ob in page_bubbles
+                    if ob and not ob.get("skip_inpaint") and int(ob.get("w", 0)) > 0 and int(ob.get("h", 0)) > 0
+                ]
+                active_boxes = [
+                    (int(ob.get("x", 0)), int(ob.get("y", 0)), int(ob.get("w", 0)), int(ob.get("h", 0)))
+                    for ob in active_page_bubbles
+                ]
                 for idx_sb, sb in enumerate(page_bubbles):
                     x = sb.get("x", 0)
                     y = sb.get("y", 0)
@@ -2107,7 +2115,13 @@ def rerender_cbz(cbz_name: str):
                         if w > 0 and h > 0 and tmp_dir is not None and os.path.exists(img_path):
                             if orig_img is None:
                                 orig_img = Image.open(img_path).convert("RGB")
-                            _restore_ignored_bubble(inpainted_image, orig_img, sb)
+                            _restore_ignored_bubble(
+                                inpainted_image,
+                                orig_img,
+                                sb,
+                                active_boxes=active_boxes,
+                                active_bubbles=active_page_bubbles,
+                            )
                     else:
                         regions.append(br)
                         if is_partial:
@@ -2416,9 +2430,16 @@ def upload_font():
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
-def _restore_ignored_bubble(target_img, original_img, bubble: dict):
-    """Restore ignored bubble pixels from the original page without a hard crop seam."""
+def _restore_ignored_bubble(
+    target_img,
+    original_img,
+    bubble: dict,
+    active_boxes: list = None,
+    active_bubbles: list = None,
+):
+    """Restore ignored bubble pixels from the original page without overwriting active bubbles."""
     from PIL import Image, ImageDraw, ImageFilter
+    from core.pipeline.detectors import is_overlapping_text_duplicate
 
     if original_img.size != target_img.size:
         original_img = original_img.resize(target_img.size, Image.LANCZOS)
@@ -2430,6 +2451,30 @@ def _restore_ignored_bubble(target_img, original_img, bubble: dict):
     h = int(bubble.get("h", 0))
     if w <= 0 or h <= 0:
         return
+
+    # If this ignored region is a duplicate of an active bubble on the same page,
+    # never paste original text back onto the cleaned bubble.
+    if active_bubbles:
+        b_box = (x, y, x + w, y + h)
+        b_area = max(1, w * h)
+        b_text = str(bubble.get("source_text", "") or "")
+        for ab in active_bubbles:
+            ax, ay = int(ab.get("x", 0)), int(ab.get("y", 0))
+            aw, ah = int(ab.get("w", 0)), int(ab.get("h", 0))
+            if aw <= 0 or ah <= 0:
+                continue
+            a_box = (ax, ay, ax + aw, ay + ah)
+            a_area = max(1, aw * ah)
+            ix1, iy1 = max(b_box[0], a_box[0]), max(b_box[1], a_box[1])
+            ix2, iy2 = min(b_box[2], a_box[2]), min(b_box[3], a_box[3])
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            if inter <= 0:
+                continue
+            iou = inter / max(1, b_area + a_area - inter)
+            if iou >= 0.35 or is_overlapping_text_duplicate(
+                b_box, b_text, a_box, str(ab.get("source_text", "") or "")
+            ):
+                return
 
     mask = Image.new("L", target_img.size, 0)
     draw = ImageDraw.Draw(mask)
@@ -2447,6 +2492,16 @@ def _restore_ignored_bubble(target_img, original_img, bubble: dict):
         y2 = min(height, y + h + pad)
         draw.rectangle((x1, y1, x2, y2), fill=255)
         mask = mask.filter(ImageFilter.GaussianBlur(2))
+
+    if active_boxes:
+        mask_draw = ImageDraw.Draw(mask)
+        for ax, ay, aw, ah in active_boxes:
+            ax1 = max(0, int(ax) - 4)
+            ay1 = max(0, int(ay) - 4)
+            ax2 = min(width, int(ax) + int(aw) + 4)
+            ay2 = min(height, int(ay) + int(ah) + 4)
+            if ax2 > ax1 and ay2 > ay1:
+                mask_draw.rectangle((ax1, ay1, ax2, ay2), fill=0)
 
     target_img.paste(original_img, (0, 0), mask)
 

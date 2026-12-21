@@ -494,64 +494,68 @@ class RendererMixin:
                                 ey1 = max(0, base_y - pad_exp_y)
                                 ex2 = min(gw, base_x + bw + pad_exp_x)
                                 ey2 = min(gh, base_y + bh + pad_exp_y)
+                                exp_thresh = 192.0 if float(np.median(r_patch)) >= 215.0 else 172.0
+
+                                def _extract_exp_interior(x0: int, y0: int, x1: int, y1: int):
+                                    eg = img_gray[y0:y1, x0:x1]
+                                    ee = cv2.erode(
+                                        (eg >= exp_thresh).astype(np.uint8),
+                                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek, ek)),
+                                    )
+                                    n_ec, lbl_ec = cv2.connectedComponents(ee, connectivity=8)
+                                    if n_ec <= 1:
+                                        return None, (False, False, False, False)
+                                    sx0 = max(0, rx0 - x0)
+                                    sy0 = max(0, ry0 - y0)
+                                    sx1 = max(sx0 + 1, min(x1 - x0, rx1 - x0))
+                                    sy1 = max(sy0 + 1, min(y1 - y0, ry1 - y0))
+                                    seeds = [int(l) for l in np.unique(lbl_ec[sy0:sy1, sx0:sx1]) if l > 0]
+                                    if not seeds:
+                                        return None, (False, False, False, False)
+                                    ei = np.isin(lbl_ec, seeds).astype(np.uint8) * 255
+                                    eh_l, ew_l = ei.shape
+                                    flags = (
+                                        y0 > 0 and bool(np.any(ei[0, :] > 0)),
+                                        y1 < gh and bool(np.any(ei[eh_l - 1, :] > 0)),
+                                        x0 > 0 and bool(np.any(ei[:, 0] > 0)),
+                                        x1 < gw and bool(np.any(ei[:, ew_l - 1] > 0)),
+                                    )
+                                    return ei, flags
+
                                 if (ex2 - ex1) > bw + 4 or (ey2 - ey1) > bh + 4:
-                                    e_gray = img_gray[ey1:ey2, ex1:ex2]
-                                    e_clean = (e_gray >= 155.0).astype(np.uint8)
-                                    e_er = cv2.erode(e_clean, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek, ek)))
-                                    n_ec, lbl_ec = cv2.connectedComponents(e_er, connectivity=8)
-                                    if n_ec > 1:
-                                        sr_x0 = max(0, rx0 - ex1)
-                                        sr_y0 = max(0, ry0 - ey1)
-                                        sr_x1 = max(sr_x0 + 1, min(ex2 - ex1, rx1 - ex1))
-                                        sr_y1 = max(sr_y0 + 1, min(ey2 - ey1, ry1 - ey1))
-                                        e_seeds = [int(l) for l in np.unique(lbl_ec[sr_y0:sr_y1, sr_x0:sr_x1]) if l > 0]
-                                        if e_seeds:
-                                            e_int = np.isin(lbl_ec, e_seeds).astype(np.uint8) * 255
-                                            eh_e, ew_e = e_int.shape
-                                            # If a large oval extends slightly past pad_exp, widen once up to 220px
-                                            t_top = ey1 > 0 and bool(np.any(e_int[0, :] > 0))
-                                            t_bot = ey2 < gh and bool(np.any(e_int[eh_e - 1, :] > 0))
-                                            t_lft = ex1 > 0 and bool(np.any(e_int[:, 0] > 0))
-                                            t_rgt = ex2 < gw and bool(np.any(e_int[:, ew_e - 1] > 0))
-                                            if (t_top or t_bot or t_lft or t_rgt) and (int(t_top) + int(t_bot) + int(t_lft) + int(t_rgt)) <= 2:
-                                                nex1 = max(0, ex1 - (80 if t_lft else 0))
-                                                ney1 = max(0, ey1 - (60 if t_top else 0))
-                                                nex2 = min(gw, ex2 + (80 if t_rgt else 0))
-                                                ney2 = min(gh, ey2 + (60 if t_bot else 0))
-                                                if (nex1, ney1, nex2, ney2) != (ex1, ey1, ex2, ey2):
+                                    e_int, (t_top, t_bot, t_lft, t_rgt) = _extract_exp_interior(ex1, ey1, ex2, ey2)
+                                    if e_int is not None:
+                                        # If a large oval extends slightly past pad_exp, widen once up to 220px
+                                        if (t_top or t_bot or t_lft or t_rgt) and (int(t_top) + int(t_bot) + int(t_lft) + int(t_rgt)) <= 2:
+                                            nex1 = max(0, ex1 - (80 if t_lft else 0))
+                                            ney1 = max(0, ey1 - (60 if t_top else 0))
+                                            nex2 = min(gw, ex2 + (80 if t_rgt else 0))
+                                            ney2 = min(gh, ey2 + (60 if t_bot else 0))
+                                            if (nex1, ney1, nex2, ney2) != (ex1, ey1, ex2, ey2):
+                                                e_int2, flags2 = _extract_exp_interior(nex1, ney1, nex2, ney2)
+                                                if e_int2 is not None:
                                                     ex1, ey1, ex2, ey2 = nex1, ney1, nex2, ney2
-                                                    e_gray = img_gray[ey1:ey2, ex1:ex2]
-                                                    e_er = cv2.erode(
-                                                        (e_gray >= 155.0).astype(np.uint8),
-                                                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek, ek)),
-                                                    )
-                                                    n_ec, lbl_ec = cv2.connectedComponents(e_er, connectivity=8)
-                                                    sr_x0 = max(0, rx0 - ex1)
-                                                    sr_y0 = max(0, ry0 - ey1)
-                                                    sr_x1 = max(sr_x0 + 1, min(ex2 - ex1, rx1 - ex1))
-                                                    sr_y1 = max(sr_y0 + 1, min(ey2 - ey1, ry1 - ey1))
-                                                    e_seeds = [int(l) for l in np.unique(lbl_ec[sr_y0:sr_y1, sr_x0:sr_x1]) if l > 0]
-                                                    if e_seeds:
-                                                        e_int = np.isin(lbl_ec, e_seeds).astype(np.uint8) * 255
-                                                        eh_e, ew_e = e_int.shape
-                                                        t_top = ey1 > 0 and bool(np.any(e_int[0, :] > 0))
-                                                        t_bot = ey2 < gh and bool(np.any(e_int[eh_e - 1, :] > 0))
-                                                        t_lft = ex1 > 0 and bool(np.any(e_int[:, 0] > 0))
-                                                        t_rgt = ex2 < gw and bool(np.any(e_int[:, ew_e - 1] > 0))
-                                            # Reject only if expanded interior leaks past unclipped outer edges (borderless bubble)
-                                            touches_outer = t_top or t_bot or t_lft or t_rgt
-                                            if not touches_outer:
-                                                exp_area = int(np.sum(e_int > 0))
-                                                cur_area = max(1, int(np.sum(interior > 0)))
-                                                if cur_area * 1.04 < exp_area <= cur_area * 5.5:
-                                                    # Re-anchor coordinate frame so downstream neck-pinch & Voronoi align cleanly
-                                                    ox_shift = base_x - ex1
-                                                    oy_shift = base_y - ey1
-                                                    new_poly = np.zeros((eh_e, ew_e), dtype=np.uint8)
-                                                    new_poly[oy_shift : oy_shift + bh, ox_shift : ox_shift + bw] = poly_mask
-                                                    poly_mask = new_poly
-                                                    interior = e_int
-                                                    base_x, base_y, bw, bh = ex1, ey1, ew_e, eh_e
+                                                    e_int = e_int2
+                                                    t_top, t_bot, t_lft, t_rgt = flags2
+                                        # Reject if expanded interior leaks past outer edges or flares wide past an open/spiky rim
+                                        touches_outer = t_top or t_bot or t_lft or t_rgt
+                                        if not touches_outer:
+                                            eh_e, ew_e = e_int.shape
+                                            exp_area = int(np.sum(e_int > 0))
+                                            cur_area = max(1, int(np.sum(interior > 0)))
+                                            cur_row_w = np.sum(interior > 0, axis=1)
+                                            exp_row_w = np.sum(e_int > 0, axis=1)
+                                            max_cur_w = int(np.max(cur_row_w)) if np.any(cur_row_w) else bw
+                                            max_exp_w = int(np.max(exp_row_w)) if np.any(exp_row_w) else ew_e
+                                            if cur_area * 1.04 < exp_area <= cur_area * 2.5 and max_exp_w <= max(bw, int(round(max_cur_w * 1.55))):
+                                                # Re-anchor coordinate frame so downstream neck-pinch & Voronoi align cleanly
+                                                ox_shift = base_x - ex1
+                                                oy_shift = base_y - ey1
+                                                new_poly = np.zeros((eh_e, ew_e), dtype=np.uint8)
+                                                new_poly[oy_shift : oy_shift + bh, ox_shift : ox_shift + bw] = poly_mask
+                                                poly_mask = new_poly
+                                                interior = e_int
+                                                base_x, base_y, bw, bh = ex1, ey1, ew_e, eh_e
                 elif r_patch.size > 0:
                     # Dark/colored stat boxes or gradient bubbles where mask_pts cut diagonally through region.bbox:
                     # recover uncovered non-border pixels inside region.bbox so wrapped text isn't pinched sideways.

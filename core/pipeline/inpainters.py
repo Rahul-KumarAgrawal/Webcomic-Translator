@@ -72,6 +72,8 @@ class InpaintMixin:
             sfx_regions = []
             bubble_regions = []
             for r in regions:
+                if getattr(r, "skip_inpaint", False):
+                    continue
                 self._strip_partial_mask(img_np, r)
                 if getattr(r, "bubble_id", -1) == -1 and r.mask_pts is None:
                     sfx_regions.append(r)
@@ -96,6 +98,8 @@ class InpaintMixin:
             return Image.fromarray(img_np)
 
         for r in regions:
+            if getattr(r, "skip_inpaint", False):
+                continue
             others = [o for o in regions if o is not r]
             self._clean_region_np(
                 img_np, r, use_segmentation=use_segmentation, global_mask=global_mask, other_regions=others
@@ -116,7 +120,9 @@ class InpaintMixin:
     def _find_dirty_solid_bubbles(
         self, img_np: np.ndarray, orig_image: Image.Image, bubble_regions: List[BubbleRegion]
     ) -> List[BubbleRegion]:
-        """Fast CPU check: return only bubbles that may still have leftover ink strokes after solid fill."""
+        """Fast CPU check: return only bubbles with genuine isolated leftover ink strokes after solid fill."""
+        import cv2
+
         img_h, img_w = img_np.shape[:2]
         dirty = []
         for r in bubble_regions:
@@ -124,15 +130,75 @@ class InpaintMixin:
                 continue
             rx1, ry1 = max(0, int(r.x)), max(0, int(r.y))
             rx2, ry2 = min(img_w, int(r.x + r.w)), min(img_h, int(r.y + r.h))
-            if rx2 - rx1 < 6 or ry2 - ry1 < 6:
+            rw, rh = rx2 - rx1, ry2 - ry1
+            if rw < 14 or rh < 14:
                 continue
             bg_color = self._sample_bg_color_np(img_np, r)
             patch = img_np[ry1:ry2, rx1:rx2]
             diff = np.max(np.abs(patch.astype(np.int16) - np.array(bg_color, dtype=np.int16)), axis=2)
-            # Only invoke UNet++ if >= 12 pixels still contrast noticeably against the bubble background
-            if int(np.sum(diff > 28)) >= 12:
+            # Restrict check strictly INSIDE the eroded bubble polygon (never borders/spiky tips/shading!)
+            if r.mask_pts is not None and len(r.mask_pts) >= 3:
+                pts = np.asarray(r.mask_pts, dtype=np.int32).reshape(-1, 2) - np.array([rx1, ry1], dtype=np.int32)
+                pm = np.zeros((rh, rw), dtype=np.uint8)
+                cv2.fillPoly(pm, [pts], 255)
+                inner = cv2.erode(pm, np.ones((9, 9), np.uint8)) > 0
+            else:
+                inner = np.zeros((rh, rw), dtype=bool)
+                inner[4:-4, 4:-4] = True
+            if not np.any(inner):
+                continue
+            strong_ink = ((diff > 48) & inner).astype(np.uint8)
+            if int(np.sum(strong_ink)) < 45:
+                continue
+            # Ignore continuous outer outlines / spike tips connected to the rim
+            n_c, lbl_c, stats_c, _ = cv2.connectedComponentsWithStats(strong_ink, connectivity=8)
+            rim = np.zeros_like(strong_ink, dtype=bool)
+            rim[:2, :] = rim[-2:, :] = rim[:, :2] = rim[:, -2:] = True
+            rim_ids = {int(l) for l in np.unique(lbl_c[rim]) if l > 0}
+            iso_px = sum(
+                int(stats_c[li, cv2.CC_STAT_AREA])
+                for li in range(1, n_c)
+                if li not in rim_ids and int(stats_c[li, cv2.CC_STAT_AREA]) >= 8
+            )
+            if iso_px >= 45:
                 dirty.append(r)
         return dirty
+
+    @staticmethod
+    def _zero_ignored_neighbors_mask(
+        mask: np.ndarray,
+        base_x: int,
+        base_y: int,
+        active_region: BubbleRegion,
+        other_regions: Optional[List[BubbleRegion]],
+        pad: int = 2,
+    ) -> None:
+        """Zero out overlapping skip_inpaint neighbor boxes in *mask* without carving out *active_region.bbox*."""
+        if not other_regions:
+            return
+        mh, mw = mask.shape[:2]
+        bx2, by2 = base_x + mw, base_y + mh
+        ax1 = max(0, int(active_region.x) - base_x)
+        ay1 = max(0, int(active_region.y) - base_y)
+        ax2 = min(mw, int(active_region.x + active_region.w) - base_x)
+        ay2 = min(mh, int(active_region.y + active_region.h) - base_y)
+        saved_active = mask[ay1:ay2, ax1:ax2].copy() if (ax2 > ax1 and ay2 > ay1) else None
+        changed = False
+        for oth in other_regions:
+            if oth is active_region or not getattr(oth, "skip_inpaint", False):
+                continue
+            ox1, oy1, ox2, oy2 = oth.bbox
+            if ox1 >= bx2 or ox2 <= base_x or oy1 >= by2 or oy2 <= base_y:
+                continue
+            lx1 = max(0, ox1 - base_x - pad)
+            ly1 = max(0, oy1 - base_y - pad)
+            lx2 = min(mw, ox2 - base_x + pad)
+            ly2 = min(mh, oy2 - base_y + pad)
+            if lx2 > lx1 and ly2 > ly1:
+                mask[ly1:ly2, lx1:lx2] = 0
+                changed = True
+        if changed and saved_active is not None:
+            mask[ay1:ay2, ax1:ax2] = saved_active
 
     def _erase_residual_seg_mask_in_bubbles(
         self,
@@ -159,14 +225,8 @@ class InpaintMixin:
             sm = seg_mask[ry1:ry2, rx1:rx2].copy()
             if not np.any(sm > 0):
                 continue
-            # Never erase inside a skip_inpaint neighbor
-            for oth in all_regions:
-                if oth is r or not getattr(oth, "skip_inpaint", False):
-                    continue
-                ox1, oy1, ox2, oy2 = oth.bbox
-                if ox1 >= rx2 or ox2 <= rx1 or oy1 >= ry2 or oy2 <= ry1:
-                    continue
-                sm[max(0, oy1 - ry1) : min(ry2 - ry1, oy2 - ry1), max(0, ox1 - rx1) : min(rx2 - rx1, ox2 - rx1)] = 0
+            # Never erase inside a skip_inpaint neighbor (while protecting r's own active text box)
+            self._zero_ignored_neighbors_mask(sm, rx1, ry1, r, all_regions, pad=0)
             if not np.any(sm > 0):
                 continue
             bg_color = self._sample_bg_color_np(img_np, r)
@@ -197,7 +257,12 @@ class InpaintMixin:
                 patch_now[target] = bg_color
 
     @staticmethod
-    def _mask_covers_region(mask_pts, region: BubbleRegion, min_span: float = 0.78) -> bool:
+    def _mask_covers_region(
+        mask_pts,
+        region: BubbleRegion,
+        min_span: float = 0.78,
+        min_edge_frac: float = 0.25,
+    ) -> bool:
         """Return True only when *mask_pts* spans enough of *region.bbox* to cover all text lines."""
         import cv2
 
@@ -236,7 +301,40 @@ class InpaintMixin:
             float(np.mean(m[:, :b15_x] > 0)),
             float(np.mean(m[:, -b15_x:] > 0)),
         )
-        return min_edge >= 0.25
+        return min_edge >= min_edge_frac
+
+    @staticmethod
+    def _is_clean_uniform_bubble_mask(img_np: np.ndarray, mask_pts) -> bool:
+        """Return True when *mask_pts* encloses a clean uniform light/white bubble interior."""
+        import cv2
+
+        if mask_pts is None or len(mask_pts) < 3:
+            return False
+        img_h, img_w = img_np.shape[:2]
+        pts = np.asarray(mask_pts, dtype=np.int32).reshape(-1, 2)
+        px1 = max(0, int(pts[:, 0].min()))
+        py1 = max(0, int(pts[:, 1].min()))
+        px2 = min(img_w, int(pts[:, 0].max()) + 1)
+        py2 = min(img_h, int(pts[:, 1].max()) + 1)
+        if px2 - px1 < 8 or py2 - py1 < 8:
+            return False
+        m = np.zeros((py2 - py1, px2 - px1), dtype=np.uint8)
+        cv2.fillPoly(m, [pts - np.array([px1, py1], dtype=np.int32)], 255)
+        er = cv2.erode(m, np.ones((5, 5), np.uint8))
+        if np.max(er) == 0:
+            er = m
+        in_px = img_np[py1:py2, px1:px2][er > 0]
+        if len(in_px) < 20:
+            return False
+        luma = np.mean(in_px, axis=1)
+        non_ink = in_px[luma > 100]
+        if len(non_ink) < 20:
+            return False
+        bg = np.median(non_ink, axis=0)
+        if float(np.mean(bg)) < 195.0 or float(np.max(bg) - np.min(bg)) > 22.0:
+            return False
+        ni_dist = np.max(np.abs(non_ink.astype(np.int16) - bg.astype(np.int16)), axis=1)
+        return float(np.mean(ni_dist > 28)) <= 0.12
 
     @staticmethod
     def _is_jagged_mask(mask_pts) -> bool:
@@ -330,10 +428,17 @@ class InpaintMixin:
             region.is_bubble_text = False
             return
 
-        is_bad = (not self._mask_covers_region(region.mask_pts, region)) or self._is_fake_artwork_mask(
-            img_np, region.mask_pts
-        )
+        is_fake = self._is_fake_artwork_mask(img_np, region.mask_pts)
+        is_bad = is_fake or (not self._mask_covers_region(region.mask_pts, region))
         if not is_bad:
+            return
+        # Keep genuine clean monochrome oval/pill/starburst bubble masks when _mask_covers_region
+        # only slightly rejects tapered tips or minor bbox overshoot.
+        if (
+            not is_fake
+            and self._mask_covers_region(region.mask_pts, region, min_span=0.60, min_edge_frac=0.10)
+            and self._is_clean_uniform_bubble_mask(img_np, region.mask_pts)
+        ):
             return
         is_uniform_bubble = False
         if (
@@ -1098,6 +1203,8 @@ class InpaintMixin:
             result = image.copy()
             use_segmentation = self.cfg.get("use_segmentation", False)
             for r in regions:
+                if getattr(r, "skip_inpaint", False):
+                    continue
                 self._clean_region(result, r, use_segmentation=use_segmentation)
             return result
 
@@ -1405,9 +1512,33 @@ class InpaintMixin:
         ry1 = max(0, min(bh - 1, region.y - by1))
         rx2 = max(rx1 + 1, min(bw, region.x + region.w - bx1))
         ry2 = max(ry1 + 1, min(bh, region.y + region.h - by1))
-        seed_ids = [int(l) for l in np.unique(lbl_c[ry1:ry2, rx1:rx2]) if l > 0]
+        # Inset seed box slightly so corner pixels spilling outside the bubble curve don't seed exterior panels
+        ins_x = max(0, min(6, (rx2 - rx1) // 8))
+        ins_y = max(0, min(6, (ry2 - ry1) // 8))
+        seed_roi = lbl_c[
+            ry1 + ins_y : max(ry1 + ins_y + 1, ry2 - ins_y),
+            rx1 + ins_x : max(rx1 + ins_x + 1, rx2 - ins_x),
+        ]
+        seed_ids = [int(l) for l in np.unique(seed_roi) if l > 0]
+        if not seed_ids:
+            seed_ids = [int(l) for l in np.unique(lbl_c[ry1:ry2, rx1:rx2]) if l > 0]
         if not seed_ids:
             return poly_mask
+        if len(seed_ids) > 1:
+            id_areas = {lid: int(np.sum(lbl_c == lid)) for lid in seed_ids}
+            main_id = max(id_areas, key=id_areas.get)
+            main_area = id_areas[main_id]
+            main_luma = float(np.median(gray[lbl_c == main_id]))
+            filtered_ids = [
+                lid for lid in seed_ids
+                if lid == main_id
+                or (
+                    id_areas[lid] >= 0.15 * main_area
+                    and abs(float(np.median(gray[lbl_c == lid])) - main_luma) <= 25.0
+                )
+            ]
+            if filtered_ids:
+                seed_ids = filtered_ids
         kept = np.isin(lbl_c, seed_ids).astype(np.uint8) * 255
         # Fill internal text holes enclosed inside kept interior so glyphs themselves stay masked
         cnts, _ = cv2.findContours(kept, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -1445,9 +1576,9 @@ class InpaintMixin:
         box_gray = p_gray[ry1 - py1 : ry2 - py1, rx1 - px1 : rx2 - px1]
         bg_med = float(np.median(box_gray))
         if bg_med >= 120.0:
-            fg = (p_gray < min(125.0, bg_med - 45.0)).astype(np.uint8)
+            fg = (p_gray < min(165.0, bg_med - 38.0)).astype(np.uint8)
         else:
-            fg = (p_gray > max(130.0, bg_med + 45.0)).astype(np.uint8)
+            fg = (p_gray > max(115.0, bg_med + 38.0)).astype(np.uint8)
         n_c, lbl_c = cv2.connectedComponents(fg, connectivity=8)
         if n_c <= 1:
             return None
@@ -1531,7 +1662,7 @@ class InpaintMixin:
                 if np.any(eroded > 0):
                     is_light_est = float(np.mean(bg_color)) > 120.0
                     gray_p = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY)
-                    ink_bin = (gray_p < 120) if is_light_est else (gray_p > 140)
+                    ink_bin = (gray_p < 155) if is_light_est else (gray_p > 105)
                     ink_halo = cv2.dilate(ink_bin.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
                     pure_bg_px = patch_np[(eroded > 0) & (~ink_halo)]
                     if len(pure_bg_px) >= 20:
@@ -1545,6 +1676,24 @@ class InpaintMixin:
                     # are treated as translucent so they fill uniformly with a single clean bubble tone.
                     if not is_translucent and min(bg_color) > 45 and max(bg_color) < 246:
                         is_translucent = True
+
+                    # Guard against false-positive translucent classification when a coarse bubble polygon
+                    # overshoots a solid white speech bubble onto a gray panel or colored artwork.
+                    if is_translucent and min(bg_color) >= 235 and tx2 > tx1 and ty2 > ty1:
+                        solid_t = self._extract_solid_interior_in_eroded(
+                            patch_np,
+                            eroded,
+                            text_mask,
+                            bg_color,
+                            self._resolve_solid_bg_thresh(bg_color, offwhite_pad=22),
+                            ink_halo,
+                            tx1,
+                            ty1,
+                            tx2,
+                            ty2,
+                        )
+                        if solid_t is not None:
+                            is_translucent = False
 
                 if is_translucent:
                     ring_lap90 = 99.0
@@ -1571,6 +1720,44 @@ class InpaintMixin:
                             )
                         )
                         if is_smooth_gradient:
+                            # Guard against solid white bubbles whose coarse mask overshot across a thin
+                            # outline onto a flat gray panel (medianBlur erases thin outlines -> lap90≈0).
+                            if tx2 > tx1 and ty2 > ty1 and np.any(eroded > 0):
+                                g_cand = pure_bg_px if len(pure_bg_px) >= 20 else patch_np[eroded > 0]
+                                if len(g_cand) >= 20 and float(np.mean(np.min(g_cand, axis=1) >= 235)) >= 0.35:
+                                    g_luma = np.mean(g_cand, axis=1)
+                                    g_bright = g_cand[g_luma >= float(np.percentile(g_luma, 65))]
+                                    if len(g_bright) >= 10:
+                                        w_bg = tuple(int(c) for c in np.median(g_bright, axis=0))
+                                        if min(w_bg) >= 235:
+                                            solid_g = self._extract_solid_interior_in_eroded(
+                                                patch_np,
+                                                eroded,
+                                                text_mask,
+                                                w_bg,
+                                                self._resolve_solid_bg_thresh(w_bg, offwhite_pad=22),
+                                                ink_halo,
+                                                tx1,
+                                                ty1,
+                                                tx2,
+                                                ty2,
+                                                min_cov=0.70,
+                                            )
+                                            if solid_g is not None:
+                                                self._zero_ignored_neighbors_mask(
+                                                    solid_g, bx1, by1, region, other_regions, pad=2
+                                                )
+                                                bl_g = cv2.GaussianBlur(solid_g.astype(np.float32), (3, 3), 0)
+                                                al_g = np.where(
+                                                    solid_g > 0, np.clip(bl_g, 0, 255) / 255.0, 0.0
+                                                )[:, :, np.newaxis]
+                                                w_arr = np.array(w_bg, dtype=np.float32).reshape(1, 1, 3)
+                                                img_np[by1:by2, bx1:bx2] = np.clip(
+                                                    patch_np.astype(np.float32) * (1.0 - al_g) + w_arr * al_g,
+                                                    0,
+                                                    255,
+                                                ).astype(np.uint8)
+                                                return
                             self._clean_smooth_gradient_bubble_np(img_np, region, pts, bg_color)
                             return
 
@@ -1637,6 +1824,20 @@ class InpaintMixin:
                                 tx1 + ins_x : max(tx1 + ins_x + 1, tx2 - ins_x),
                             ]
                             seed_ids = [int(l) for l in np.unique(seed_al) if l > 0]
+                            if len(seed_ids) > 1 and bg_mean_f >= 195.0:
+                                id_areas = {lid: int(np.sum(lbl_al == lid)) for lid in seed_ids}
+                                main_id = max(id_areas, key=id_areas.get)
+                                main_area = id_areas[main_id]
+                                filtered_ids = [
+                                    lid for lid in seed_ids
+                                    if lid == main_id
+                                    or (
+                                        id_areas[lid] >= 0.15 * main_area
+                                        and abs(float(np.median(gray_p[lbl_al == lid])) - bg_mean_f) <= 25.0
+                                    )
+                                ]
+                                if filtered_ids:
+                                    seed_ids = filtered_ids
                             if seed_ids:
                                 reachable = np.isin(lbl_al, seed_ids).astype(np.uint8) * 255
                                 if int(np.sum(reachable & (text_mask > 0))) >= 0.25 * max(
@@ -1645,21 +1846,31 @@ class InpaintMixin:
                                     inside_outline = reachable
 
                         if is_soft_faint_bubble:
-                            # Fill the WHOLE faint/cloud bubble seamlessly as one single bubble!
-                            fill_mask = cv2.bitwise_and(eroded, inside_outline)
-                            if not np.any(fill_mask):
-                                fill_mask = eroded
-                            if other_regions:
-                                for oth in other_regions:
-                                    if not getattr(oth, "skip_inpaint", False):
-                                        continue
-                                    ox1, oy1, ox2, oy2 = oth.bbox
-                                    if ox1 >= bx2 or ox2 <= bx1 or oy1 >= by2 or oy2 <= by1:
-                                        continue
-                                    lx1, ly1 = max(0, ox1 - bx1 - 2), max(0, oy1 - by1 - 2)
-                                    lx2, ly2 = min(bw, ox2 - bx1 + 2), min(bh, oy2 - by1 + 2)
-                                    if lx2 > lx1 and ly2 > ly1:
-                                        fill_mask[ly1:ly2, lx1:lx2] = 0
+                            # If bright_px upgraded bg_color from an exterior gray ring to a true solid white
+                            # bubble, constrain fill strictly to that white interior so outlines & gray panels stay intact.
+                            solid_s = None
+                            if min(bg_color) >= 235:
+                                solid_s = self._extract_solid_interior_in_eroded(
+                                    patch_np,
+                                    eroded,
+                                    text_mask,
+                                    bg_color,
+                                    self._resolve_solid_bg_thresh(bg_color, offwhite_pad=22),
+                                    ink_halo,
+                                    tx1,
+                                    ty1,
+                                    tx2,
+                                    ty2,
+                                    min_cov=0.70,
+                                )
+                            if solid_s is not None:
+                                fill_mask = solid_s
+                            else:
+                                # Fill the WHOLE faint/cloud bubble seamlessly as one single bubble!
+                                fill_mask = cv2.bitwise_and(eroded, inside_outline)
+                                if not np.any(fill_mask):
+                                    fill_mask = eroded
+                            self._zero_ignored_neighbors_mask(fill_mask, bx1, by1, region, other_regions, pad=2)
                         else:
                             fill_mask = cv2.bitwise_and(text_fill, inside_outline)
                             if not np.any(fill_mask):
@@ -1693,6 +1904,23 @@ class InpaintMixin:
                             unique_lbls = [int(l) for l in np.unique(seed_lbls) if l > 0]
                             if not unique_lbls:
                                 unique_lbls = [int(l) for l in np.unique(lbl_map[ty1:ty2, tx1:tx2]) if l > 0]
+                            if len(unique_lbls) > 1:
+                                gray_s = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY)
+                                id_areas = {lid: int(np.sum(lbl_map == lid)) for lid in unique_lbls}
+                                main_id = max(id_areas, key=id_areas.get)
+                                main_area = id_areas[main_id]
+                                main_luma = float(np.median(gray_s[lbl_map == main_id]))
+                                luma_tol = 12.0 if min(bg_color) >= 240 else 22.0
+                                filtered_u = [
+                                    lid for lid in unique_lbls
+                                    if lid == main_id
+                                    or (
+                                        id_areas[lid] >= 0.15 * main_area
+                                        and abs(float(np.median(gray_s[lbl_map == lid])) - main_luma) <= luma_tol
+                                    )
+                                ]
+                                if filtered_u:
+                                    unique_lbls = filtered_u
                             if unique_lbls:
                                 if len(unique_lbls) == 1:
                                     interior = (lbl_map == unique_lbls[0]).astype(np.uint8) * 255
@@ -1724,17 +1952,8 @@ class InpaintMixin:
                     fill_mask = self._clip_mask_to_bubble_outline(patch_np, fill_mask, region, bx1, by1)
 
                     # Do not let cleaning a bubble creep into a neighbor bubble that is marked skip_inpaint
-                    if other_regions:
-                        for oth in other_regions:
-                            if not getattr(oth, "skip_inpaint", False):
-                                continue
-                            ox1, oy1, ox2, oy2 = oth.bbox
-                            if ox1 >= bx2 or ox2 <= bx1 or oy1 >= by2 or oy2 <= by1:
-                                continue
-                            lx1, ly1 = max(0, ox1 - bx1 - 2), max(0, oy1 - by1 - 2)
-                            lx2, ly2 = min(bw, ox2 - bx1 + 2), min(bh, oy2 - by1 + 2)
-                            if lx2 > lx1 and ly2 > ly1:
-                                fill_mask[ly1:ly2, lx1:lx2] = 0
+                    # (while protecting this active region's own text box from overlapping ignored duplicates)
+                    self._zero_ignored_neighbors_mask(fill_mask, bx1, by1, region, other_regions, pad=2)
 
                     blurred = cv2.GaussianBlur(fill_mask.astype(np.float32), (3, 3), 0)
                     alpha = np.where(fill_mask > 0, np.clip(blurred, 0, 255) / 255.0, 0.0)[:, :, np.newaxis]
@@ -1843,21 +2062,30 @@ class InpaintMixin:
                                     if np.any(clean_u):
                                         r_patch[clean_u > 0] = bg_color
                         else:
-                            # Solid bubble uncovered lobe: ONLY fill pixels connected inside bg_like interior;
-                            # never touch outer dark bubble outlines or run Telea outside safe_interior.
+                            # Solid bubble uncovered lobe: ONLY fill pixels connected inside bg_like interior
+                            # without crossing any rim-connected dark bubble outline or panel border.
                             r_dist = np.max(
                                 np.abs(r_patch.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
                                 axis=2,
                             )
                             bg_thresh_u = self._resolve_solid_bg_thresh(bg_color, offwhite_pad=18)
-                            bg_like_box = (r_dist <= bg_thresh_u).astype(np.uint8) * 255
+                            # Keep pure-white bubbles tight so very light gray panels (e.g. 235 vs 254) never bleed in
+                            if min(bg_color) >= 245:
+                                bg_thresh_u = min(bg_thresh_u, 14)
+                            ext_outline_u = self._build_ext_outline_barrier(img_np, rx1, ry1, rx2, ry2, pad_m=14)
+                            bg_like_box = ((r_dist <= bg_thresh_u) & (ext_outline_u == 0)).astype(np.uint8) * 255
+                            # Allow only a tiny 1-2px step strictly inside the outline barrier (never jumping a 3px border)
+                            covered_safe = ((covered_box > 0) & (ext_outline_u == 0)).astype(np.uint8) * 255
                             covered_bridge = (
-                                cv2.dilate(covered_box, np.ones((15, 11), np.uint8))
-                                if np.any(covered_box > 0)
-                                else covered_box
+                                cv2.dilate(covered_safe, np.ones((5, 5), np.uint8))
+                                if np.any(covered_safe > 0)
+                                else covered_safe
                             )
-                            bridge_seeds = (covered_box > 0) | ((covered_bridge > 0) & (bg_like_box > 0))
+                            bridge_seeds = (covered_safe > 0) | (
+                                (covered_bridge > 0) & (bg_like_box > 0) & (ext_outline_u == 0)
+                            )
                             seed_union = (bridge_seeds | (bg_like_box > 0)).astype(np.uint8) * 255
+                            seed_union[ext_outline_u > 0] = 0
                             n_u, lbl_u = cv2.connectedComponents(seed_union, connectivity=8)
                             safe_interior = np.zeros_like(covered_box)
                             if n_u > 1 and np.any(bridge_seeds):
@@ -1872,6 +2100,7 @@ class InpaintMixin:
                                     )
                                     if u_contours:
                                         cv2.drawContours(safe_interior, u_contours, -1, 255, cv2.FILLED)
+                                    safe_interior[ext_outline_u > 0] = 0
                             # Also absorb isolated interior text glyphs near the box edge (e.g. '?' on a starburst edge)
                             # without ever touching bubble outlines or exterior background that extend past r_patch.
                             if np.any(safe_interior > 0) or np.any(covered_box > 0):
@@ -1909,20 +2138,10 @@ class InpaintMixin:
                     # Final zero-leftover-text pass for solid bubbles: catch any isolated interior ink stroke
                     # left inside region.bbox (e.g. thick punctuation/tail glyphs right inside the bubble rim)
                     # without ever touching connected exterior outlines or panel borders.
-                    if not is_translucent:
+                    if (not is_translucent) or float(np.mean(bg_color)) >= 195.0:
                         res_ink = self._extract_residual_text_ink_mask(img_np, rx1, ry1, rx2, ry2)
                         if res_ink is not None and np.any(res_ink):
-                            if other_regions:
-                                for oth in other_regions:
-                                    if not getattr(oth, "skip_inpaint", False):
-                                        continue
-                                    ox1, oy1, ox2, oy2 = oth.bbox
-                                    if ox1 >= rx2 or ox2 <= rx1 or oy1 >= ry2 or oy2 <= ry1:
-                                        continue
-                                    lx1, ly1 = max(0, ox1 - rx1 - 2), max(0, oy1 - ry1 - 2)
-                                    lx2, ly2 = min(rx2 - rx1, ox2 - rx1 + 2), min(ry2 - ry1, oy2 - ry1 + 2)
-                                    if lx2 > lx1 and ly2 > ly1:
-                                        res_ink[ly1:ly2, lx1:lx2] = 0
+                            self._zero_ignored_neighbors_mask(res_ink, rx1, ry1, region, other_regions, pad=2)
                             r_patch_now = img_np[ry1:ry2, rx1:rx2]
                             r_dist2 = np.max(
                                 np.abs(r_patch_now.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
@@ -1956,27 +2175,37 @@ class InpaintMixin:
                 return
 
         floating_style = str(self.cfg.get("floating_text_style", "default") or "default").strip().lower()
+        in_existing_bubble = False
         if floating_style == "box_border" and getattr(region, "bubble_id", -1) == -1 and region.mask_pts is None:
+            in_existing_bubble = self._is_region_in_existing_bubble(img_np, region, other_regions=other_regions)
             x1, y1, x2, y2 = region.bbox
             pad = 4
             fx1 = max(0, x1 - pad)
             fy1 = max(0, y1 - pad)
             fx2 = min(img_w, x2 + pad)
             fy2 = min(img_h, y2 + pad)
-            if fx2 > fx1 and fy2 > fy1:
-                edge_bg = self._sample_bg_color_np(img_np, region)
-                if min(edge_bg) >= 195:
-                    edge_bg = (255, 255, 255)
-                elif max(edge_bg) <= 45:
-                    edge_bg = (0, 0, 0)
-                img_np[fy1:fy2, fx1:fx2] = np.array(edge_bg, dtype=np.uint8).reshape(1, 1, 3)
-                region._box_border_cleaned = (fx1, fy1, fx2, fy2, edge_bg)
-            return
+            if not in_existing_bubble and fx2 > fx1 and fy2 > fy1:
+                _, probe_mask = self._extract_constrained_bubble_fill(img_np[fy1:fy2, fx1:fx2], img_np, region)
+                if probe_mask is not None:
+                    in_existing_bubble = True
+            if in_existing_bubble:
+                if hasattr(region, "_box_border_cleaned"):
+                    delattr(region, "_box_border_cleaned")
+            else:
+                if fx2 > fx1 and fy2 > fy1:
+                    edge_bg = self._sample_bg_color_np(img_np, region)
+                    if min(edge_bg) >= 195:
+                        edge_bg = (255, 255, 255)
+                    elif max(edge_bg) <= 45:
+                        edge_bg = (0, 0, 0)
+                    img_np[fy1:fy2, fx1:fx2] = np.array(edge_bg, dtype=np.uint8).reshape(1, 1, 3)
+                    region._box_border_cleaned = (fx1, fy1, fx2, fy2, edge_bg)
+                return
 
         # If no bubble polygon is attached (free-floating or unsegmented angled bubble),
         # use the oriented text segmentation polygon only when it covers the full region box.
         t_mask_pts = getattr(region, "text_mask_pts", None)
-        if t_mask_pts is not None and len(t_mask_pts) >= 3:
+        if not in_existing_bubble and t_mask_pts is not None and len(t_mask_pts) >= 3:
             pts = np.asarray(t_mask_pts, dtype=np.int32).reshape(-1, 2)
             pw = int(np.max(pts[:, 0]) - np.min(pts[:, 0]))
             ph = int(np.max(pts[:, 1]) - np.min(pts[:, 1]))
@@ -2026,12 +2255,25 @@ class InpaintMixin:
             patch_mask_np = global_mask[fy1:fy2, fx1:fx2].astype(np.float32)
             mask_np = cv2.GaussianBlur(patch_mask_np, (3, 3), 0)
         else:
-            bg_color, constrained_mask = self._extract_constrained_bubble_fill(patch_np_u8, img_np, region)
-            if constrained_mask is not None:
-                blurred = cv2.GaussianBlur(constrained_mask.astype(np.float32), (3, 3), 0)
-                mask_np = np.where(constrained_mask > 0, np.clip(blurred, 0, 255), 0.0)
+            if in_existing_bubble:
+                safe_bg, safe_mask = self._extract_existing_bubble_safe_mask(patch_np_u8)
+                if safe_mask is not None and np.any(safe_mask > 0):
+                    bg_color = safe_bg
+                    blurred = cv2.GaussianBlur(safe_mask.astype(np.float32), (3, 3), 0)
+                    mask_np = np.where(safe_mask > 0, np.clip(blurred, 0, 255), 0.0)
+                else:
+                    bg_color, constrained_mask = self._extract_constrained_bubble_fill(patch_np_u8, img_np, region)
+                    if constrained_mask is None:
+                        return
+                    blurred = cv2.GaussianBlur(constrained_mask.astype(np.float32), (3, 3), 0)
+                    mask_np = np.where(constrained_mask > 0, np.clip(blurred, 0, 255), 0.0)
             else:
-                mask_np = np.full((patch_h, patch_w), 255.0, dtype=np.float32)
+                bg_color, constrained_mask = self._extract_constrained_bubble_fill(patch_np_u8, img_np, region)
+                if constrained_mask is not None:
+                    blurred = cv2.GaussianBlur(constrained_mask.astype(np.float32), (3, 3), 0)
+                    mask_np = np.where(constrained_mask > 0, np.clip(blurred, 0, 255), 0.0)
+                else:
+                    mask_np = np.full((patch_h, patch_w), 255.0, dtype=np.float32)
                 feather = min(6, patch_w // 2, patch_h // 2)
                 for i in range(feather):
                     alpha_val = 255.0 * (i / 6.0)
@@ -2045,6 +2287,205 @@ class InpaintMixin:
         bg_arr = np.array(bg_color, dtype=np.float32).reshape(1, 1, 3)
         patch_np = patch_np_u8.astype(np.float32)
         img_np[fy1:fy2, fx1:fx2] = np.clip(patch_np * (1.0 - alpha) + bg_arr * alpha, 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def _build_ext_outline_barrier(
+        img_np: np.ndarray, rx1: int, ry1: int, rx2: int, ry2: int, pad_m: int = 14
+    ) -> np.ndarray:
+        """Return uint8 mask inside (rx1:rx2, ry1:ry2) of dark outlines connected outside that box."""
+        import cv2
+
+        img_h, img_w = img_np.shape[:2]
+        rh, rw = ry2 - ry1, rx2 - rx1
+        if rh <= 0 or rw <= 0:
+            return np.zeros((max(0, rh), max(0, rw)), dtype=np.uint8)
+        px1, py1 = max(0, rx1 - pad_m), max(0, ry1 - pad_m)
+        px2, py2 = min(img_w, rx2 + pad_m), min(img_h, ry2 + pad_m)
+        p_gray = cv2.cvtColor(img_np[py1:py2, px1:px2], cv2.COLOR_RGB2GRAY)
+        p_dark = (p_gray < 110).astype(np.uint8)
+        n_pd, lbl_pd = cv2.connectedComponents(p_dark, connectivity=8)
+        if n_pd <= 1:
+            return np.zeros((rh, rw), dtype=np.uint8)
+        outside_box = np.ones_like(p_dark, dtype=bool)
+        outside_box[ry1 - py1 : ry2 - py1, rx1 - px1 : rx2 - px1] = False
+        if not np.any(outside_box):
+            return np.zeros((rh, rw), dtype=np.uint8)
+        ext_ids = [int(l) for l in np.unique(lbl_pd[outside_box]) if l > 0]
+        if not ext_ids:
+            return np.zeros((rh, rw), dtype=np.uint8)
+        ext_full = np.isin(lbl_pd, ext_ids).astype(np.uint8) * 255
+        ext_sub = ext_full[ry1 - py1 : ry2 - py1, rx1 - px1 : rx2 - px1]
+        return cv2.dilate(ext_sub, np.ones((3, 3), np.uint8))
+
+    @staticmethod
+    def _extract_solid_interior_in_eroded(
+        patch_np: np.ndarray,
+        eroded: np.ndarray,
+        text_mask: np.ndarray,
+        bg_color: tuple,
+        bg_thresh: int,
+        ink_halo: np.ndarray,
+        tx1: int,
+        ty1: int,
+        tx2: int,
+        ty2: int,
+        min_cov: float = 0.80,
+    ) -> Optional[np.ndarray]:
+        """Return filled solid interior mask inside *eroded* if *bg_color* forms a clean enclosed bubble."""
+        import cv2
+
+        c_dist = np.max(
+            np.abs(patch_np.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
+            axis=2,
+        )
+        bg_like = ((eroded > 0) & (c_dist <= bg_thresh)).astype(np.uint8)
+        n_t, lbl_t = cv2.connectedComponents(bg_like, connectivity=8)
+        if n_t <= 1:
+            return None
+        ins_x = max(0, min(6, (tx2 - tx1) // 8))
+        ins_y = max(0, min(6, (ty2 - ty1) // 8))
+        s_roi = lbl_t[
+            ty1 + ins_y : max(ty1 + ins_y + 1, ty2 - ins_y),
+            tx1 + ins_x : max(tx1 + ins_x + 1, tx2 - ins_x),
+        ]
+        u_t = [int(l) for l in np.unique(s_roi) if l > 0]
+        if not u_t:
+            return None
+        int_t = np.isin(lbl_t, u_t).astype(np.uint8) * 255
+        cnts_t, _ = cv2.findContours(int_t, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts_t:
+            return None
+        solid_t = np.zeros_like(int_t)
+        cv2.drawContours(solid_t, cnts_t, -1, 255, cv2.FILLED)
+        solid_t = cv2.bitwise_and(solid_t, eroded)
+        t_area = max(1, int(np.sum(text_mask > 0)))
+        t_cov = int(np.sum((solid_t > 0) & (text_mask > 0))) / float(t_area)
+        inner_nonink = (solid_t > 0) & (~ink_halo)
+        if t_cov < min_cov or int(np.sum(inner_nonink)) < 20:
+            return None
+        inner_dist = np.max(
+            np.abs(patch_np[inner_nonink].astype(np.int16) - np.array(bg_color, dtype=np.int16)),
+            axis=1,
+        )
+        if float(np.mean(inner_dist > 22)) > 0.05:
+            return None
+        return solid_t
+
+    @staticmethod
+    def _is_region_in_existing_bubble(
+        img_np: np.ndarray,
+        region: BubbleRegion,
+        other_regions: Optional[List[BubbleRegion]] = None,
+    ) -> bool:
+        """Return True when a maskless region already sits inside an existing bubble or box border."""
+        import cv2
+        from core.pipeline.renderer import RendererMixin
+
+        gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+        x1, y1, x2, y2 = region.bbox
+        if RendererMixin._has_enclosing_box_border(gray, x1, y1, x2, y2):
+            return True
+        return RendererMixin._is_inside_existing_speech_bubble(gray, region, other_regions=other_regions)
+
+    @staticmethod
+    def _extract_existing_bubble_safe_mask(patch_np: np.ndarray) -> tuple:
+        """
+        Build a border-safe interior mask for a maskless region known to lie inside an existing
+        light/white speech bubble (even if the text box extends past the bubble curve onto a
+        gray panel). Never erases dark outlines connected to the patch rim.
+        """
+        import cv2
+
+        ph, pw = patch_np.shape[:2]
+        if ph < 8 or pw < 8:
+            return (255, 255, 255), None
+
+        gray = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY)
+        rim = np.zeros((ph, pw), dtype=bool)
+        rim[0, :] = rim[-1, :] = rim[:, 0] = rim[:, -1] = True
+
+        # Protect dark bubble outlines and panel borders connected to the outer rim of the patch
+        dark = (gray < 110).astype(np.uint8)
+        n_d, lbl_d = cv2.connectedComponents(dark, connectivity=8)
+        ext_ids = [int(l) for l in np.unique(lbl_d[rim]) if l > 0] if n_d > 1 else []
+        ext_dark = np.isin(lbl_d, ext_ids) if ext_ids else np.zeros((ph, pw), dtype=bool)
+        ext_protect = cv2.dilate(ext_dark.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+        # Isolated ink strokes strictly inside the patch (text glyphs, not outer bubble borders)
+        iso_ink = (dark > 0) & (~ext_dark)
+
+        # Partition non-border space so outer gray panels stay separated from the bubble interior
+        open_space = ((~ext_protect) & (gray >= 150)).astype(np.uint8)
+        n_o, lbl_o, stats_o, _ = cv2.connectedComponentsWithStats(open_space, connectivity=8)
+        selected = np.zeros((ph, pw), dtype=bool)
+        best_bg = (255, 255, 255)
+        if n_o > 1:
+            iso_dil = cv2.dilate(iso_ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            best_lbl = 0
+            best_score = (-1, -1.0, -1)
+            for li in range(1, n_o):
+                area = int(stats_o[li, cv2.CC_STAT_AREA])
+                if area < 12:
+                    continue
+                comp = lbl_o == li
+                med_luma = float(np.median(gray[comp]))
+                if med_luma < 185.0:
+                    continue
+                ink_hits = int(np.sum(comp & iso_dil)) if np.any(iso_ink) else 0
+                score = (ink_hits, med_luma, area)
+                if score > best_score:
+                    best_score = score
+                    best_lbl = li
+            if best_lbl > 0:
+                comp = lbl_o == best_lbl
+                comp_px = patch_np[comp]
+                best_bg = tuple(int(c) for c in np.median(comp_px, axis=0))
+                # If a border gap let the component spill into a differently-tinted panel,
+                # restrict strictly to pixels matching the bubble's own interior tone.
+                c_dist = np.max(
+                    np.abs(patch_np.astype(np.int16) - np.array(best_bg, dtype=np.int16)),
+                    axis=2,
+                )
+                tol = 32 if float(np.mean(best_bg)) >= 225.0 else 42
+                tight_open = (comp & (c_dist <= tol)).astype(np.uint8)
+                n_t, lbl_t, stats_t, _ = cv2.connectedComponentsWithStats(tight_open, connectivity=8)
+                if n_t > 2:
+                    # Keep sub-component(s) that host the isolated text glyphs (or largest bright core)
+                    kept_t = []
+                    if np.any(iso_ink):
+                        for ti in range(1, n_t):
+                            if int(stats_t[ti, cv2.CC_STAT_AREA]) >= 12 and np.any((lbl_t == ti) & iso_dil):
+                                kept_t.append(ti)
+                    if not kept_t:
+                        largest_ti = max(range(1, n_t), key=lambda ti: int(stats_t[ti, cv2.CC_STAT_AREA]))
+                        kept_t = [largest_ti]
+                    selected = np.isin(lbl_t, kept_t)
+                else:
+                    selected = comp
+
+        mask = np.zeros((ph, pw), dtype=np.uint8)
+        if np.any(selected):
+            # Fill all internal text strokes, glyph holes, and anti-aliased fringes enclosed inside
+            # the bubble interior while strictly protecting the outer rim-connected outline.
+            cnts, _ = cv2.findContours(selected.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if cnts:
+                cv2.drawContours(mask, cnts, -1, 255, cv2.FILLED)
+            else:
+                mask[selected] = 255
+            mask[ext_protect] = 0
+        elif np.any(iso_ink):
+            # Fallback: erase only isolated interior text strokes, leaving outlines & panel untouched
+            bright_px = patch_np[(gray >= 185) & (~ext_protect)]
+            if len(bright_px) >= 10:
+                best_bg = tuple(int(c) for c in np.median(bright_px, axis=0))
+            glyph_only = (cv2.dilate(iso_ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & (~ext_protect)
+            mask[glyph_only] = 255
+        else:
+            return best_bg, None
+
+        if not np.any(mask):
+            return best_bg, None
+        return best_bg, mask
 
     def _extract_constrained_bubble_fill(
         self, patch_np: np.ndarray, full_img_np: np.ndarray, region: BubbleRegion
