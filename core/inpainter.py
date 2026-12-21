@@ -286,6 +286,34 @@ class Inpainter(DetectorMixin, OCRMixin, InpaintMixin, RendererMixin):
         if pre_nui != len(regions):
             print(f"[PIPELINE] After Nuisance Filter: {len(regions)} regions (dropped {pre_nui - len(regions)})")
 
+        # ── 5b. Hallucination / Low-Confidence OCR Filtering ────────────────
+        hf_cfg = self.cfg.get("hallucination_filter") or {}
+        if hf_cfg.get("enabled", False) and regions:
+            pre_hf = len(regions)
+            bubble_thr = float(hf_cfg.get("bubble_confidence_threshold", 0.10))
+            float_thr = float(hf_cfg.get("floating_confidence_threshold", 0.85))
+            max_dots = int(hf_cfg.get("max_dots_length", 8))
+            kept_hf = []
+            for r in regions:
+                txt = (r.source_text or "").strip()
+                conf = float(getattr(r, "confidence", 1.0) or 0.0)
+                is_float = getattr(r, "bubble_id", -1) == -1
+                if txt:
+                    if len(txt) > max_dots and all(c in ".。・…·" for c in txt):
+                        logger.info("[Hallucination Filter] Dropped dot run (len=%d): %r", len(txt), txt[:20])
+                        continue
+                    req_thr = float_thr if is_float else bubble_thr
+                    if conf < req_thr:
+                        logger.info(
+                            "[Hallucination Filter] Dropped low-conf %s region (conf=%.2f < %.2f): %r",
+                            "floating" if is_float else "bubble", conf, req_thr, txt[:30],
+                        )
+                        continue
+                kept_hf.append(r)
+            regions = kept_hf
+            if pre_hf != len(regions):
+                print(f"[PIPELINE] After Hallucination Filter: {len(regions)} regions (dropped {pre_hf - len(regions)})")
+
         logger.info(f"[DEBUG INPAINTER] Final image.size = {image.size}, Number of regions = {len(regions)}")
         import re
         from core.ocr_postprocessor import normalize_latin_ocr_text

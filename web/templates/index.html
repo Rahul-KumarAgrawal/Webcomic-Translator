@@ -371,7 +371,31 @@
               </div>
             </div>
             {% if job.series %}<div class="text-sm text-muted mt-8">Series: {{ job.series }}</div>{% endif %}
-            {% if job.error %}<div class="text-danger text-sm mt-8">Error: {{ job.error }}</div>{% endif %}
+            {% if job.error %}
+            <div class="text-danger text-sm mt-8">Error: {{ job.error }}</div>
+            {% set _err_low = (job.error or '')|lower %}
+            {% if job.status == 'error' and (job.detected_source_lang or 'select manually' in _err_low or 'select the language manually' in _err_low) %}
+            <div class="flex-gap-8 mt-8" style="flex-wrap:wrap; align-items:center;">
+              {% if job.detected_source_lang %}
+              <button type="button" class="btn btn-success btn-sm"
+                      onclick="retryJobWithLang('{{ job.id }}', '{{ job.detected_source_lang }}')">
+                ✅ Proceed with {{ job.detected_source_lang_name or job.detected_source_lang }}
+              </button>
+              {% endif %}
+              <select id="retry-lang-{{ job.id }}" style="width:auto; padding:5px 10px; font-size:0.78rem;">
+                {% for code, name in SUPPORTED_LANGUAGES.items() %}
+                {% if code %}
+                <option value="{{ code }}" {% if job.detected_source_lang == code %}selected{% endif %}>{{ name }}</option>
+                {% endif %}
+                {% endfor %}
+              </select>
+              <button type="button" class="btn btn-outline btn-sm"
+                      onclick="retryJobWithLang('{{ job.id }}', document.getElementById('retry-lang-{{ job.id }}').value)">
+                Run
+              </button>
+            </div>
+            {% endif %}
+            {% endif %}
             {% if job.status == 'processing' %}
             <div class="progress-bar-wrap mt-8">
               <div class="progress-bar-fill active" style="width:{{ (job.progress / job.total * 100) if job.total else 0 }}%">
@@ -526,6 +550,7 @@
     </div>
   </div>
 
+  <script>window.SUPPORTED_LANGUAGES = {{ SUPPORTED_LANGUAGES | tojson }};</script>
   <script src="/static/main.js"></script>
 </body>
 

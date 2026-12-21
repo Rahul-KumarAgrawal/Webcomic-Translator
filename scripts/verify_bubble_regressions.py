@@ -1,0 +1,531 @@
+"""
+Shared regression suite covering speech-bubble inpainting, text layout clamping,
+floating box_border behavior, dark narration-box halo restoration, and hallucination filtering.
+
+Run:
+    .\\runtime\\python\\python.exe scripts\\verify_bubble_regressions.py
+"""
+
+import os
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from core.inpainter import BubbleRegion, Inpainter  # noqa: E402
+
+
+def _make_base(w=400, h=400, bg=(205, 205, 205)):
+    return np.full((h, w, 3), bg, dtype=np.uint8)
+
+
+def _new_inpainter(**overrides):
+    cfg = {
+        "inpaint_engine": "solid",
+        "floating_text_style": "box_border",
+        "text_mask_engine": "default",
+        "solid_bg_threshold": 20,
+        "content_mode": "manga",
+        "default_font": {"family": str(ROOT / "fonts" / "anime_ace.ttf"), "size": "auto", "color": "auto"},
+        "hallucination_filter": {
+            "enabled": True,
+            "bubble_confidence_threshold": 0.10,
+            "floating_confidence_threshold": 0.85,
+            "max_dots_length": 8,
+            "short_text_threshold": 3,
+        },
+    }
+    cfg.update(overrides)
+    return Inpainter(cfg)
+
+
+def test_maskless_white_oval():
+    inp = _new_inpainter()
+    img = _make_base()
+    cv2.ellipse(img, (200, 200), (75, 110), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(img, (200, 200), (75, 110), 0, 0, 360, (15, 15, 15), 3)
+    border = img[:, :, 0] < 60
+    gray = img[:, :, 0] == 205
+    cv2.putText(img, "TEST", (155, 190), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 3)
+    ink = (img[:, :, 0] < 60) & (~border)
+    r = BubbleRegion(135, 95, 130, 210, "src", translated_text="HELLO", bubble_id=-1, mask_pts=None)
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    assert np.mean(out[border, 0] < 80) > 0.99
+    assert np.sum(out[gray, 0] != 205) == 0
+    assert np.mean(out[ink, 0] > 220) > 0.99
+    assert not hasattr(r, "_box_border_cleaned")
+    print("[PASS] 1. maskless white oval")
+
+
+def test_maskless_starburst():
+    inp = _new_inpainter()
+    img = _make_base()
+    angles = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    radii = np.array([105 if i % 2 == 0 else 72 for i in range(24)])
+    poly = np.stack([200 + radii * np.cos(angles), 200 + radii * np.sin(angles) * 1.15], axis=1).astype(np.int32)
+    cv2.fillPoly(img, [poly], (255, 255, 255))
+    cv2.polylines(img, [poly], True, (15, 15, 15), 3)
+    border = img[:, :, 0] < 60
+    gray = img[:, :, 0] == 205
+    cv2.putText(img, "BOOM", (150, 208), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 3)
+    ink = (img[:, :, 0] < 60) & (~border)
+    r = BubbleRegion(125, 105, 150, 190, "src", translated_text="BOOM!", bubble_id=-1, mask_pts=None)
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    assert np.mean(out[border, 0] < 80) > 0.99
+    assert np.sum(out[gray, 0] != 205) == 0
+    assert np.mean(out[ink, 0] > 220) > 0.99
+    print("[PASS] 2. maskless starburst")
+
+
+def test_maskless_narration_box():
+    inp = _new_inpainter()
+    img = _make_base()
+    cv2.rectangle(img, (110, 110), (290, 290), (255, 255, 255), -1)
+    cv2.rectangle(img, (110, 110), (290, 290), (15, 15, 15), 3)
+    border = img[:, :, 0] < 60
+    gray = img[:, :, 0] == 205
+    cv2.putText(img, "NOTE", (155, 208), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 3)
+    ink = (img[:, :, 0] < 60) & (~border)
+    r = BubbleRegion(114, 114, 172, 172, "src", translated_text="NARRATION", bubble_id=-1, mask_pts=None)
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    assert np.mean(out[border, 0] < 80) > 0.99
+    assert np.sum(out[gray, 0] != 205) == 0
+    assert np.mean(out[ink, 0] > 220) > 0.99
+    assert not hasattr(r, "_box_border_cleaned")
+    print("[PASS] 3. maskless narration box")
+
+
+def test_overshoot_rect_mask_on_white_oval():
+    inp = _new_inpainter()
+    img = _make_base(bg=(208, 208, 208))
+    cv2.ellipse(img, (200, 200), (65, 95), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(img, (200, 200), (65, 95), 0, 0, 360, (15, 15, 15), 3)
+    border = img[:, :, 0] < 60
+    gray = img[:, :, 0] == 208
+    cv2.putText(img, "TEXT", (160, 208), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 3)
+    ink = (img[:, :, 0] < 60) & (~border)
+    r = BubbleRegion(
+        140, 110, 125, 185, "src", bubble_id=0,
+        mask_pts=[[130, 100], [275, 100], [275, 305], [130, 305]],
+        is_bubble_text=True,
+    )
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    assert np.mean(out[border, 0] < 80) > 0.99
+    assert np.sum(out[gray, 0] != 208) == 0
+    assert np.mean(out[ink, 0] > 220) > 0.99
+    print("[PASS] 4. oversized rect mask on white oval")
+
+
+def test_light_gray_235_corner_no_leak():
+    inp = _new_inpainter()
+    img = _make_base(bg=(235, 235, 235))
+    cv2.ellipse(img, (150, 150), (60, 85), 0, 0, 360, (254, 254, 254), -1)
+    cv2.ellipse(img, (150, 150), (60, 85), 0, 0, 360, (15, 15, 15), 3)
+    border = img[:, :, 0] < 60
+    gray = img[:, :, 0] == 235
+    cv2.putText(img, "HI", (130, 158), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 3)
+    ink = (img[:, :, 0] < 60) & (~border)
+    angles = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    e_pts = np.stack([150 + 58 * np.cos(angles), 150 + 83 * np.sin(angles)], axis=1).astype(np.int32).tolist()
+    r = BubbleRegion(100, 75, 120, 165, "src", bubble_id=0, mask_pts=e_pts, is_bubble_text=True)
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    assert np.mean(out[border, 0] < 80) > 0.99
+    assert int(np.sum(np.max(np.abs(out.astype(int) - img.astype(int)), axis=2)[gray] > 0)) == 0
+    assert np.mean(out[ink, 0] > 220) > 0.99
+    print("[PASS] 5. light-gray [235] corner no leak")
+
+
+def test_dark_box_lumpy_white_halo_restored_black():
+    inp = _new_inpainter()
+    img = np.zeros((320, 260, 3), dtype=np.uint8)
+    # Draw lumpy vertical white halo around black text inside pure black narration box
+    for y in range(85, 245, 24):
+        cv2.circle(img, (125 + (8 if (y // 24) % 2 else -6), y), 22, (255, 255, 255), -1)
+    cv2.putText(img, "JP", (108, 125), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 3)
+    cv2.putText(img, "TXT", (102, 175), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 3)
+    cv2.putText(img, "END", (102, 225), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 3)
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    big = max(cv2.findContours((gray >= 200).astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0], key=cv2.contourArea)
+    r = BubbleRegion(95, 65, 65, 200, "src", translated_text="BLACK BOX", bubble_id=0, mask_pts=big.reshape(-1, 2).tolist(), is_bubble_text=True)
+    inpainted = inp.inpaint(Image.fromarray(img), [r])
+    bg = inp._detect_bubble_bg_color(inpainted, r)
+    assert max(bg) < 20, f"Expected black background, got {bg}"
+    print("[PASS] 6. dark box lumpy white halo -> black bg")
+
+
+def test_white_oval_on_black_stays_white():
+    inp = _new_inpainter()
+    img = np.zeros((300, 300, 3), dtype=np.uint8)
+    cv2.ellipse(img, (150, 150), (60, 95), 0, 0, 360, (255, 255, 255), -1)
+    cv2.putText(img, "HI", (130, 160), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 3)
+    angles = np.linspace(0, 2 * np.pi, 32, endpoint=False)
+    ov_pts = np.stack([150 + 60 * np.cos(angles), 150 + 95 * np.sin(angles)], axis=1).astype(np.int32).tolist()
+    r = BubbleRegion(110, 110, 80, 80, "src", translated_text="HELLO", bubble_id=0, mask_pts=ov_pts, is_bubble_text=True)
+    inpainted = inp.inpaint(Image.fromarray(img), [r])
+    bg = inp._detect_bubble_bg_color(inpainted, r)
+    assert min(bg) > 235, f"Expected white background, got {bg}"
+    print("[PASS] 7. white oval on black stays white")
+
+
+def test_clipped_bubble_panel_border_clamp():
+    inp = _new_inpainter()
+    img = np.full((300, 300, 3), (255, 255, 255), dtype=np.uint8)
+    # Gray panel below y=60 with black horizontal panel border at y=58..61
+    img[62:, :] = (160, 160, 160)
+    img[58:62, 20:280] = (15, 15, 15)
+    cv2.ellipse(img, (150, 62), (70, 120), 0, 0, 180, (255, 255, 255), -1)
+    cv2.ellipse(img, (150, 62), (70, 120), 0, 0, 180, (15, 15, 15), 3)
+    # Coarse mask overshooting UP past panel border into white gutter y=0
+    bad_mask = [[85, 0], [215, 0], [215, 180], [85, 180]]
+    r = BubbleRegion(105, 68, 90, 95, "src", translated_text="BESIDES, YOU'RE ON THE PILL ANYWAY", bubble_id=0, mask_pts=bad_mask, is_bubble_text=True)
+    pil = Image.fromarray(img)
+    final = inp.render_text(pil, [r])
+    gutter_diff = int((np.max(np.abs(np.array(final)[:57].astype(int) - img[:57].astype(int)), axis=2) > 10).sum())
+    assert gutter_diff == 0, f"Text leaked above panel border: {gutter_diff} px"
+    print("[PASS] 8. clipped bubble panel border clamp")
+
+
+def test_floating_text_inside_panel_gets_box_border():
+    inp = _new_inpainter()
+    img = np.full((300, 400, 3), (235, 205, 180), dtype=np.uint8)
+    # Wide panel frame enclosing colored artwork
+    cv2.rectangle(img, (20, 20), (380, 280), (15, 15, 15), 4)
+    cv2.putText(img, "SFX", (60, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 3)
+    r = BubbleRegion(50, 70, 80, 55, "src", translated_text="GOOD IDEA", bubble_id=-1, mask_pts=None)
+    inpainted = inp.inpaint(Image.fromarray(img), [r])
+    assert hasattr(r, "_box_border_cleaned"), "Floating text over artwork in panel MUST keep box_border!"
+    gray = np.mean(np.asarray(inpainted).astype(np.float32), axis=2)
+    assert not inp._has_enclosing_box_border(gray, r.x, r.y, r.x + r.w, r.y + r.h)
+    assert not inp._is_inside_existing_speech_bubble(gray, r)
+    print("[PASS] 9. floating text over artwork in panel keeps box_border")
+
+
+def test_floating_white_halo_over_dark_art_gets_box_border():
+    inp = _new_inpainter()
+    img = np.full((300, 300, 3), (28, 28, 38), dtype=np.uint8)
+    for y in range(90, 210, 22):
+        cv2.circle(img, (150, y), 20, (255, 255, 255), -1)
+    cv2.putText(img, "JP", (134, 155), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 3)
+    r = BubbleRegion(128, 70, 44, 160, "src", translated_text="GOOD POINTS", bubble_id=-1, mask_pts=None)
+    inp.inpaint(Image.fromarray(img), [r])
+    assert hasattr(r, "_box_border_cleaned"), "White-halo floating text over dark panel MUST keep box_border!"
+    print("[PASS] 10. floating white-halo text over dark art keeps box_border")
+
+
+def test_hallucination_filter():
+    inp = _new_inpainter(sfx_strictness=0.0)
+    arr = np.full((1000, 1000, 3), 255, dtype=np.uint8)
+    specs = [
+        (20, "の膜を破るのV", 0.0, -1),
+        (160, "real floating", 0.92, -1),
+        (300, ".........", 0.99, 0),
+        (440, "good bubble", 0.50, 0),
+        (580, "bad bubble", 0.0, 0),
+    ]
+    regs = []
+    for x, txt, conf, bid in specs:
+        cv2.putText(arr, "TXT", (x + 10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 3)
+        regs.append(BubbleRegion(x, 10, 100, 100, source_text=txt, confidence=conf, bubble_id=bid))
+    out = inp.filter_and_normalize_regions(Image.fromarray(arr), regs)
+    kept = [r.source_text for r in out]
+    assert kept == ["real floating", "good bubble"], f"Unexpected kept: {kept}"
+    print("[PASS] 11. hallucination filter drops 0.0% garbage & long dot runs")
+
+
+def test_dark_box_maskless_halo_restored_black():
+    inp = _new_inpainter()
+    img = np.zeros((320, 260, 3), dtype=np.uint8)
+    for y in range(85, 245, 24):
+        cv2.circle(img, (125 + (6 if (y // 24) % 2 else -6), y), 18, (255, 255, 255), -1)
+    cv2.putText(img, "JP", (108, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 3)
+    cv2.putText(img, "TXT", (104, 175), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 3)
+    cv2.putText(img, "END", (104, 225), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 3)
+    r = BubbleRegion(95, 62, 65, 200, "src", translated_text="WHITE TEXT", bubble_id=1001, mask_pts=None, is_bubble_text=True)
+    inpainted = inp.inpaint(Image.fromarray(img), [r])
+    bg = inp._detect_bubble_bg_color(inpainted, r)
+    assert max(bg) < 20, f"Expected black background for maskless bid=1001 halo, got {bg}"
+    print("[PASS] 12. dark box maskless bid=1001 white halo -> black bg")
+
+
+def test_dark_box_dense_multicol_halo_restored_black():
+    inp = _new_inpainter()
+    img = np.zeros((320, 300, 3), dtype=np.uint8)
+    # Dense 4-column block whose white halos fuse into high solidity (>=0.92, circ>=0.60)
+    for x in range(100, 201, 25):
+        for y in range(85, 225, 22):
+            cv2.circle(img, (x, y), 16, (255, 255, 255), -1)
+            cv2.putText(img, "I", (x - 4, y + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 2)
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    big = max(cv2.findContours((gray >= 200).astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0], key=cv2.contourArea)
+    r = BubbleRegion(80, 65, 140, 180, "src", translated_text="DENSE BLACK BOX", bubble_id=0, mask_pts=big.reshape(-1, 2).tolist(), is_bubble_text=True)
+    inpainted = inp.inpaint(Image.fromarray(img), [r])
+    bg = inp._detect_bubble_bg_color(inpainted, r)
+    assert max(bg) < 20, f"Expected black background for dense multi-col halo, got {bg}"
+    print("[PASS] 13. dark box dense multi-col white halo -> black bg")
+
+
+def test_dense_low_kanji_dialogue_kept_in_sfx_filter():
+    inp = _new_inpainter(sfx_strictness=0.75)
+    img = np.full((240, 225, 3), 235, dtype=np.uint8)
+    # Vertical dialogue with 1 kanji + dense hiragana occupying ~10% of a compact panel (~428 px/char)
+    r = BubbleRegion(95, 46, 51, 109, source_text="そこまで言うよ言わなくても", confidence=0.92, bubble_id=-1)
+    kept = inp._apply_sfx_strictness_filter(Image.fromarray(img), [r])
+    assert len(kept) == 1, f"Expected dense JP dialogue to survive SFX filter, got {kept}"
+    print("[PASS] 14. dense low-kanji dialogue on compact panel kept")
+
+
+def test_incomplete_giant_cover_text_dropped():
+    inp = _new_inpainter(sfx_strictness=0.75)
+    img = np.full((600, 600, 3), 255, dtype=np.uint8)
+    # Draw giant high-contrast bars sliced right across the bbox edges
+    for y in range(60, 340, 28):
+        cv2.line(img, (20, y), (560, y), (15, 15, 15), 8)
+    r_cut = BubbleRegion(50, 50, 420, 260, source_text="のはってた...集編+ ... を", confidence=0.92, bubble_id=-1)
+    # Also test 2-page spread (1280x960) where a giant cover title is ~11% of the spread
+    spread = np.full((960, 1280, 3), 245, dtype=np.uint8)
+    for y in range(40, 340, 24):
+        cv2.line(spread, (660, y), (1250, y), (20, 20, 20), 8)
+    r_spread_cut = BubbleRegion(668, 46, 565, 230, source_text="きみの膜を破るのはボクはと思ってた...", confidence=0.92, bubble_id=1)
+    # Contrast: a clean narration box with dense text (0.4% page/char, clean margins) must be kept
+    img2 = np.full((600, 600, 3), 255, dtype=np.uint8)
+    cv2.rectangle(img2, (50, 50), (350, 260), (0, 0, 0), -1)
+    r_ok = BubbleRegion(65, 65, 270, 180, source_text="学生時代に私を犯していた三人のうちの一人が夫の上司になってしまいました", confidence=0.92, bubble_id=0)
+    assert len(inp._apply_sfx_strictness_filter(Image.fromarray(img), [r_cut])) == 0
+    assert len(inp._apply_sfx_strictness_filter(Image.fromarray(spread), [r_spread_cut])) == 0
+    assert len(inp._apply_sfx_strictness_filter(Image.fromarray(img2), [r_ok])) == 1
+    print("[PASS] 15. incomplete giant cover text dropped (single + 2-page spread), large narration box kept")
+
+
+def test_cjk_repeated_babble_in_bubble_kept():
+    from core.ocr_postprocessor import is_garbage_ocr_text
+
+    assert not is_garbage_ocr_text("滴滴，滴滴......", conf=0.92, in_bubble=True)
+    assert not is_garbage_ocr_text("哈哈哈！", conf=0.90, in_bubble=True)
+    assert is_garbage_ocr_text("。。。", conf=0.95, in_bubble=True)
+    assert is_garbage_ocr_text("...", conf=0.95, in_bubble=False)
+    print("[PASS] 16. CJK repeated vocalization/babble kept, pure punct noise still dropped")
+
+
+def test_colored_glow_floating_text_cleaned_not_treated_as_bubble():
+    inp = _new_inpainter()
+    # Warm vivid yellow glow behind dark text surrounded by dark artwork/panel frame
+    img = np.full((300, 340, 3), (40, 40, 50), dtype=np.uint8)
+    # Bright yellow tinted highlight behind text (high saturation, luma > 220)
+    img[75:215, 65:265] = (252, 245, 175)
+    cv2.putText(img, "DUTY!", (85, 155), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (10, 10, 10), 4)
+    r = BubbleRegion(75, 85, 180, 120, "src", translated_text="BOUNDEN DUTY!", bubble_id=-1, mask_pts=None)
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    assert hasattr(r, "_box_border_cleaned"), "Colored-glow floating text should be cleaned and get box_border!"
+    # Original dark text pixels inside r.bbox must be completely removed
+    patch_gray = cv2.cvtColor(out[85:205, 75:255], cv2.COLOR_RGB2GRAY)
+    assert int(np.sum(patch_gray < 100)) == 0, "Original dark text was not removed!"
+    print("[PASS] 17. colored-glow floating text cleaned & keeps box_border")
+
+
+def test_prose_resegment_keeps_short_trailing_line():
+    inp = _new_inpainter()
+    img = np.full((320, 600, 3), 255, dtype=np.uint8)
+    # Draw 4 horizontal lines of spaced glyph strokes + short 2-char trailing line ("城。")
+    for y in (40, 82, 124, 166):
+        for gx in range(180, 535, 18):
+            cv2.rectangle(img, (gx, y + 4), (gx + 10, y + 28), (20, 20, 20), -1)
+    for gx in (180, 204, 226):
+        cv2.rectangle(img, (gx, 212), (gx + 10, 238), (20, 20, 20), -1)
+    r_clip = BubbleRegion(175, 35, 370, 170, "src", bubble_id=-1, mask_pts=None)
+    import core.paddleocr_wrapper as powrap
+
+    orig_fn = powrap.detect_text_lines_dbnet
+    try:
+        powrap.detect_text_lines_dbnet = lambda _im, cfg=None: [
+            (180, 40, 540, 72),
+            (180, 82, 540, 114),
+            (180, 124, 540, 156),
+            (180, 166, 540, 198),
+            (180, 208, 240, 242),
+        ]
+        out_regs = inp._resegment_horizontal_prose(Image.fromarray(img), [r_clip])
+    finally:
+        powrap.detect_text_lines_dbnet = orig_fn
+    assert len(out_regs) == 1, f"Expected 1 merged prose block, got {len(out_regs)}"
+    assert out_regs[0].y + out_regs[0].h >= 242, f"Trailing line clipped: y2={out_regs[0].y + out_regs[0].h}"
+    print("[PASS] 18. horizontal prose resegment includes short trailing line")
+
+
+def test_diagonal_double_bubble_no_creep_and_full_width():
+    inp = _new_inpainter(content_mode="manhwa")
+
+    # Case A: top-right + bottom-left diagonal figure-8 (bottom-left must NOT creep into top-right lobe)
+    img_a = np.full((600, 600, 3), 205, dtype=np.uint8)
+    cv2.ellipse(img_a, (390, 180), (140, 125), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(img_a, (215, 385), (140, 110), 0, 0, 360, (255, 255, 255), -1)
+    gray_a = np.mean(img_a.astype(np.float32), axis=2)
+    cnts_a, _ = cv2.findContours((gray_a >= 245).astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    poly_a = max(cnts_a, key=cv2.contourArea).reshape(-1, 2).tolist()
+    r_tr = BubbleRegion(285, 95, 210, 170, "src", translated_text="TOP RIGHT BUBBLE TEXT", bubble_id=0, mask_pts=poly_a, is_bubble_text=True)
+    r_bl = BubbleRegion(115, 345, 200, 80, "src", translated_text="LET'S TAKE A LOOK FIRST.", bubble_id=0, mask_pts=poly_a, is_bubble_text=True)
+    rs_bl = inp._build_bubble_row_spans(r_bl, use_full_bubble=True, other_regions=[r_tr], img_w=600, img_gray=gray_a, content_mode="manhwa")
+    assert rs_bl is not None
+    bl_top_abs = rs_bl["base_y"] + rs_bl["top"]
+    assert bl_top_abs >= 260, f"Bottom-left bubble crept into top-right lobe: top_y={bl_top_abs}"
+
+    # Case B: small top-left + large bottom-right diagonal figure-8 (top-left must use its full width)
+    img_b = np.full((650, 650, 3), 205, dtype=np.uint8)
+    cv2.ellipse(img_b, (210, 165), (135, 95), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(img_b, (395, 395), (185, 160), 0, 0, 360, (255, 255, 255), -1)
+    gray_b = np.mean(img_b.astype(np.float32), axis=2)
+    cnts_b, _ = cv2.findContours((gray_b >= 245).astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    poly_b = max(cnts_b, key=cv2.contourArea).reshape(-1, 2).tolist()
+    r_tl = BubbleRegion(100, 110, 220, 110, "src", translated_text="BROTHER KAIHONG IS FAR TOO GENEROUS.", bubble_id=0, mask_pts=poly_b, is_bubble_text=True)
+    r_br = BubbleRegion(240, 275, 310, 230, "src", translated_text="LONG DIALOGUE IN BOTTOM RIGHT BUBBLE.", bubble_id=0, mask_pts=poly_b, is_bubble_text=True)
+    rs_tl = inp._build_bubble_row_spans(r_tl, use_full_bubble=True, other_regions=[r_br], img_w=650, img_gray=gray_b, content_mode="manhwa")
+    assert rs_tl is not None
+    tl_valid = [s for s in rs_tl["rows"] if s is not None]
+    tl_max_x = max(rs_tl["base_x"] + s[1] for s in tl_valid)
+    tl_min_x = min(rs_tl["base_x"] + s[0] for s in tl_valid)
+    assert tl_max_x - tl_min_x >= 210, f"Top-left bubble width was clipped: span=({tl_min_x}, {tl_max_x})"
+    print("[PASS] 19. diagonal figure-8 double bubbles stay inside own lobes & use full width")
+
+
+def test_horizontal_side_by_side_double_bubble_neck_cut():
+    inp = _new_inpainter(content_mode="manhwa")
+    img = np.full((320, 620, 3), 205, dtype=np.uint8)
+    cv2.ellipse(img, (170, 160), (130, 105), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(img, (400, 160), (130, 105), 0, 0, 360, (255, 255, 255), -1)
+    gray = np.mean(img.astype(np.float32), axis=2)
+    cnts, _ = cv2.findContours((gray >= 245).astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    poly = max(cnts, key=cv2.contourArea).reshape(-1, 2).tolist()
+    r_l = BubbleRegion(80, 90, 180, 140, "src", translated_text="LEFT BUBBLE", bubble_id=0, mask_pts=poly, is_bubble_text=True)
+    r_r = BubbleRegion(310, 90, 180, 140, "src", translated_text="RIGHT BUBBLE", bubble_id=0, mask_pts=poly, is_bubble_text=True)
+    rs_l = inp._build_bubble_row_spans(r_l, use_full_bubble=True, other_regions=[r_r], img_w=620, img_gray=gray, content_mode="manhwa")
+    rs_r = inp._build_bubble_row_spans(r_r, use_full_bubble=True, other_regions=[r_l], img_w=620, img_gray=gray, content_mode="manhwa")
+    assert rs_l is not None and rs_r is not None
+    l_max_x = max(rs_l["base_x"] + s[1] for s in rs_l["rows"] if s is not None)
+    r_min_x = min(rs_r["base_x"] + s[0] for s in rs_r["rows"] if s is not None)
+    assert l_max_x <= r_min_x, f"Horizontal double bubble lobes overlap: l_max={l_max_x}, r_min={r_min_x}"
+    print("[PASS] 20. horizontal side-by-side double bubble partitions cleanly at neck")
+
+
+def test_dark_bubble_full_span_and_white_on_black_not_clamped():
+    inp = _new_inpainter(content_mode="manhwa")
+    # 1. Black bubble on white page must not have its margins clamped by dark-line border check
+    img_blk = np.full((340, 380, 3), 255, dtype=np.uint8)
+    cv2.ellipse(img_blk, (190, 170), (140, 110), 0, 0, 360, (10, 10, 10), -1)
+    gray_blk = np.mean(img_blk.astype(np.float32), axis=2)
+    angles = np.linspace(0, 2 * np.pi, 32, endpoint=False)
+    pts_blk = np.stack([190 + 138 * np.cos(angles), 170 + 108 * np.sin(angles)], axis=1).astype(np.int32).tolist()
+    r_blk = BubbleRegion(85, 105, 210, 130, "src", translated_text="BLACK BUBBLE DIALOGUE", bubble_id=0, mask_pts=pts_blk, is_bubble_text=True)
+    rs_blk = inp._build_bubble_row_spans(r_blk, use_full_bubble=True, img_w=380, img_gray=gray_blk, content_mode="manhwa")
+    assert rs_blk is not None
+    blk_h = rs_blk["bottom"] - rs_blk["top"]
+    assert blk_h >= 170, f"Black bubble height was clamped down: {blk_h}"
+
+    # 2. White oval on solid black panel must not be clamped by the surrounding black panel background
+    img_wob = np.zeros((340, 340, 3), dtype=np.uint8)
+    cv2.ellipse(img_wob, (170, 170), (75, 115), 0, 0, 360, (255, 255, 255), -1)
+    gray_wob = np.mean(img_wob.astype(np.float32), axis=2)
+    pts_wob = np.stack([170 + 75 * np.cos(angles), 170 + 115 * np.sin(angles)], axis=1).astype(np.int32).tolist()
+    r_wob = BubbleRegion(115, 105, 110, 130, "src", translated_text="WHITE ON BLACK", bubble_id=0, mask_pts=pts_wob, is_bubble_text=True)
+    rs_wob = inp._build_bubble_row_spans(r_wob, use_full_bubble=True, img_w=340, img_gray=gray_wob, content_mode="manhwa")
+    assert rs_wob is not None
+    wob_h = rs_wob["bottom"] - rs_wob["top"]
+    assert wob_h >= 180, f"White oval on black was clamped by black bg: {wob_h}"
+    print("[PASS] 21. black bubble & white-oval-on-black keep full interior spans")
+
+
+def test_colored_gradient_bubble_preserves_gradient():
+    inp = _new_inpainter(content_mode="manhwa")
+    h, w = 260, 260
+    yy, xx = np.mgrid[0:h, 0:w]
+    dist = np.hypot(xx - 130, yy - 130) / 115.0
+    t = np.clip(dist, 0.0, 1.0)
+    # Warm radial gradient: white center (255,255,250) -> bright yellow outer (255,250,145)
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[:, :, 0] = 255
+    img[:, :, 1] = np.clip(255 - 5 * t, 0, 255).astype(np.uint8)
+    img[:, :, 2] = np.clip(250 - 105 * t, 0, 255).astype(np.uint8)
+    orig = img.copy()
+    cv2.putText(img, "TEXT", (85, 142), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (10, 10, 10), 4)
+    rect_pts = [[30, 30], [230, 30], [230, 230], [30, 230]]
+    r = BubbleRegion(30, 30, 200, 200, "src", translated_text="GRADIENT", bubble_id=0, mask_pts=rect_pts, is_bubble_text=True)
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    # Outer yellow gradient ring inside box must remain yellow (blue channel < 185), not flattened white
+    outer_b = float(np.median(out[40:60, 40:220, 2]))
+    assert outer_b < 185.0, f"Colored gradient was flattened to pale/white rectangle (B={outer_b})"
+    # Center text must be erased
+    assert int(out[105:155, 80:185].min()) > 160
+    print("[PASS] 22. colored radial gradient bubble preserves gradient without flat rectangle")
+
+
+def test_skip_inpaint_guards_in_build_mask_and_rerender_clean():
+    inp = _new_inpainter(floating_text_style="box_border")
+    img = np.full((240, 280, 3), (180, 180, 180), dtype=np.uint8)
+    cv2.putText(img, "ACT", (30, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 3)
+    cv2.putText(img, "IGN", (145, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 3)
+    r_act = BubbleRegion(25, 85, 105, 50, "src", translated_text="ACTIVE", bubble_id=-1, mask_pts=None)
+    r_ign = BubbleRegion(135, 85, 110, 50, "ign", translated_text="", bubble_id=-1, mask_pts=None, skip_inpaint=True)
+    # 1. _build_inpaint_mask must skip skip_inpaint regions
+    m = inp._build_inpaint_mask(Image.fromarray(img), [r_act, r_ign])
+    assert int(np.sum(m[85:135, 145:245] > 0)) == 0, "_build_inpaint_mask masked a skip_inpaint region!"
+    # 2. _clean_floating_regions_only must not overwrite adjacent skip_inpaint region
+    cached = Image.fromarray(img.copy())
+    orig = Image.fromarray(img.copy())
+    cleaned = np.array(inp._clean_floating_regions_only(cached, orig, [r_act], all_regions=[r_act, r_ign]))
+    assert int(cleaned[90:130, 150:240].min()) < 40, "_clean_floating_regions_only erased adjacent skip_inpaint pixels!"
+    print("[PASS] 23. skip_inpaint regions protected in _build_inpaint_mask & _clean_floating_regions_only")
+
+
+def test_starburst_tip_match_and_dark_uniform_mask_kept():
+    from core.pipeline.detectors import DetectorMixin
+
+    # 1. Starburst polygon whose tip narrows near corner still matches via _match_bubble_for_box
+    angles = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    radii = np.array([120 if i % 2 == 0 else 72 for i in range(24)])
+    star = np.stack([200 + radii * np.cos(angles), 200 + radii * np.sin(angles)], axis=1).astype(np.int32)
+    bid, mpts = DetectorMixin._match_bubble_for_box(126, 126, 274, 274, [star])
+    assert bid == 0 and mpts is not None, "Starburst bubble failed to match text box"
+
+    # 2. Clean uniform dark oval whose corner slightly dips is kept by _strip_partial_mask
+    inp = _new_inpainter()
+    img = np.full((300, 300, 3), 255, dtype=np.uint8)
+    cv2.ellipse(img, (150, 150), (80, 105), 0, 0, 360, (12, 12, 12), -1)
+    cv2.putText(img, "HI", (130, 158), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3)
+    ov = np.stack([150 + 78 * np.cos(np.linspace(0, 2 * np.pi, 32, endpoint=False)),
+                   150 + 103 * np.sin(np.linspace(0, 2 * np.pi, 32, endpoint=False))], axis=1).astype(np.int32).tolist()
+    r = BubbleRegion(82, 58, 136, 184, "src", bubble_id=0, mask_pts=ov, is_bubble_text=True)
+    inp._strip_partial_mask(img, r)
+    assert r.mask_pts is not None and r.bubble_id == 0, "Clean dark oval mask was wrongly stripped"
+    print("[PASS] 24. starburst bubble match & dark uniform oval mask preserved")
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("PYTHONUTF8", "1")
+    test_maskless_white_oval()
+    test_maskless_starburst()
+    test_maskless_narration_box()
+    test_overshoot_rect_mask_on_white_oval()
+    test_light_gray_235_corner_no_leak()
+    test_dark_box_lumpy_white_halo_restored_black()
+    test_white_oval_on_black_stays_white()
+    test_clipped_bubble_panel_border_clamp()
+    test_floating_text_inside_panel_gets_box_border()
+    test_floating_white_halo_over_dark_art_gets_box_border()
+    test_hallucination_filter()
+    test_dark_box_maskless_halo_restored_black()
+    test_dark_box_dense_multicol_halo_restored_black()
+    test_dense_low_kanji_dialogue_kept_in_sfx_filter()
+    test_incomplete_giant_cover_text_dropped()
+    test_cjk_repeated_babble_in_bubble_kept()
+    test_colored_glow_floating_text_cleaned_not_treated_as_bubble()
+    test_prose_resegment_keeps_short_trailing_line()
+    test_diagonal_double_bubble_no_creep_and_full_width()
+    test_horizontal_side_by_side_double_bubble_neck_cut()
+    test_dark_bubble_full_span_and_white_on_black_not_clamped()
+    test_colored_gradient_bubble_preserves_gradient()
+    test_skip_inpaint_guards_in_build_mask_and_rerender_clean()
+    test_starburst_tip_match_and_dark_uniform_mask_kept()
+    print("\nALL 24 SHARED REGRESSION TESTS PASSED!")

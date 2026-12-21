@@ -879,8 +879,9 @@ class OCRMixin:
 
     def _hayai_crop_options(self) -> tuple:
         """Return (split_vertical_cjk, upscale_small, upscale_factor) for Hayai OCR."""
-        src_lang = (self.cfg.get("source_lang_override") or self.cfg.get("source_lang") or "").lower()
-        split_vert = (src_lang == "") or any(k in src_lang for k in ("jp", "japan", "zh", "ch"))
+        # Hayai OCR v2.7 natively reads multi-column vertical manga bubbles whole; vertical column
+        # splitting chops slanted/overlapping/SFX strokes into sliver crops and garbles output.
+        split_vert = False
         upscale_small = bool(self.cfg.get("ocr_super_res", False))
         upscale_factor = float(self.cfg.get("ocr_upscale_factor", 2.0))
         return split_vert, upscale_small, upscale_factor

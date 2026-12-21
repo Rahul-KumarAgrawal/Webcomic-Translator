@@ -207,15 +207,19 @@ def _run_detector_manager_engine(
     images: list,
     logger: logging.Logger,
     cfg: dict = None,
+    cached_engine=None,
+    unload_after: bool = True,
 ) -> Tuple[Optional[str], float]:
-    """Run a DetectorManager plugin across candidate sample pages and unload it afterwards."""
+    """Run a DetectorManager plugin across candidate sample pages and optionally unload it afterwards."""
     try:
-        from autodetect.manager import DetectorManager
-        manager = DetectorManager()
-        if engine_name not in manager.engines:
-            return None, 0.0
-
-        active_engine = manager.engines[engine_name]
+        if cached_engine is not None:
+            active_engine = cached_engine
+        else:
+            from autodetect.manager import DetectorManager
+            manager = DetectorManager()
+            if engine_name not in manager.engines:
+                return None, 0.0
+            active_engine = manager.engines[engine_name]
         model_name = getattr(active_engine, "model", "unknown")
         logger.info("  Auto-detect: using engine '%s' with model '%s'...", active_engine.name, model_name)
 
@@ -298,7 +302,7 @@ def _run_detector_manager_engine(
                 else:
                     logger.info("  Auto-detect: no text found on Page %d, trying next...", images.index(test_img_path) + 1)
         finally:
-            if hasattr(active_engine, "unload"):
+            if unload_after and hasattr(active_engine, "unload"):
                 try:
                     active_engine.unload()
                 except Exception:
@@ -326,8 +330,9 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
 
     # ── Choice 0: Detector Plugins (Groq, Local Qwen3-VL, Local PaddleOCR, etc.) ──
     detected_iso, prob = _run_detector_manager_engine(engine, sample_pages, images, logger, cfg)
-    if detected_iso:
+    if detected_iso and (engine != "local_paddle" or prob >= 0.90):
         return detected_iso, prob
+    paddle_fallback_result = (detected_iso, prob) if (engine == "local_paddle" and detected_iso) else (None, 0.0)
 
     # ── Choice 1: Gemini Multimodal (Legacy) ───────────────────────────
     if engine == "gemini":
@@ -364,12 +369,18 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
         else:
             logger.warning("  Auto-detect: Google Cloud Vision selected but no JSON key found in config/.")
 
-    # ── Choice 2.5: Local Qwen3-VL Fallback (when cloud engines fail/rate-limit) ─
-    if engine not in ("local_qwen3_vl", "local_paddle"):
-        logger.info("  Auto-detect: falling back to local Qwen3-VL-2B...")
-        detected_iso, prob = _run_detector_manager_engine("local_qwen3_vl", sample_pages, images, logger, cfg)
-        if detected_iso:
-            return detected_iso, prob
+    # ── Choice 2.5: Local Qwen3-VL Fallback (when cloud engines fail or local_paddle is missing/uncertain) ─
+    if engine != "local_qwen3_vl":
+        if engine == "local_paddle" and paddle_fallback_result[0]:
+            logger.info("  Auto-detect: local PaddleOCR confidence was %.0f%% ('%s'), falling back to local Qwen3-VL-2B to confirm...",
+                        paddle_fallback_result[1] * 100, paddle_fallback_result[0])
+        else:
+            logger.info("  Auto-detect: falling back to local Qwen3-VL-2B...")
+        q_iso, q_prob = _run_detector_manager_engine("local_qwen3_vl", sample_pages, images, logger, cfg)
+        if q_iso and (not paddle_fallback_result[0] or q_prob >= paddle_fallback_result[1]):
+            return q_iso, q_prob
+        if paddle_fallback_result[0]:
+            return paddle_fallback_result
 
     # ── Choice 3: Lightweight Offline Fallback: Intelligent PaddleOCR PP-OCRv5 ──
     if engine != "local_paddle":
@@ -380,6 +391,154 @@ def _auto_detect_language(images: list, logger: logging.Logger, cfg: dict = None
 
     logger.warning("  Could not detect language confidently across sampled pages.")
     return None, 0.0
+
+
+def _extract_sample_pages_from_cbz(cbz_path: str, candidate_indices=(3, 4, 5, 6, 7)) -> Tuple[Optional[str], list]:
+    """Extract only candidate sample pages (Pages 4-8, or first 3) from a CBZ for fast batch language detection."""
+    import tempfile
+    import zipfile
+
+    img_exts = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
+    tmp_dir = None
+    try:
+        with zipfile.ZipFile(cbz_path, "r") as zf:
+            names = sorted(
+                n for n in zf.namelist()
+                if not n.endswith("/") and n.lower().endswith(img_exts)
+            )
+            if not names:
+                return None, []
+            chosen = [names[i] for i in candidate_indices if i < len(names)]
+            if not chosen:
+                chosen = names[:min(3, len(names))]
+            tmp_dir = tempfile.mkdtemp(prefix="lang_prescan_")
+            paths = []
+            for idx, name in enumerate(chosen):
+                ext = Path(name).suffix.lower() or ".png"
+                out_p = os.path.join(tmp_dir, f"sample_{idx:02d}{ext}")
+                with zf.open(name) as src, open(out_p, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                paths.append(out_p)
+            return tmp_dir, paths
+    except Exception:
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None, []
+
+
+def detect_languages_for_batch(
+    jobs_with_paths: list,
+    cfg: dict,
+    logger: logging.Logger,
+    on_progress=None,
+    is_cancelled=None,
+) -> dict:
+    """
+    Detect languages for multiple queued CBZ jobs in batch so local models
+    (especially Qwen3-VL-2B) load ONCE, scan every chapter, and unload ONCE.
+
+    Returns {job_id: (detected_iso, prob)}.
+    """
+    if not jobs_with_paths:
+        return {}
+
+    raw_engine = cfg.get("auto_detect_engine", "gemini") if cfg else "gemini"
+    engine = "local_paddle" if raw_engine == "local" else raw_engine
+    if engine not in ("local_paddle", "local_qwen3_vl"):
+        return {}
+
+    results = {}
+    tmp_dirs = []
+    sample_map = {}  # job_id -> (tmp_dir, sample_pages)
+
+    try:
+        for job_id, cbz_path in jobs_with_paths:
+            if is_cancelled and is_cancelled(job_id):
+                continue
+            td, pages = _extract_sample_pages_from_cbz(cbz_path)
+            if td:
+                tmp_dirs.append(td)
+            if pages:
+                sample_map[job_id] = pages
+            else:
+                results[job_id] = (None, 0.0)
+
+        active_ids = [jid for jid, _ in jobs_with_paths if jid in sample_map and not (is_cancelled and is_cancelled(jid))]
+        if not active_ids:
+            return results
+
+        from autodetect.manager import DetectorManager
+        manager = DetectorManager()
+
+        needs_qwen = []
+        paddle_candidates = {}
+
+        # Pass 1: Fast local PaddleOCR across all chapters (if selected)
+        if engine == "local_paddle":
+            paddle_eng = manager.engines.get("local_paddle")
+            try:
+                for idx, jid in enumerate(active_ids):
+                    if is_cancelled and is_cancelled(jid):
+                        continue
+                    if on_progress:
+                        on_progress(jid, f"Detecting language ({idx + 1}/{len(active_ids)})...")
+                    pages = sample_map[jid]
+                    iso, prob = _run_detector_manager_engine(
+                        "local_paddle", pages, pages, logger, cfg,
+                        cached_engine=paddle_eng, unload_after=False,
+                    )
+                    if iso and prob >= 0.90:
+                        results[jid] = (iso, prob)
+                    else:
+                        paddle_candidates[jid] = (iso, prob)
+                        needs_qwen.append(jid)
+            finally:
+                if paddle_eng is not None and hasattr(paddle_eng, "unload"):
+                    try:
+                        paddle_eng.unload()
+                    except Exception:
+                        pass
+        else:
+            needs_qwen = list(active_ids)
+
+        # Pass 2: Load local Qwen3-VL-2B ONCE for all remaining chapters, then unload ONCE
+        if needs_qwen:
+            qwen_eng = manager.engines.get("local_qwen3_vl")
+            if qwen_eng is not None:
+                logger.info("  Batch Auto-detect: scanning %d chapter(s) with one Qwen3-VL-2B load...", len(needs_qwen))
+                try:
+                    for idx, jid in enumerate(needs_qwen):
+                        if is_cancelled and is_cancelled(jid):
+                            continue
+                        if on_progress:
+                            on_progress(jid, f"Confirming language with Qwen ({idx + 1}/{len(needs_qwen)})...")
+                        pages = sample_map[jid]
+                        q_iso, q_prob = _run_detector_manager_engine(
+                            "local_qwen3_vl", pages, pages, logger, cfg,
+                            cached_engine=qwen_eng, unload_after=False,
+                        )
+                        p_iso, p_prob = paddle_candidates.get(jid, (None, 0.0))
+                        if q_iso and (not p_iso or q_prob >= p_prob):
+                            results[jid] = (q_iso, q_prob)
+                        elif p_iso:
+                            results[jid] = (p_iso, p_prob)
+                        else:
+                            results[jid] = (None, 0.0)
+                finally:
+                    if hasattr(qwen_eng, "unload"):
+                        try:
+                            qwen_eng.unload()
+                        except Exception:
+                            pass
+            else:
+                for jid in needs_qwen:
+                    results[jid] = paddle_candidates.get(jid, (None, 0.0))
+    finally:
+        for td in tmp_dirs:
+            if td and os.path.isdir(td):
+                shutil.rmtree(td, ignore_errors=True)
+
+    return results
 
 
 # ── Main batch logic ───────────────────────────────────────────────────────────
@@ -491,7 +650,10 @@ def process_cbz(
             if prob < 0.90:
                 return {
                     "success": False,
-                    "error": f"Language detected as {readable_lang} ({prob*100:.0f}% confidence). If this looks wrong, please select manually."
+                    "error": f"Language detected as {readable_lang} ({prob*100:.0f}% confidence). If this looks wrong, please select manually.",
+                    "detected_source_lang": nllb_code,
+                    "detected_source_lang_name": readable_lang,
+                    "detected_prob": float(prob),
                 }
 
             logger.info(f"Auto-detection successful. Confirmed source language: {nllb_code}")

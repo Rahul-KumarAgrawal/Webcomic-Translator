@@ -598,6 +598,82 @@ def _process_queue_worker():
                 if job["id"] in _cancelled_ids:
                     _cancelled_ids.discard(job["id"])
                     continue
+
+            # If multiple auto-detect jobs are queued, detect ALL their languages in one pass
+            # so local Qwen3-VL-2B loads ONCE, scans every chapter, and unloads ONCE.
+            cfg_peek = _load_cfg()
+            raw_det = cfg_peek.get("auto_detect_engine", "gemini")
+            if raw_det in ("local", "local_paddle", "local_qwen3_vl"):
+                pending_now = [j for j in _tq.jobs() if j["status"] == "queued"]
+                output_dir_peek = cfg_peek.get("output_folder", "./output")
+                if not os.path.isabs(output_dir_peek):
+                    output_dir_peek = os.path.join(_ROOT, output_dir_peek)
+                auto_batch = []
+                for j in pending_now:
+                    if j.get("translation_engine") == "Rerender":
+                        continue
+                    if j.get("source_lang") and j.get("source_lang") != "auto":
+                        continue
+                    if j.get("_lang_predetected"):
+                        continue
+                    p_cbz = j.get("cbz_path") or _resolve_input_file(j["cbz_name"])
+                    out_cbz = os.path.join(output_dir_peek, *str(j["cbz_name"]).replace("\\", "/").strip("/").split("/"))
+                    if p_cbz and os.path.exists(p_cbz) and (j.get("force_retranslate") or not os.path.exists(out_cbz)):
+                        auto_batch.append((j["id"], p_cbz))
+                if len(auto_batch) >= 2:
+                    from core.batch_processor import LANGDETECT_TO_NLLB, detect_languages_for_batch
+                    readable_map = {
+                        "jpn_Jpan": "Japanese",
+                        "zho_Hans": "Chinese (Simplified)",
+                        "zho_Hant": "Chinese (Traditional)",
+                        "kor_Hang": "Korean",
+                        "eng_Latn": "English",
+                    }
+                    det_results = detect_languages_for_batch(
+                        auto_batch,
+                        cfg_peek,
+                        logger,
+                        on_progress=lambda jid, msg: _tq.update(jid, progress_text=msg),
+                        is_cancelled=lambda jid: jid in _cancelled_ids,
+                    )
+                    for jid, (iso, prob) in det_results.items():
+                        if jid in _cancelled_ids:
+                            continue
+                        nllb_code = LANGDETECT_TO_NLLB.get(iso) if iso else None
+                        if not iso or prob < 0.50:
+                            _tq.update(
+                                jid,
+                                status="error",
+                                _lang_predetected=True,
+                                error="Could not extract enough text to auto-detect language. Please select the language manually.",
+                            )
+                        elif not nllb_code:
+                            _tq.update(
+                                jid,
+                                status="error",
+                                _lang_predetected=True,
+                                error=f"Detected language ISO code '{iso}' is not supported by the translation pipeline. Please select manually.",
+                            )
+                        elif prob < 0.90:
+                            rl = readable_map.get(nllb_code, nllb_code.split("_")[0].capitalize())
+                            _tq.update(
+                                jid,
+                                status="error",
+                                _lang_predetected=True,
+                                detected_source_lang=nllb_code,
+                                detected_source_lang_name=rl,
+                                detected_prob=float(prob),
+                                error=f"Language detected as {rl} ({prob * 100:.0f}% confidence). If this looks wrong, please select manually.",
+                            )
+                        else:
+                            _tq.update(jid, source_lang=nllb_code, _lang_predetected=True, progress_text=f"Language: {readable_map.get(nllb_code, nllb_code)}")
+
+                    # Refresh pending list in case the first job errored or was cancelled during pre-scan
+                    pending_after = [j for j in _tq.jobs() if j["status"] == "queued"]
+                    if not pending_after:
+                        continue
+                    job = pending_after[0]
+
             _run_job(job)
         except Exception as exc:
             logger.error("Job error: %s", exc, exc_info=True)
@@ -717,7 +793,12 @@ def _run_job(job: dict):
             _tq._broadcast({"type": "outputs_updated"})
     else:
         if current_job:
-             _tq.update(job["id"], status="error", error=result.get("error", "Unknown"))
+            err_upd = {"status": "error", "error": result.get("error", "Unknown")}
+            if result.get("detected_source_lang"):
+                err_upd["detected_source_lang"] = result["detected_source_lang"]
+                err_upd["detected_source_lang_name"] = result.get("detected_source_lang_name") or result["detected_source_lang"]
+                err_upd["detected_prob"] = result.get("detected_prob")
+            _tq.update(job["id"], **err_upd)
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 
@@ -732,6 +813,37 @@ def cancel_job(job_id):
     
     _tq._broadcast({"type": "init", "jobs": _tq.jobs()})
     return jsonify({"ok": True})
+
+
+@app.route("/retry_job_lang/<job_id>", methods=["POST"])
+@require_auth
+def retry_job_lang(job_id):
+    """Re-queue an errored auto-detect job with a confirmed/manual source language."""
+    data = request.get_json(silent=True) or {}
+    source_lang = str(data.get("source_lang") or "").strip()
+    if not source_lang or source_lang not in SUPPORTED_LANGUAGES:
+        return jsonify({"ok": False, "error": "Please select a valid source language."}), 400
+
+    with _tq._lock:
+        target = next((j for j in _tq._jobs if j["id"] == job_id), None)
+        if not target:
+            return jsonify({"ok": False, "error": "Job not found."}), 404
+        if target.get("translation_engine") == "Rerender":
+            return jsonify({"ok": False, "error": "Cannot change language on a rerender job."}), 400
+        _cancelled_ids.discard(job_id)
+        target["source_lang"] = source_lang
+        target["status"] = "queued"
+        target["error"] = None
+        target["progress"] = 0
+        target["progress_text"] = ""
+        target["_lang_predetected"] = True
+        target.pop("detected_source_lang", None)
+        target.pop("detected_source_lang_name", None)
+        target.pop("detected_prob", None)
+
+    logger.info("Re-queuing job %s with manual source_lang='%s'", job_id, source_lang)
+    _tq._broadcast({"type": "init", "jobs": _tq.jobs()})
+    return jsonify({"ok": True, "source_lang": source_lang})
 
 
 @app.route("/")
@@ -1736,7 +1848,7 @@ def edit_bubble_bulk():
             if cbz_name:
                 if cbz_name not in cbz_session_updates:
                     cbz_session_updates[cbz_name] = []
-                cbz_session_updates[cbz_name].append((source_text, new_text))
+                cbz_session_updates[cbz_name].append((data.get("bubble_index"), source_text, new_text))
                 
         # Bulk update sessions
         with _session_lock:
@@ -1746,9 +1858,20 @@ def edit_bubble_bulk():
                     with open(session_path, "r", encoding="utf-8") as f:
                         session = json.load(f)
                     
-                    # Apply all updates
-                    for src_text, new_text in updates:
-                        for b in session.get("bubbles", []):
+                    bubbles = session.get("bubbles", [])
+                    for b_idx, src_text, new_text in updates:
+                        if b_idx is not None:
+                            try:
+                                idx_int = int(b_idx)
+                            except (TypeError, ValueError):
+                                idx_int = -1
+                            if 0 <= idx_int < len(bubbles):
+                                b = bubbles[idx_int]
+                                b["translated_text"] = new_text
+                                b["approved"] = True
+                                b["edited"] = True
+                                continue
+                        for b in bubbles:
                             if b.get("source_text", "").strip() == src_text.strip():
                                 b["translated_text"] = new_text
                                 b["approved"] = True
@@ -2029,7 +2152,10 @@ def rerender_cbz(cbz_name: str):
                 orig_img = None
                 ref_np = None
                 regions = []
+                ignored_regions = []
                 repaired_regions = []
+                mask_id_map = {}
+                next_mask_bid = 0
                 page_other_boxes = [
                     BubbleRegion(
                         x=ob.get("x", 0),
@@ -2072,15 +2198,27 @@ def rerender_cbz(cbz_name: str):
                             or (bool(sb.get("is_bubble")) and not sb_mask)
                         )
                     )
+                    if sb_mask and len(sb_mask) >= 3:
+                        m_key = (len(sb_mask), tuple(int(v) for v in sb_mask[0]), tuple(int(v) for v in sb_mask[len(sb_mask) // 2]))
+                        if m_key not in mask_id_map:
+                            mask_id_map[m_key] = next_mask_bid
+                            next_mask_bid += 1
+                        assigned_bid = mask_id_map[m_key]
+                    elif sb.get("is_bubble"):
+                        assigned_bid = next_mask_bid
+                        next_mask_bid += 1
+                    else:
+                        assigned_bid = -1
                     br = BubbleRegion(
                         x=x, y=y, w=w, h=h,
                         source_text=sb.get("source_text", ""),
                         translated_text=sb.get("translated_text", "") if not sb.get("skip_inpaint") else "",
                         font_cfg=font_cfg,
-                        bubble_id=0 if (sb_mask or sb.get("is_bubble")) else -1,
+                        bubble_id=assigned_bid,
                         mask_pts=sb_mask,
                         text_mask_pts=sb_text_mask,
                         is_bubble_text=bool(sb.get("is_bubble")),
+                        skip_inpaint=bool(sb.get("skip_inpaint")),
                     )
                     is_partial = False
                     if needs_mask_check:
@@ -2112,6 +2250,7 @@ def rerender_cbz(cbz_name: str):
                         if inpainted_image.height == expected_h:
                             br._seam_y_range = (kt, kb)
                     if sb.get("skip_inpaint"):
+                        ignored_regions.append(br)
                         if w > 0 and h > 0 and tmp_dir is not None and os.path.exists(img_path):
                             if orig_img is None:
                                 orig_img = Image.open(img_path).convert("RGB")
@@ -2133,13 +2272,14 @@ def rerender_cbz(cbz_name: str):
                         orig_img = Image.open(img_path).convert("RGB")
                         if orig_img.size != inpainted_image.size:
                             orig_img = orig_img.resize(inpainted_image.size, Image.LANCZOS)
+                    all_page_regs = regions + ignored_regions
                     if reclean_floating:
                         inpainted_image = inpainter._clean_floating_regions_only(
-                            inpainted_image, orig_img, regions, include_regions=repaired_regions
+                            inpainted_image, orig_img, regions, include_regions=repaired_regions, all_regions=all_page_regs
                         )
                     elif repaired_regions:
                         inpainted_image = inpainter._clean_floating_regions_only(
-                            inpainted_image, orig_img, repaired_regions, include_regions=repaired_regions
+                            inpainted_image, orig_img, repaired_regions, include_regions=repaired_regions, all_regions=all_page_regs
                         )
 
                 final = inpainter.render_text(inpainted_image, regions)

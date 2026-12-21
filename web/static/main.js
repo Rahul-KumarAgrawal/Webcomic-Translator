@@ -244,6 +244,7 @@ function upsertJobCard(job) {
     </div>
     ${job.series ? `<div class="text-sm text-muted mt-8">Series: ${escHtml(job.series)}</div>` : ""}
     ${job.error ? `<div class="text-danger text-sm mt-8">Error: ${escHtml(job.error)}</div>` : ""}
+    ${renderLangRetryControlsHtml(job)}
     ${job.status === "processing" ? `
       <div class="progress-bar-wrap mt-8">
         <div class="progress-bar-fill active" style="width:${pct}%"></div>
@@ -262,6 +263,54 @@ function upsertJobCard(job) {
 
   // Re-attach delete handlers for newly rendered buttons
   initDeleteOutput();
+}
+
+function renderLangRetryControlsHtml(job) {
+  if (job.status !== "error" || !job.error || job.translation_engine === "Rerender") return "";
+  const errLow = String(job.error).toLowerCase();
+  const isLangErr = Boolean(
+    job.detected_source_lang ||
+    errLow.includes("select manually") ||
+    errLow.includes("select the language manually")
+  );
+  if (!isLangErr) return "";
+
+  const langs = window.SUPPORTED_LANGUAGES || {
+    jpn_Jpan: "Japanese",
+    zho_Hans: "Chinese (Simplified)",
+    zho_Hant: "Chinese (Traditional)",
+    kor_Hang: "Korean",
+    eng_Latn: "English",
+  };
+  const opts = Object.entries(langs)
+    .filter(([code]) => Boolean(code))
+    .map(([code, name]) => `<option value="${escAttr(code)}"${job.detected_source_lang === code ? " selected" : ""}>${escHtml(name)}</option>`)
+    .join("");
+
+  const proceedBtn = job.detected_source_lang
+    ? `<button type="button" class="btn btn-success btn-sm" onclick="retryJobWithLang('${escAttr(job.id)}', '${escAttr(job.detected_source_lang)}')">✅ Proceed with ${escHtml(job.detected_source_lang_name || job.detected_source_lang)}</button>`
+    : "";
+
+  return `
+    <div class="flex-gap-8 mt-8" style="flex-wrap:wrap; align-items:center;">
+      ${proceedBtn}
+      <select id="retry-lang-${escAttr(job.id)}" style="width:auto; padding:5px 10px; font-size:0.78rem;">${opts}</select>
+      <button type="button" class="btn btn-outline btn-sm" onclick="retryJobWithLang('${escAttr(job.id)}', document.getElementById('retry-lang-${escAttr(job.id)}').value)">Run</button>
+    </div>`;
+}
+
+function retryJobWithLang(jobId, langCode) {
+  if (!langCode) return;
+  fetch(`/retry_job_lang/${encodeURIComponent(jobId)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_lang: langCode }),
+  })
+    .then(r => r.json().then(d => ({ ok: r.ok, d })))
+    .then(({ ok, d }) => {
+      if (!ok) alert(d.error || "Failed to re-queue job.");
+    })
+    .catch(err => console.error("Retry with language failed", err));
 }
 
 function cancelJob(jobId) {
@@ -1450,6 +1499,11 @@ async function bubbleAction(action, btn) {
     });
     const data = await resp.json();
     if (data.ok) {
+      if (action === "edit" && card) {
+        card.dataset.translatedText = transText;
+        card.dataset.edited = "true";
+        card.dataset.approved = "true";
+      }
       applyBubbleIgnoreUI(card, btn, action);
       updateReviewProgressUI();
     } else {
@@ -1503,6 +1557,49 @@ function initRerender() {
     btn.textContent = "⏳ Re-rendering...";
     try {
       const cbzName = btn.dataset.cbz;
+      // Flush any unsaved textarea edits on the page before triggering re-render
+      const dirtyCards = [];
+      document.querySelectorAll(".bubble-card").forEach(card => {
+        if (card.dataset.ignored === "true" || card.dataset.skipInpaint === "true") return;
+        const ta = card.querySelector(".bubble-translation textarea");
+        if (!ta) return;
+        const val = ta.value.trim();
+        const savedVal = (card.dataset.translatedText || "").trim();
+        if (val !== savedVal) {
+          const grid = card.closest(".bubble-grid");
+          dirtyCards.push({
+            card,
+            val,
+            item: {
+              bubble_index: parseInt(card.dataset.bubbleNum, 10) - 1,
+              memory_id: card.dataset.memoryId ? parseInt(card.dataset.memoryId, 10) : null,
+              series: card.dataset.series,
+              source_text: card.dataset.sourceText,
+              translated_text: val,
+              source_lang: card.dataset.sourceLang,
+              cbz_name: (grid && grid.dataset.cbzName) || cbzName,
+            },
+          });
+        }
+      });
+      if (dirtyCards.length > 0) {
+        const saveResp = await fetch("/edit_bulk", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(dirtyCards.map(d => d.item)),
+        });
+        const saveData = await saveResp.json();
+        if (!saveData.ok) {
+          showToast(`Failed to save unsaved edits: ${saveData.error || "Unknown error"}`, "error");
+          return;
+        }
+        dirtyCards.forEach(d => {
+          d.card.dataset.translatedText = d.val;
+          d.card.dataset.edited = "true";
+          d.card.dataset.approved = "true";
+        });
+      }
+
       const presetSel = document.getElementById("review-rerender-compress");
       const compressionPreset = presetSel ? presetSel.value : "default";
       const resp = await fetch(`/rerender/${encodeURIComponent(cbzName)}`, {
@@ -2101,6 +2198,7 @@ function initBulkLLMTranslator() {
       const payload = matches.map(m => {
         const grid = m.card.closest(".bubble-grid");
         return {
+          bubble_index: parseInt(m.card.dataset.bubbleNum, 10) - 1,
           memory_id: m.card.dataset.memoryId ? parseInt(m.card.dataset.memoryId) : null,
           series: m.card.dataset.series,
           source_text: m.card.dataset.sourceText,
@@ -2133,6 +2231,7 @@ function initBulkLLMTranslator() {
                 m.card.style.opacity = "1.0"; // Ensure bright after auto-fill
               }
 
+              m.card.dataset.translatedText = m.translated;
               // Live badge update so user sees Edited badge without page reload
               m.card.dataset.edited = "true";
               m.card.dataset.approved = "false";

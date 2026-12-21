@@ -11,7 +11,7 @@ import torch
 from PIL import Image
 
 from core.model_paths import detection_path
-from core.pipeline.types import BubbleRegion, close_clipped_edge_bays
+from core.pipeline.types import BubbleRegion, close_clipped_edge_bays, mask_covers_box
 
 logger = logging.getLogger("core.inpainter")
 
@@ -240,7 +240,7 @@ class DetectorMixin:
                 if bw > 0.96 * img_w and bh > 0.92 * ref_h:
                     continue
                 is_clipped = bool(
-                    tile_h > 0 and img_h > 0 and ((y_off > 0 and bb[1] <= y_off + 6) or (y_end < img_h and bb[3] >= y_end - 6))
+                    tile_h > 0 and img_h > 0 and ((y_off > 0 and bb[1] <= y_off + 18) or (y_end < img_h and bb[3] >= y_end - 18))
                 )
                 if is_clipped and (bw < 20 or bh < 20):
                     continue
@@ -621,6 +621,72 @@ class DetectorMixin:
         thresh = self._resolve_detection_thresholds(0.25)
         regions = self._run_mit_detect("", image, force_det="ctd", skip_merge=True)
         all_bubbles = self._detect_bubble_polygons(image, thresh["stable_bubble"])
+        # Fallback bubble segmentation rescue: if YOLO11m-seg left any text region unmatched (bubble_id == -1),
+        # consult Ogkalu's YOLOv8 speech-bubble segmenter on only the tile(s) containing unmatched regions
+        # so spiky/starburst bubbles missed by YOLO11m-seg still get their full bubble polygon.
+        unmatched_regs = [r for r in regions if r.bubble_id == -1]
+        if use_y11_bubble and unmatched_regs and bubble_path.exists():
+            try:
+                if not hasattr(self, "_ogkalu_bubble_model") or self._ogkalu_bubble_model is None:
+                    logger.info("[Modular] [VRAM] Loading Ogkalu Stable Bubble fallback model...")
+                    self._ogkalu_bubble_model = YOLO(str(bubble_path))
+                fb_bubbles = []
+                fb_bboxes = []
+                fb_scores = []
+                fb_clipped = []
+                ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+                for y_off in y_offsets:
+                    y_end = min(img_h, y_off + tile_h)
+                    if not any((r.y + r.h) > y_off and r.y < y_end for r in unmatched_regs):
+                        continue
+                    tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, y_end))
+                    fb_res = self._ogkalu_bubble_model(
+                        tile, verbose=False, conf=max(0.42, bubble_conf + 0.14), imgsz=640, device=self.device, half=use_half
+                    )
+                    self._append_yolo_bubble_masks(
+                        fb_res,
+                        y_off,
+                        img_w,
+                        ref_h,
+                        fb_bubbles,
+                        fb_bboxes,
+                        bubble_scores=fb_scores,
+                        tile_h=tile_h,
+                        img_h=img_h,
+                        bubble_clipped=fb_clipped,
+                    )
+                if fb_bubbles:
+                    from core.pipeline.inpainters import InpaintMixin
+
+                    for r in unmatched_regs:
+                        rx1, ry1, rx2, ry2 = r.bbox
+                        fb_id, fb_pts = self._match_bubble_for_box(rx1, ry1, rx2, ry2, fb_bubbles)
+                        if fb_id == -1 or fb_pts is None:
+                            continue
+                        if self._mask_ink_coverage(img_np, fb_pts, rx1, ry1, rx2, ry2) < 0.85:
+                            continue
+                        if InpaintMixin._is_fake_artwork_mask(img_np, fb_pts):
+                            continue
+                        # Avoid merging two distinct already-separated regions under one L-shaped fallback mask
+                        fb_poly_f = np.asarray(fb_pts, dtype=np.float32).reshape(-1, 2)
+                        encloses_other = any(
+                            o is not r
+                            and cv2.pointPolygonTest(fb_poly_f, (o.x + o.w * 0.5, o.y + o.h * 0.5), False) >= 0
+                            for o in regions
+                        )
+                        if encloses_other:
+                            continue
+                        new_bid = len(all_bubbles)
+                        all_bubbles.append(np.asarray(fb_pts))
+                        bubble_scores.append(fb_scores[fb_id] if fb_id < len(fb_scores) else 0.75)
+                        bubble_clipped.append(fb_clipped[fb_id] if fb_id < len(fb_clipped) else False)
+                        r.bubble_id = new_bid
+                        r.mask_pts = fb_pts
+                        r.is_bubble_text = True
+                        matched_bubble_ids.add(new_bid)
+            except Exception as e:
+                logger.debug(f"[Ogkalu Stable Dual] YOLOv8 bubble fallback skipped: {e}")
+
         self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
         if all_bubbles:
             for r in regions:
@@ -1339,6 +1405,72 @@ class DetectorMixin:
                 )
             )
 
+        # Fallback bubble segmentation rescue: if YOLO11m-seg left any text region unmatched (bubble_id == -1),
+        # consult Ogkalu's YOLOv8 speech-bubble segmenter on only the tile(s) containing unmatched regions
+        # so spiky/starburst bubbles missed by YOLO11m-seg still get their full bubble polygon.
+        unmatched_regs = [r for r in regions if r.bubble_id == -1]
+        if use_y11_bubble and unmatched_regs and bubble_path.exists():
+            try:
+                if not hasattr(self, "_ogkalu_bubble_model") or self._ogkalu_bubble_model is None:
+                    logger.info("[Modular] [VRAM] Loading Ogkalu Stable Bubble fallback model...")
+                    self._ogkalu_bubble_model = YOLO(str(bubble_path))
+                fb_bubbles = []
+                fb_bboxes = []
+                fb_scores = []
+                fb_clipped = []
+                ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+                for y_off in y_offsets:
+                    y_end = min(img_h, y_off + tile_h)
+                    if not any((r.y + r.h) > y_off and r.y < y_end for r in unmatched_regs):
+                        continue
+                    tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, y_end))
+                    fb_res = self._ogkalu_bubble_model(
+                        tile, verbose=False, conf=max(0.42, bubble_conf + 0.14), imgsz=640, device=self.device, half=use_half
+                    )
+                    self._append_yolo_bubble_masks(
+                        fb_res,
+                        y_off,
+                        img_w,
+                        ref_h,
+                        fb_bubbles,
+                        fb_bboxes,
+                        bubble_scores=fb_scores,
+                        tile_h=tile_h,
+                        img_h=img_h,
+                        bubble_clipped=fb_clipped,
+                    )
+                if fb_bubbles:
+                    from core.pipeline.inpainters import InpaintMixin
+
+                    for r in unmatched_regs:
+                        rx1, ry1, rx2, ry2 = r.bbox
+                        fb_id, fb_pts = self._match_bubble_for_box(rx1, ry1, rx2, ry2, fb_bubbles)
+                        if fb_id == -1 or fb_pts is None:
+                            continue
+                        if self._mask_ink_coverage(img_np, fb_pts, rx1, ry1, rx2, ry2) < 0.85:
+                            continue
+                        if InpaintMixin._is_fake_artwork_mask(img_np, fb_pts):
+                            continue
+                        # Avoid merging two distinct already-separated regions under one L-shaped fallback mask
+                        fb_poly_f = np.asarray(fb_pts, dtype=np.float32).reshape(-1, 2)
+                        encloses_other = any(
+                            o is not r
+                            and cv2.pointPolygonTest(fb_poly_f, (o.x + o.w * 0.5, o.y + o.h * 0.5), False) >= 0
+                            for o in regions
+                        )
+                        if encloses_other:
+                            continue
+                        new_bid = len(all_bubbles)
+                        all_bubbles.append(np.asarray(fb_pts))
+                        bubble_scores.append(fb_scores[fb_id] if fb_id < len(fb_scores) else 0.75)
+                        bubble_clipped.append(fb_clipped[fb_id] if fb_id < len(fb_clipped) else False)
+                        r.bubble_id = new_bid
+                        r.mask_pts = fb_pts
+                        r.is_bubble_text = True
+                        matched_bubble_ids.add(new_bid)
+            except Exception as e:
+                logger.debug(f"[Ogkalu Stable Dual] YOLOv8 bubble fallback skipped: {e}")
+
         self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
         if str(self.cfg.get("bubble_segmenter", "default") or "default").strip().lower() == "yolo11m_seg":
             self._apply_yolo11_bubble_upgrade(image, regions, thresh["stable_bubble"])
@@ -1408,50 +1540,11 @@ class DetectorMixin:
         return inter / (area_a + area_b - inter)
 
     @staticmethod
-    def _mask_covers_box(mask_pts, x1: int, y1: int, x2: int, y2: int, min_span: float = 0.78) -> bool:
+    def _mask_covers_box(
+        mask_pts, x1: int, y1: int, x2: int, y2: int, min_span: float = 0.78, min_edge_frac: float = 0.25
+    ) -> bool:
         """Return True only when *mask_pts* covers both width/height spans of the text box."""
-        import cv2
-
-        bw = max(1, int(x2 - x1))
-        bh = max(1, int(y2 - y1))
-        if mask_pts is None:
-            return False
-        pts = np.asarray(mask_pts, dtype=np.float32)
-        if pts.ndim != 2 or len(pts) < 3:
-            return False
-
-        mx1, my1 = float(pts[:, 0].min()), float(pts[:, 1].min())
-        mx2, my2 = float(pts[:, 0].max()), float(pts[:, 1].max())
-        if max(0.0, min(x2, mx2) - max(x1, mx1)) < min_span * bw:
-            return False
-        if max(0.0, min(y2, my2) - max(y1, my1)) < min_span * bh:
-            return False
-
-        sw, sh = min(64, bw), min(64, bh)
-        scaled = pts - np.array([x1, y1], dtype=np.float32)
-        scaled[:, 0] *= sw / float(bw)
-        scaled[:, 1] *= sh / float(bh)
-        poly_i = np.round(scaled).astype(np.int32)
-        m = np.zeros((sh, sw), dtype=np.uint8)
-        cv2.fillPoly(m, [poly_i], 255)
-        ys = np.where(np.any(m > 0, axis=1))[0]
-        xs = np.where(np.any(m > 0, axis=0))[0]
-        if len(ys) == 0 or len(xs) == 0:
-            return False
-        cov_h = (ys.max() - ys.min() + 1) / float(sh)
-        cov_w = (xs.max() - xs.min() + 1) / float(sw)
-        cov_area = float(np.mean(m > 0))
-        if cov_w < min_span or cov_h < min_span or cov_area < 0.35:
-            return False
-        b15_y = max(1, int(sh * 0.15))
-        b15_x = max(1, int(sw * 0.15))
-        min_edge = min(
-            float(np.mean(m[:b15_y, :] > 0)),
-            float(np.mean(m[-b15_y:, :] > 0)),
-            float(np.mean(m[:, :b15_x] > 0)),
-            float(np.mean(m[:, -b15_x:] > 0)),
-        )
-        return min_edge >= 0.25
+        return mask_covers_box(mask_pts, x1, y1, x2, y2, min_span=min_span, min_edge_frac=min_edge_frac)
 
     @staticmethod
     def _match_bubble_for_box(x1: int, y1: int, x2: int, y2: int, all_bubbles: list) -> tuple:
@@ -1467,26 +1560,38 @@ class DetectorMixin:
             (x1 + w * 0.75, y1 + h * 0.75),
         ]
 
-        best_j, best_hits, best_area, best_pts = -1, -1, float("inf"), None
-        for j, mask_pts in enumerate(all_bubbles):
-            if len(mask_pts) <= 2:
-                continue
-            if not DetectorMixin._mask_covers_box(mask_pts, x1, y1, x2, y2):
-                continue
-            poly = mask_pts.astype(np.float32)
-            center_in = cv2.pointPolygonTest(poly, (cx, cy), False) >= 0
-            hits = 5 if center_in else sum(1 for pt in sample_pts if cv2.pointPolygonTest(poly, pt, False) >= 0)
-            if not center_in and hits < 2:
-                continue
-            area = abs(cv2.contourArea(poly))
-            # Prefer center-inside over 4-pt fallback, and tightest (smallest) bubble on nested/overlapping masks
-            if (center_in and best_hits < 5) or (
-                (center_in == (best_hits == 5)) and (hits > best_hits or (hits == best_hits and area < best_area))
-            ):
-                best_j = j
-                best_hits = hits
-                best_area = area
-                best_pts = mask_pts.astype(int).tolist()
+        def _search(min_span: float, min_edge_frac: float, require_center_and_3: bool) -> tuple:
+            best_j, best_hits, best_area, best_pts = -1, -1, float("inf"), None
+            for j, mask_pts in enumerate(all_bubbles):
+                if len(mask_pts) <= 2:
+                    continue
+                if not DetectorMixin._mask_covers_box(
+                    mask_pts, x1, y1, x2, y2, min_span=min_span, min_edge_frac=min_edge_frac
+                ):
+                    continue
+                poly = mask_pts.astype(np.float32)
+                center_in = cv2.pointPolygonTest(poly, (cx, cy), False) >= 0
+                corner_hits = sum(1 for pt in sample_pts if cv2.pointPolygonTest(poly, pt, False) >= 0)
+                if require_center_and_3 and (not center_in or corner_hits < 3):
+                    continue
+                hits = 5 if center_in else corner_hits
+                if not center_in and hits < 2:
+                    continue
+                area = abs(cv2.contourArea(poly))
+                # Prefer center-inside over 4-pt fallback, and tightest (smallest) bubble on nested/overlapping masks
+                if (center_in and best_hits < 5) or (
+                    (center_in == (best_hits == 5)) and (hits > best_hits or (hits == best_hits and area < best_area))
+                ):
+                    best_j = j
+                    best_hits = hits
+                    best_area = area
+                    best_pts = mask_pts.astype(int).tolist()
+            return best_j, best_pts
+
+        best_j, best_pts = _search(0.78, 0.25, False)
+        if best_j == -1:
+            # Relaxed pass for tapered oval/starburst bubbles whose tips slightly dip at box corners
+            best_j, best_pts = _search(0.72, 0.12, True)
         return best_j, best_pts
 
     def _run_ogkalu_stable_dual_detect(self, image: Image.Image) -> List[BubbleRegion]:
@@ -1854,6 +1959,72 @@ class DetectorMixin:
                     is_bubble_text=(r_cid == 1 and bubble_id != -1),
                 )
             )
+
+        # Fallback bubble segmentation rescue: if YOLO11m-seg left any text region unmatched (bubble_id == -1),
+        # consult Ogkalu's YOLOv8 speech-bubble segmenter on only the tile(s) containing unmatched regions
+        # so spiky/starburst bubbles missed by YOLO11m-seg still get their full bubble polygon.
+        unmatched_regs = [r for r in regions if r.bubble_id == -1]
+        if use_y11_bubble and unmatched_regs and bubble_path.exists():
+            try:
+                if not hasattr(self, "_ogkalu_bubble_model") or self._ogkalu_bubble_model is None:
+                    logger.info("[Modular] [VRAM] Loading Ogkalu Stable Bubble fallback model...")
+                    self._ogkalu_bubble_model = YOLO(str(bubble_path))
+                fb_bubbles = []
+                fb_bboxes = []
+                fb_scores = []
+                fb_clipped = []
+                ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
+                for y_off in y_offsets:
+                    y_end = min(img_h, y_off + tile_h)
+                    if not any((r.y + r.h) > y_off and r.y < y_end for r in unmatched_regs):
+                        continue
+                    tile = image if (y_off == 0 and tile_h == img_h) else image.crop((0, y_off, img_w, y_end))
+                    fb_res = self._ogkalu_bubble_model(
+                        tile, verbose=False, conf=max(0.42, bubble_conf + 0.14), imgsz=640, device=self.device, half=use_half
+                    )
+                    self._append_yolo_bubble_masks(
+                        fb_res,
+                        y_off,
+                        img_w,
+                        ref_h,
+                        fb_bubbles,
+                        fb_bboxes,
+                        bubble_scores=fb_scores,
+                        tile_h=tile_h,
+                        img_h=img_h,
+                        bubble_clipped=fb_clipped,
+                    )
+                if fb_bubbles:
+                    from core.pipeline.inpainters import InpaintMixin
+
+                    for r in unmatched_regs:
+                        rx1, ry1, rx2, ry2 = r.bbox
+                        fb_id, fb_pts = self._match_bubble_for_box(rx1, ry1, rx2, ry2, fb_bubbles)
+                        if fb_id == -1 or fb_pts is None:
+                            continue
+                        if self._mask_ink_coverage(img_np, fb_pts, rx1, ry1, rx2, ry2) < 0.85:
+                            continue
+                        if InpaintMixin._is_fake_artwork_mask(img_np, fb_pts):
+                            continue
+                        # Avoid merging two distinct already-separated regions under one L-shaped fallback mask
+                        fb_poly_f = np.asarray(fb_pts, dtype=np.float32).reshape(-1, 2)
+                        encloses_other = any(
+                            o is not r
+                            and cv2.pointPolygonTest(fb_poly_f, (o.x + o.w * 0.5, o.y + o.h * 0.5), False) >= 0
+                            for o in regions
+                        )
+                        if encloses_other:
+                            continue
+                        new_bid = len(all_bubbles)
+                        all_bubbles.append(np.asarray(fb_pts))
+                        bubble_scores.append(fb_scores[fb_id] if fb_id < len(fb_scores) else 0.75)
+                        bubble_clipped.append(fb_clipped[fb_id] if fb_id < len(fb_clipped) else False)
+                        r.bubble_id = new_bid
+                        r.mask_pts = fb_pts
+                        r.is_bubble_text = True
+                        matched_bubble_ids.add(new_bid)
+            except Exception as e:
+                logger.debug(f"[Ogkalu Stable Dual] YOLOv8 bubble fallback skipped: {e}")
 
         self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
 
@@ -2467,8 +2638,9 @@ class DetectorMixin:
             if w < 4 or h < 6 or h > max(75, int(img_h * 0.065)):
                 continue
             is_horiz = w >= max(24, h * 1.3)
+            is_short_horiz = w >= max(18, int(h * 0.65)) and h <= max(75, int(img_h * 0.065))
             is_bullet = (w <= 42 and h <= 42)
-            if not is_horiz and not is_bullet:
+            if not is_horiz and not is_short_horiz and not is_bullet:
                 continue
             cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
             if any(cv2.pointPolygonTest(poly.astype(np.float32), (cx, cy), False) >= 0 for poly in valid_bubbles):
@@ -2534,7 +2706,7 @@ class DetectorMixin:
             y1 = min(it[1] for it in row_items)
             x2 = max(it[2] for it in row_items)
             y2 = max(it[3] for it in row_items)
-            if (x2 - x1) >= max(24, int((y2 - y1) * 1.25)):
+            if (x2 - x1) >= max(20, int((y2 - y1) * 0.65)):
                 merged_rows.append([x1, y1, x2, y2])
 
         if len(merged_rows) < 3:
@@ -2593,7 +2765,16 @@ class DetectorMixin:
             elif abs(row[0] - cur_para[0][0]) > 1.8 * med_lh and not (
                 len(cur_para) == 1 and row[0] < cur_para[0][0]
             ):
-                split = True
+                para_cx = (p_x1 + p_x2) * 0.5
+                row_cx = (row[0] + row[2]) * 0.5
+                is_centered_tail = (
+                    cur_w < (p_x2 - p_x1) * 0.85
+                    and abs(row_cx - para_cx) <= 1.2 * med_lh
+                    and row[0] >= p_x1 - 0.5 * med_lh
+                    and row[2] <= p_x2 + 0.5 * med_lh
+                )
+                if not is_centered_tail:
+                    split = True
             elif len(cur_para) >= 2:
                 base_x1 = cur_para[0][0]
                 if (
@@ -2639,7 +2820,7 @@ class DetectorMixin:
             px2 = max(r[2] for r in p)
             pw = px2 - px1
             in_prose_band = any(py2 >= by1 and py1 <= by2 for by1, by2 in band_ranges)
-            if in_prose_band and (pw >= 0.08 * img_w or len(p) >= 2):
+            if in_prose_band and (pw >= max(int(0.08 * img_w), int((py2 - py1) * 1.25)) or len(p) >= 2):
                 pr = BubbleRegion(
                     x=px1,
                     y=py1,
@@ -3293,7 +3474,21 @@ class DetectorMixin:
                 if first_mask is not None and not self._mask_covers_box(first_mask, new_x1, new_y1, new_x2, new_y2):
                     first_mask = None
                     merged_bid = -1
-                first_tmask = next((r.text_mask_pts for r in comp if r.text_mask_pts is not None), None)
+                first_tmask = None
+                if len(comp) == 1:
+                    first_tmask = comp[0].text_mask_pts
+                else:
+                    # Only keep a fragment's text_mask_pts if it spans nearly the entire merged box
+                    for r in comp:
+                        tm = getattr(r, "text_mask_pts", None)
+                        if tm is not None and len(tm) >= 3:
+                            tm_arr = np.asarray(tm, dtype=np.int32).reshape(-1, 2)
+                            if (
+                                (int(tm_arr[:, 0].max()) - int(tm_arr[:, 0].min())) >= 0.85 * max(1, new_x2 - new_x1)
+                                and (int(tm_arr[:, 1].max()) - int(tm_arr[:, 1].min())) >= 0.85 * max(1, new_y2 - new_y1)
+                            ):
+                                first_tmask = tm
+                                break
                 combined_gap_fill = " ".join(
                     getattr(r, "_gap_fill_text", "").strip()
                     for r in comp
@@ -3539,6 +3734,17 @@ class DetectorMixin:
                 dropped += 1
                 continue
 
+            if region_area >= ref_area * 0.06:
+                if img_gray_sfx is None:
+                    img_gray_sfx = np.array(image.convert("L"))
+                if self._is_incomplete_giant_display_text(img_gray_sfx, r, raw_txt, compact_txt, ref_area):
+                    print(
+                        f"[SFX Filter] Dropping incomplete/truncated giant display text: '{raw_txt[:40]}' "
+                        f"area={region_area}px ({region_area*100/ref_area:.1f}% of ref_area), bbox=({r.x},{r.y},{r.w}x{r.h})"
+                    )
+                    dropped += 1
+                    continue
+
             if r.bubble_id != -1:
                 filtered.append(r)
                 continue
@@ -3593,7 +3799,7 @@ class DetectorMixin:
                 or (cjk_count >= 3 and unique_cjk >= 3 and has_dialogue_mark and not re.search(r"([^\W_\.\…\-\—\~\〜!！?？]{1,2})\1{2,}", compact_txt))
                 or (cjk_count >= 2 and unique_cjk >= 2 and is_narrow_vertical_col and area_per_char <= 8500 and region_area <= ref_area * 0.06)
                 or (unique_cjk >= 8 and region_area <= ref_area * 0.08 and area_per_char <= 9500)
-                or (cjk_count >= 1 and len(jp_hira_chars) >= 4 and unique_jp_prose >= 6 and len(jp_prose_chars) >= 7 and region_area <= ref_area * 0.09)
+                or (cjk_count >= 1 and len(jp_hira_chars) >= 4 and unique_jp_prose >= 6 and len(jp_prose_chars) >= 7 and (region_area <= ref_area * 0.09 or area_per_char <= 2500))
                 or (has_hangul_dialogue and len(compact_txt) >= 5 and area_per_char <= 9500 and region_area <= ref_area * 0.08)
             )
             is_giant_sparse_art = (
@@ -3655,6 +3861,7 @@ class DetectorMixin:
             if (
                 region_area > ref_area * max_area_ratio
                 and eff_len <= max_sfx_len
+                and area_per_char >= 2500
                 and not is_cjk_title_banner
                 and not is_real_cjk_dialogue
             ):
@@ -3670,6 +3877,60 @@ class DetectorMixin:
         if dropped > 0:
             print(f"[SFX Filter] Kept {len(filtered)} / {len(regions)} regions (dropped {dropped}, strictness={strictness:.2f})")
         return filtered
+
+    @staticmethod
+    def _is_incomplete_giant_display_text(
+        img_gray: np.ndarray, r: BubbleRegion, raw_txt: str, compact_txt: str, ref_area: int
+    ) -> bool:
+        """
+        Return True when a giant detection (>= 6% of page) is truncated cover/display lettering
+        whose bbox slices across large glyphs or fragments OCR with '...' gaps, rather than a
+        complete speech bubble or narration box.
+        """
+        import re
+        import cv2
+
+        ih, iw = img_gray.shape[:2]
+        eff_ref_area = float(max(1, ref_area))
+        # On 2-page spreads (e.g. 1280x960, aspect 1.18..1.75), a single page is half-width;
+        # normalize cover-letter footprint against a single page so spread doubles aren't halved.
+        if 1.18 <= (iw / float(max(1, ih))) <= 1.75:
+            eff_ref_area *= 0.5
+        non_punct = re.sub(r"[\s\.\…\·\•\-\—\–\~\〜!！?？\+\(\)\[\]「」『』]+", "", compact_txt)
+        eff_chars = max(1, len(non_punct))
+        region_area = max(1, int(r.w) * int(r.h))
+        if min(int(r.w), int(r.h)) < 70 or region_area < eff_ref_area * 0.095:
+            return False
+        char_area_frac = (region_area / eff_ref_area) / float(eff_chars)
+        if char_area_frac < 0.0070:
+            return False
+
+        has_ellipsis_frag = (
+            raw_txt.count("...") >= 2
+            or raw_txt.count("…") >= 2
+            or bool(re.search(r"(?:\.{2,}|…)\s+\S+", raw_txt))
+        )
+        x1, y1 = max(1, int(r.x)), max(1, int(r.y))
+        x2, y2 = min(iw - 2, int(r.x + r.w)), min(ih - 2, int(r.y + r.h))
+        edge_cut_max = 0.0
+        if x2 > x1 and y2 > y1:
+            pad_e = 6
+            px1, py1 = max(0, x1 - pad_e), max(0, y1 - pad_e)
+            px2, py2 = min(iw, x2 + pad_e + 1), min(ih, y2 + pad_e + 1)
+            sub = img_gray[py1:py2, px1:px2]
+            gx = cv2.Sobel(sub, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(sub, cv2.CV_32F, 0, 1, ksize=3)
+            mag = np.hypot(gx, gy)
+            lx1, ly1 = x1 - px1, y1 - py1
+            lx2, ly2 = x2 - px1, y2 - py1
+            edge_cut_max = max(
+                float(np.mean(mag[ly1, lx1:lx2] > 60.0)),
+                float(np.mean(mag[ly2, lx1:lx2] > 60.0)),
+                float(np.mean(mag[ly1:ly2, lx1] > 60.0)),
+                float(np.mean(mag[ly1:ly2, lx2] > 60.0)),
+            )
+
+        return (edge_cut_max >= 0.42) or (has_ellipsis_frag and char_area_frac >= 0.012)
 
     def _apply_nuisance_filter(self, regions: List[BubbleRegion]) -> List[BubbleRegion]:
         """Drop tiny free-floating junk detections (1-2 punctuation/artifact chars)."""

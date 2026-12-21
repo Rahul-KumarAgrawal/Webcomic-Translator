@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from core.model_paths import ROOT_DIR, font_path as resolve_font_model_path
-from core.pipeline.types import BubbleRegion
+from core.pipeline.types import BubbleRegion, filter_similar_seed_labels
 
 logger = logging.getLogger("core.inpainter")
 _FONT_TLS = threading.local()
@@ -133,8 +133,8 @@ class RendererMixin:
             if draw_box_border and img_gray_arr is not None:
                 if self._has_enclosing_box_border(img_gray_arr, region.x, region.y, region.x + region.w, region.y + region.h):
                     draw_box_border = False
-                elif self._is_inside_existing_speech_bubble(
-                    img_gray_arr, region, other_regions=other_regions
+                elif getattr(region, "_box_border_cleaned", None) is None and self._is_inside_existing_speech_bubble(
+                    img_gray_arr, region, other_regions=other_regions, img_rgb=np.asarray(result)
                 ):
                     draw_box_border = False
 
@@ -158,20 +158,47 @@ class RendererMixin:
 
     @staticmethod
     def _has_enclosing_box_border(gray: np.ndarray, rx1: int, ry1: int, rx2: int, ry2: int) -> bool:
-        """Return True when at least 3 sides of an existing dark rectangular border already frame the box."""
+        """
+        Return True when at least 3 sides of an existing dark rectangular narration-box border
+        closely frame a clean uniform interior (ignoring wide panel frames over artwork/speed lines).
+        """
         img_h, img_w = gray.shape[:2]
-        if rx2 - rx1 < 12 or ry2 - ry1 < 12:
+        rw, rh = rx2 - rx1, ry2 - ry1
+        if rw < 12 or rh < 12:
             return False
+
+        # Must sit on a genuinely uniform light/white or dark/black narration box interior
+        patch = gray[max(0, ry1) : min(img_h, ry2), max(0, rx1) : min(img_w, rx2)]
+        if patch.size == 0:
+            return False
+        med = float(np.median(patch))
+        is_uniform_light = med >= 210.0 and float(np.mean(patch >= 205.0)) >= 0.60
+        is_uniform_dark = med <= 40.0 and float(np.mean(patch <= 45.0)) >= 0.60
+        if not (is_uniform_light or is_uniform_dark):
+            return False
+
         reach = 48
         sides = 0
+        # Ignore wide full-panel horizontal borders extending far beyond a narrow floating text box
+        def _is_wide_panel_row(row_y: int) -> bool:
+            if rw >= 0.60 * img_w:
+                return False
+            return float(np.mean(gray[row_y, :] < 105)) >= 0.75
+
         # Top horizontal line across [rx1:rx2]
         ty0, ty1 = max(0, ry1 - reach), max(0, ry1)
-        if ty1 - ty0 >= 2 and float(np.max(np.mean(gray[ty0:ty1, max(0, rx1) : min(img_w, rx2)] < 105, axis=1))) >= 0.80:
-            sides += 1
+        if ty1 - ty0 >= 2:
+            covs = np.mean(gray[ty0:ty1, max(0, rx1) : min(img_w, rx2)] < 105, axis=1)
+            best_i = int(np.argmax(covs))
+            if float(covs[best_i]) >= 0.80 and not _is_wide_panel_row(ty0 + best_i):
+                sides += 1
         # Bottom horizontal line across [rx1:rx2]
         by0, by1 = min(img_h, ry2), min(img_h, ry2 + reach)
-        if by1 - by0 >= 2 and float(np.max(np.mean(gray[by0:by1, max(0, rx1) : min(img_w, rx2)] < 105, axis=1))) >= 0.80:
-            sides += 1
+        if by1 - by0 >= 2:
+            covs = np.mean(gray[by0:by1, max(0, rx1) : min(img_w, rx2)] < 105, axis=1)
+            best_i = int(np.argmax(covs))
+            if float(covs[best_i]) >= 0.80 and not _is_wide_panel_row(by0 + best_i):
+                sides += 1
         # Left vertical line across [ry1:ry2]
         lx0, lx1 = max(0, rx1 - reach), max(0, rx1)
         if lx1 - lx0 >= 2 and float(np.max(np.mean(gray[max(0, ry1) : min(img_h, ry2), lx0:lx1] < 105, axis=0))) >= 0.80:
@@ -187,6 +214,7 @@ class RendererMixin:
         gray: np.ndarray,
         region: BubbleRegion,
         other_regions: Optional[List[BubbleRegion]] = None,
+        img_rgb: Optional[np.ndarray] = None,
     ) -> bool:
         """
         Return True when a seemingly 'floating' text block actually sits inside an existing
@@ -202,10 +230,19 @@ class RendererMixin:
         if rw < 10 or rh < 10:
             return False
 
-        # Only suppress box_border when the region already sits on a clean light/white bubble interior
+        # Only suppress box_border when the region already sits on a clean white speech-bubble interior
+        # (reject light-gray artwork, speed lines, window panes, vivid colored glow, or white clothing inside panels).
         patch = gray[ry1:ry2, rx1:rx2]
-        if float(np.median(patch)) < 205.0:
+        if float(np.median(patch)) < 215.0 or float(np.mean(patch >= 220.0)) < 0.55:
             return False
+        if img_rgb is not None and img_rgb.ndim == 3 and img_rgb.shape[:2] == gray.shape[:2]:
+            rgb_p = img_rgb[ry1:ry2, rx1:rx2]
+            non_ink_mask = patch >= 150.0
+            if int(np.sum(non_ink_mask)) >= 16:
+                ni_rgb = rgb_p[non_ink_mask]
+                sat = np.max(ni_rgb, axis=1).astype(np.int16) - np.min(ni_rgb, axis=1).astype(np.int16)
+                if float(np.percentile(sat, 75)) > 35.0 or float(np.mean(sat > 30)) > 0.25:
+                    return False
 
         # Check 1: Shares an uninterrupted bright white interior directly with a nearby in-bubble region
         if other_regions:
@@ -258,6 +295,7 @@ class RendererMixin:
         outline_hits = 0
         clipped_side_hits = 0
         cardinal_hits = 0
+        solid_dark_wall_hits = 0
         for idx_d, (dx, dy, sx, sy) in enumerate(dirs):
             hit_dark = False
             hit_edge = False
@@ -277,24 +315,52 @@ class RendererMixin:
                     x0, x1 = max(0, px - 1), min(img_w, px + 2)
                     if float(np.mean(gray[y0:y1, x0:x1] < 130.0)) >= 0.30:
                         hit_dark = True
+                        # Distinguish a solid dark panel wall from a thin (2-8px) bubble outline
+                        wall_dark = 0
+                        for w_step in range(step + 6, min(step + 26, max_reach + 26), 4):
+                            wx = int(round(sx + dx * w_step))
+                            wy = int(round(sy + dy * w_step))
+                            if 0 <= wx < img_w and 0 <= wy < img_h and float(gray[wy, wx]) < 115.0:
+                                wall_dark += 1
+                        if wall_dark >= 4:
+                            solid_dark_wall_hits += 1
                         break
                 elif val < 185.0:
                     stayed_white = False
-            if hit_dark:
+            if hit_dark and stayed_white:
                 outline_hits += 1
                 if idx_d < 4:
                     cardinal_hits += 1
             elif hit_edge and idx_d in (2, 3):
                 clipped_side_hits += 1
 
-        # Strongly enclosed by spiky/curved outline (either full bubble or edge-clipped shout bubble)
-        if outline_hits >= 6:
-            return True
-        if cardinal_hits >= 3 and outline_hits >= 5:
-            return True
-        if (cardinal_hits + clipped_side_hits) >= 4 and outline_hits >= 4:
-            return True
-        return False
+        enclosed = (
+            outline_hits >= 6
+            or (cardinal_hits >= 3 and outline_hits >= 5)
+            or ((cardinal_hits + clipped_side_hits) >= 4 and outline_hits >= 4)
+        )
+        if not enclosed:
+            return False
+
+        # On a solid dark background (not a thin bubble outline), reject lumpy white text-glow halos
+        # so floating text over dark panels still gets a clean box_border bubble.
+        if solid_dark_wall_hits >= 5:
+            import cv2
+
+            pad_h = 32
+            hx1, hy1 = max(0, rx1 - pad_h), max(0, ry1 - pad_h)
+            hx2, hy2 = min(img_w, rx2 + pad_h), min(img_h, ry2 + pad_h)
+            w_bin = (gray[hy1:hy2, hx1:hx2] >= 200.0).astype(np.uint8) * 255
+            cnts, _ = cv2.findContours(w_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if cnts:
+                big = max(cnts, key=cv2.contourArea)
+                area = float(cv2.contourArea(big))
+                perim = float(cv2.arcLength(big, True))
+                if area >= 100.0 and perim >= 1.0:
+                    circ = (4.0 * np.pi * area) / (perim * perim)
+                    if circ < 0.55:
+                        return False
+        return True
 
     def _detect_bubble_bg_color(self, image: Image.Image, region: BubbleRegion) -> tuple:
         """Detect the dominant RGB inside an already-inpainted bubble region."""
@@ -365,6 +431,132 @@ class RendererMixin:
         if m1 is None or m2 is None or len(m1) != len(m2) or len(m1) < 3:
             return False
         return tuple(int(v) for v in m1[0]) == tuple(int(v) for v in m2[0])
+
+    @staticmethod
+    def _clamp_interior_to_panel_borders(
+        interior: np.ndarray,
+        img_gray: Optional[np.ndarray],
+        base_x: int,
+        base_y: int,
+        region: BubbleRegion,
+    ) -> np.ndarray:
+        """
+        Zero out any part of *interior* that crosses a continuous dark horizontal or vertical
+        panel border lying outside *region.bbox* (prevents clipped bubbles from spilling into
+        white gutters or neighboring panels when a coarse mask overshoots a thin border line).
+        """
+        if img_gray is None or interior is None or not np.any(interior > 0):
+            return interior
+        bh, bw = interior.shape[:2]
+        gh, gw = img_gray.shape[:2]
+        rx1 = max(0, int(region.x))
+        ry1 = max(0, int(region.y))
+        rx2 = min(gw, int(region.x + region.w))
+        ry2 = min(gh, int(region.y + region.h))
+        if rx2 <= rx1 or ry2 <= ry1:
+            return interior
+
+        # Dark/black speech bubbles and narration boxes have dark interiors (< 100);
+        # never treat their own fill (or a solid dark panel background) as a thin panel border wall.
+        core_patch = img_gray[ry1:ry2, rx1:rx2]
+        if core_patch.size == 0 or float(np.median(core_patch)) < 120.0:
+            return interior
+
+        # Probe slightly wider than the mask so we only treat true panel borders (spanning past the box) as walls
+        x_lo = max(0, min(base_x, rx1) - 24)
+        x_hi = min(gw, max(base_x + bw, rx2) + 24)
+        y_lo = max(0, min(base_y, ry1) - 24)
+        y_hi = min(gh, max(base_y + bh, ry2) + 24)
+
+        top_margin = min(10, max(2, region.h // 8))
+        bot_margin = min(10, max(2, region.h // 8))
+        lft_margin = min(10, max(2, region.w // 8))
+        rgt_margin = min(10, max(2, region.w // 8))
+
+        def _is_panel_line_h(y_abs: int, far_dir: int) -> bool:
+            row = img_gray[y_abs, x_lo:x_hi]
+            if row.size < 20 or float(np.mean(row < 100.0)) < 0.65:
+                return False
+            # Distinguish a thin panel border from a solid black background on the far side
+            fy1 = y_abs + far_dir * 8
+            fy2 = y_abs + far_dir * 16
+            lo_f, hi_f = max(0, min(fy1, fy2)), min(gh, max(fy1, fy2) + 1)
+            if hi_f > lo_f:
+                far_band = img_gray[lo_f:hi_f, x_lo:x_hi]
+                if far_band.size >= 20 and float(np.mean(far_band >= 105.0)) < 0.25:
+                    return False
+            return True
+
+        def _is_panel_line_v(x_abs: int, far_dir: int) -> bool:
+            col = img_gray[y_lo:y_hi, x_abs]
+            if col.size < 20 or float(np.mean(col < 100.0)) < 0.65:
+                return False
+            fx1 = x_abs + far_dir * 8
+            fx2 = x_abs + far_dir * 16
+            lo_f, hi_f = max(0, min(fx1, fx2)), min(gw, max(fx1, fx2) + 1)
+            if hi_f > lo_f:
+                far_band = img_gray[y_lo:y_hi, lo_f:hi_f]
+                if far_band.size >= 20 and float(np.mean(far_band >= 105.0)) < 0.25:
+                    return False
+            return True
+
+        # Top panel border above region core
+        if base_y < ry1 + top_margin:
+            y_start = max(0, base_y)
+            y_end = min(gh, ry1 + top_margin)
+            wall_y = None
+            for y_abs in range(y_end - 1, y_start - 1, -1):
+                if _is_panel_line_h(y_abs, -1):
+                    wall_y = y_abs
+                    break
+            if wall_y is not None:
+                cut = min(bh, max(0, (wall_y + 4) - base_y))
+                if cut > 0 and cut < bh - 12:
+                    interior[:cut, :] = 0
+
+        # Bottom panel border below region core
+        if base_y + bh > ry2 - bot_margin:
+            y_start = max(0, ry2 - bot_margin)
+            y_end = min(gh, base_y + bh)
+            wall_y = None
+            for y_abs in range(y_start, y_end):
+                if _is_panel_line_h(y_abs, 1):
+                    wall_y = y_abs
+                    break
+            if wall_y is not None:
+                cut = max(0, min(bh, (wall_y - 3) - base_y))
+                if cut > 12 and cut < bh:
+                    interior[cut:, :] = 0
+
+        # Left panel border left of region core
+        if base_x < rx1 + lft_margin:
+            x_start = max(0, base_x)
+            x_end = min(gw, rx1 + lft_margin)
+            wall_x = None
+            for x_abs in range(x_end - 1, x_start - 1, -1):
+                if _is_panel_line_v(x_abs, -1):
+                    wall_x = x_abs
+                    break
+            if wall_x is not None:
+                cut = min(bw, max(0, (wall_x + 4) - base_x))
+                if cut > 0 and cut < bw - 12:
+                    interior[:, :cut] = 0
+
+        # Right panel border right of region core
+        if base_x + bw > rx2 - rgt_margin:
+            x_start = max(0, rx2 - rgt_margin)
+            x_end = min(gw, base_x + bw)
+            wall_x = None
+            for x_abs in range(x_start, x_end):
+                if _is_panel_line_v(x_abs, 1):
+                    wall_x = x_abs
+                    break
+            if wall_x is not None:
+                cut = max(0, min(bw, (wall_x - 3) - base_x))
+                if cut > 12 and cut < bw:
+                    interior[:, cut:] = 0
+
+        return interior
 
     @staticmethod
     def _build_bubble_row_spans(
@@ -474,7 +666,16 @@ class RendererMixin:
                     n_cl, lbl_cl = cv2.connectedComponents(clean_bin, connectivity=8)
                     if n_cl > 1:
                         seed_sub = lbl_cl[ry0 - py1 : ry1 - py1, rx0 - px1 : rx1 - px1]
-                        seed_ids = [int(l) for l in np.unique(seed_sub) if l > 0]
+                        ins_sx = max(0, min(6, (rx1 - rx0) // 8))
+                        ins_sy = max(0, min(6, (ry1 - ry0) // 8))
+                        seed_roi = lbl_cl[
+                            (ry0 - py1) + ins_sy : max((ry0 - py1) + ins_sy + 1, (ry1 - py1) - ins_sy),
+                            (rx0 - px1) + ins_sx : max((rx0 - px1) + ins_sx + 1, (rx1 - px1) - ins_sx),
+                        ]
+                        seed_ids = [int(l) for l in np.unique(seed_roi) if l > 0]
+                        if not seed_ids:
+                            seed_ids = [int(l) for l in np.unique(seed_sub) if l > 0]
+                        seed_ids = filter_similar_seed_labels(lbl_cl, g_sub, seed_ids, min_area_frac=0.20, luma_tol=20.0)
                         if seed_ids:
                             real_int = np.isin(lbl_cl, seed_ids).astype(np.uint8) * 255
                             i_sub = interior[py1 - base_y : py2 - base_y, px1 - base_x : px2 - base_x]
@@ -593,17 +794,8 @@ class RendererMixin:
                             interior[(reg_box_m > 0) & non_border] = 255
                             if reg_ly1 + 8 < bh:
                                 interior[reg_ly1 + 8 :, :] = 0
-            seam_range = getattr(region, "_seam_y_range", None)
-            if seam_range is not None:
-                keep_top, keep_bottom = seam_range
-                seam_pad = 8
-                clamp_top = max(0, (int(keep_top) + seam_pad) - base_y)
-                clamp_bot = min(bh, (int(keep_bottom) - seam_pad) - base_y)
-                if clamp_bot - clamp_top >= max(24, int(region.h * 0.55)):
-                    if clamp_top > 0:
-                        interior[:clamp_top, :] = 0
-                    if clamp_bot < bh:
-                        interior[clamp_bot:, :] = 0
+            # Always clamp interior strictly inside continuous panel borders (even if mask refinement fell back)
+            interior = RendererMixin._clamp_interior_to_panel_borders(interior, img_gray, base_x, base_y, region)
 
             if np.max(interior) == 0:
                 return None
@@ -681,17 +873,30 @@ class RendererMixin:
                                 break
 
                     if not strictly_vertical_stack:
-                        # For horizontally side-by-side connected/figure-8 bubbles sharing one mask,
-                        # find the real narrowest vertical neck column between adjacent text boxes so neither overflows.
+                        # Only use a pure vertical neck cut when two bubbles are genuinely side-by-side
+                        # horizontally; diagonal/overlapping figure-8 lobes use 2D Voronoi so neither lobe
+                        # creeps vertically into the other or gets its own horizontal width sliced off.
+                        used_neck_cut = False
                         if len(same_group) == 2:
                             lr, rr = sorted(same_group, key=lambda r: r.x + r.w * 0.5)
-                            l_cx = lr.x + lr.w * 0.5
-                            r_cx = rr.x + rr.w * 0.5
-                            l_cy = lr.y + lr.h * 0.5
-                            r_cy = rr.y + rr.h * 0.5
-                            if abs(r_cx - l_cx) >= max(24, abs(r_cy - l_cy) * 0.85):
-                                x_lo = max(0, int(round(min(lr.x + lr.w, rr.x) - base_x)) - 8)
-                                x_hi = min(bw - 1, int(round(max(lr.x + lr.w, rr.x) - base_x)) + 8)
+                            l_cx, l_cy = lr.x + lr.w * 0.5, lr.y + lr.h * 0.5
+                            r_cx, r_cy = rr.x + rr.w * 0.5, rr.y + rr.h * 0.5
+                            h_ov = min(lr.x + lr.w, rr.x + rr.w) - max(lr.x, rr.x)
+                            v_ov = min(lr.y + lr.h, rr.y + rr.h) - max(lr.y, rr.y)
+                            is_horiz_pair = (
+                                abs(r_cx - l_cx) >= max(24, abs(r_cy - l_cy) * 1.80)
+                                and h_ov < min(lr.w, rr.w) * 0.45
+                                and v_ov > min(lr.h, rr.h) * 0.20
+                            )
+                            if is_horiz_pair:
+                                x_lo = max(
+                                    int(round(l_cx - base_x)) + 4,
+                                    int(round(min(lr.x + lr.w, rr.x) - base_x)) - 8,
+                                )
+                                x_hi = min(
+                                    int(round(r_cx - base_x)) - 4,
+                                    int(round(max(lr.x + lr.w, rr.x) - base_x)) + 8,
+                                )
                                 if x_hi <= x_lo:
                                     x_lo = max(0, int(round(l_cx - base_x)) + 4)
                                     x_hi = min(bw - 1, int(round(r_cx - base_x)) - 4)
@@ -699,7 +904,9 @@ class RendererMixin:
                                     col_heights = np.sum(interior[:, x_lo : x_hi + 1] > 0, axis=0)
                                     min_h_col = int(np.min(col_heights))
                                     cand_cols = np.flatnonzero(col_heights == min_h_col)
-                                    neck_x = x_lo + int(cand_cols[len(cand_cols) // 2])
+                                    mid_x_est = ((l_cx + r_cx) * 0.5 - base_x) - x_lo
+                                    best_col = min(cand_cols, key=lambda cc: abs(float(cc) - mid_x_est))
+                                    neck_x = x_lo + int(best_col)
                                     seam_pad = 4
                                     if region is lr:
                                         if neck_x - seam_pad < bw:
@@ -707,23 +914,12 @@ class RendererMixin:
                                     else:
                                         if neck_x + seam_pad > 0:
                                             interior[:, : min(bw, neck_x + seam_pad)] = 0
-                                    partitioned_2d = True
-                                else:
-                                    partitioned_2d = True
-                                    for o in same_group:
-                                        if o is not region:
-                                            interior[_voronoi_cut_mask(o)] = 0
-                            else:
-                                partitioned_2d = True
-                                for o in same_group:
-                                    if o is not region:
-                                        interior[_voronoi_cut_mask(o)] = 0
-                        else:
-                            partitioned_2d = True
+                                    used_neck_cut = True
+                        partitioned_2d = True
+                        if not used_neck_cut:
                             for o in same_group:
-                                if o is region:
-                                    continue
-                                interior[_voronoi_cut_mask(o)] = 0
+                                if o is not region:
+                                    interior[_voronoi_cut_mask(o)] = 0
                     else:
                         # Partition vertically stacked figure-8 bubbles at the true narrowest pinch row (neck)
                         # between adjacent lobes so horizontal English gets the full width of EACH bubble lobe.
@@ -801,7 +997,14 @@ class RendererMixin:
                             cv2.fillPoly(oth_mask, [op - np.array([base_x, base_y], dtype=np.int32)], 255)
                             cut_oth = (oth_mask > 0) & (d2_oth <= d2_self + 36)
                             ocx_w, ocy_w = other.x + other.w * 0.5, other.y + other.h * 0.5
-                            if abs(acx - ocx_w) >= max(24, min(region.w, other.w) * 0.60) and abs(acx - ocx_w) >= abs(acy - ocy_w) * 0.50:
+                            h_ov_d = min(ax2, ox2) - max(ax1, ox1)
+                            v_ov_d = min(ay2, oy2) - max(ay1, oy1)
+                            if (
+                                abs(acx - ocx_w) >= max(24, min(region.w, other.w) * 0.60)
+                                and abs(acx - ocx_w) >= abs(acy - ocy_w) * 1.80
+                                and h_ov_d < min(region.w, other.w) * 0.45
+                                and v_ov_d > min(region.h, other.h) * 0.20
+                            ):
                                 mid_x = (acx + ocx_w) * 0.5
                                 x_cut = (gx_grid >= mid_x - 3) if acx < ocx_w else (gx_grid <= mid_x + 3)
                                 cut_oth = cut_oth | ((oth_mask > 0) & x_cut)
@@ -835,17 +1038,8 @@ class RendererMixin:
                 # Note: `interior` is already refined to the real bubble/box via `clean_bin` and partitioned
                 # via Voronoi + connected-component filtering above, so do NOT clamp tall boxes down to `region.bbox`.
 
-            seam_range = getattr(region, "_seam_y_range", None)
-            if seam_range is not None:
-                keep_top, keep_bottom = seam_range
-                seam_pad = 8
-                clamp_top = max(0, (int(keep_top) + seam_pad) - base_y)
-                clamp_bot = min(bh, (int(keep_bottom) - seam_pad) - base_y)
-                if clamp_bot - clamp_top >= max(24, int(region.h * 0.55)):
-                    if clamp_top > 0:
-                        interior[:clamp_top, :] = 0
-                    if clamp_bot < bh:
-                        interior[clamp_bot:, :] = 0
+            # Always clamp interior strictly inside continuous panel borders (even if mask refinement fell back)
+            interior = RendererMixin._clamp_interior_to_panel_borders(interior, img_gray, base_x, base_y, region)
 
             if np.max(interior) == 0:
                 return None
@@ -962,15 +1156,23 @@ class RendererMixin:
                 break
         if max_k < 4:
             return None
-        # Prefer a clean syllable boundary near max_k (vowel -> single consonant -> vowel, or double consonant)
+        # Prefer a clean syllable boundary near max_k (vowel -> single consonant -> vowel, or double consonant),
+        # and avoid slicing inside consonant digraphs (e.g. "gh", "th", "ch", "sh").
         vowels = set("aeiouyAEIOUY")
+        digraphs = {"ch", "sh", "th", "ph", "wh", "gh", "ck", "qu", "ng"}
         best_k = max_k
         for k in range(max_k, max(3, max_k - 4), -1):
+            pair = tok[k - 1 : k + 1].lower()
+            if pair in digraphs:
+                continue
             if k + 1 < len(tok) and tok[k - 1] in vowels and tok[k] not in vowels and (
                 tok[k + 1] in vowels or tok[k] == tok[k + 1]
             ):
                 best_k = k
                 break
+        else:
+            if tok[best_k - 1 : best_k + 1].lower() in digraphs and best_k > 4:
+                best_k -= 1
         return tok[:best_k] + "-", tok[best_k:]
 
     def _layout_text_in_region(
@@ -1162,7 +1364,8 @@ class RendererMixin:
 
         # Anti-orphan balanced line wrap: if >=2 lines fit and the last line is much shorter
         # than the widest line (ugly single-word orphan), rebalance lines for natural bubble fill.
-        if fits and len(placed) >= 2 and len(words) >= 3:
+        has_split_hyphen = allow_word_split and any(ln.endswith("-") for ln, _, _, _ in placed)
+        if fits and len(placed) >= 2 and len(words) >= 3 and not has_split_hyphen:
             target_n = len(placed)
             line_widths = [self._get_mixed_textlength(ln, font, emoji_font, draw) for ln, _, _, _ in placed]
             max_lw = max(line_widths) if line_widths else 1.0
@@ -1172,7 +1375,7 @@ class RendererMixin:
                 bal_cap = max(last_lw + 1, (total_w / target_n) * 1.18)
                 if bal_cap < max_lw * 0.92:
                     bal_lines = []
-                    cur_ry_b = max(top_ry, top_ry + (usable_h - target_n * line_h) // 2)
+                    cur_ry_b = placed[0][3]
                     b_idx = 0
                     bal_ok = True
                     while b_idx < len(words):
@@ -1299,30 +1502,11 @@ class RendererMixin:
                 split_size = split_centered if (
                     split_centered is not None and (split_any is None or split_centered >= int(split_any * center_ratio))
                 ) else (split_any or whole_size)
-                if split_size > whole_size:
+                # Only hyphenate words when it meaningfully rescues readability (not to squeeze 2-3px onto already large text)
+                if split_size >= whole_size + 4 and (whole_size < 24 or split_size >= int(round(whole_size * 1.18))):
                     region._allow_word_split = True
                     return split_size
         return whole_size
-
-    def _wrap_text(
-        self, text: str, font: ImageFont.FreeTypeFont, max_w: int, draw: ImageDraw.ImageDraw
-    ) -> List[str]:
-        words = text.split()
-        lines: List[str] = []
-        current = ""
-
-        for word in words:
-            test = (current + " " + word).strip()
-            if draw.textlength(test, font=font) <= max_w:
-                current = test
-            else:
-                if current:
-                    lines.append(current)
-                current = word
-
-        if current:
-            lines.append(current)
-        return lines or [text]
 
     def _load_emoji_font(self, size: int) -> ImageFont.FreeTypeFont:
         cache = getattr(_FONT_TLS, "fonts", None)
@@ -1496,16 +1680,30 @@ class RendererMixin:
                     region, text, font, emoji_font, draw, row_spans=None, force_all=True, allow_word_split=True
                 )
 
-        # Strictly clamp each line inside its own row_spans bounds so no line creeps into a neighbor bubble
+        # Strictly clamp each line inside its own row_spans bounds (BOTH horizontally AND vertically)
+        # so no line creeps into a neighbor bubble or across a panel border.
         if row_spans is not None and placements:
             rs_bx = row_spans["base_x"]
             rs_by = row_spans["base_y"]
             rs_rows = row_spans["rows"]
             rs_top = row_spans["top"]
             rs_bot = row_spans["bottom"]
+            abs_top = rs_by + rs_top
+            abs_bot = rs_by + rs_bot
             lh = max(font_size + 2, int(round(font_size * 1.12)))
+            # Shift entire block vertically if any line escaped above abs_top or below abs_bot
+            min_y = min(py for _, _, py in placements)
+            max_y = max(py + lh for _, _, py in placements)
+            shift_y = 0
+            if max_y > abs_bot:
+                shift_y -= (max_y - abs_bot)
+            if min_y + shift_y < abs_top:
+                shift_y += (abs_top - (min_y + shift_y))
+            if shift_y != 0:
+                placements = [(line, lx, ly + shift_y) for line, lx, ly in placements]
             clamped_rs = []
             for line, lx, ly in placements:
+                ly = max(abs_top, min(ly, max(abs_top, abs_bot - lh)))
                 lw = int(self._get_mixed_textlength(line, font, emoji_font, draw))
                 r0 = max(rs_top, min(rs_bot - 1, ly - rs_by))
                 r1 = max(r0 + 1, min(rs_bot, r0 + lh))

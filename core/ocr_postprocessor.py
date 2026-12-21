@@ -118,20 +118,10 @@ def is_garbage_ocr_text(text: str, conf: float = 1.0, in_bubble: bool = True) ->
     if not in_bubble and re.fullmatch(r"(?:[pP]\.?\s*)?[0-9]{1,3}", compact):
         return True
 
-    # Repeated identical non-meaningful strokes (e.g. "III", "lll", "ーーー", "っっっ", "。。。")
-    core_no_punct = re.sub(r"[\.\…!！?？~〜\-—–_,]+", "", compact)
+    # Pure punctuation-only fragments (allow !, ?, ... inside speech bubbles)
+    core_no_punct = re.sub(r"[\.\…!！?？~〜\-—–_,，。、；：]+", "", compact)
     if not core_no_punct:
         if not in_bubble or not any(c in compact for c in "!！?？…."):
-            return True
-    elif len(core_no_punct) >= 3 and len(set(core_no_punct.upper())) == 1:
-        ch0 = core_no_punct[0]
-        # Keep genuine expressive vocalizations/screams inside speech bubbles (e.g. あああ!, 啊啊啊!, 哈哈哈!, 으아아!)
-        if ch0 in "はハふフへヘほホあアえエおオうウ啊哈呀哦呜嗯唔唔嘿呵唉":
-            if in_bubble:
-                pass
-            elif ch0 not in "はハふフへヘほホあアえエおオうウ":
-                return True
-        else:
             return True
 
     # Low-confidence single/two-char clutter (e.g. bubble border read as "1", "I", "4", "V")
