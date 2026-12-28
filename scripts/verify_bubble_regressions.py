@@ -295,8 +295,16 @@ def test_incomplete_giant_cover_text_dropped():
     img2 = np.full((600, 600, 3), 255, dtype=np.uint8)
     cv2.rectangle(img2, (50, 50), (350, 260), (0, 0, 0), -1)
     r_ok = BubbleRegion(65, 65, 270, 180, source_text="学生時代に私を犯していた三人のうちの一人が夫の上司になってしまいました", confidence=0.92, bubble_id=0)
+    # Also catch giant unbubbled multi-row cover banners where the top headline row slices through a box edge
+    cover_banner = np.full((1920, 1280, 3), 250, dtype=np.uint8)
+    for y in range(30, 210, 22):
+        cv2.line(cover_banner, (120, y), (1140, y), (15, 15, 15), 8)
+    r_banner = BubbleRegion(
+        176, 25, 900, 524, source_text="家さんが呼んでる山田、退路を断たれていることに気付", confidence=0.0, bubble_id=-1
+    )
     assert len(inp._apply_sfx_strictness_filter(Image.fromarray(img), [r_cut])) == 0
     assert len(inp._apply_sfx_strictness_filter(Image.fromarray(spread), [r_spread_cut])) == 0
+    assert len(inp._apply_sfx_strictness_filter(Image.fromarray(cover_banner), [r_banner])) == 0
     assert len(inp._apply_sfx_strictness_filter(Image.fromarray(img2), [r_ok])) == 1
     print("[PASS] 15. incomplete giant cover text dropped (single + 2-page spread), large narration box kept")
 
@@ -502,6 +510,213 @@ def test_starburst_tip_match_and_dark_uniform_mask_kept():
     print("[PASS] 24. starburst bubble match & dark uniform oval mask preserved")
 
 
+def test_unowned_figure8_lobe_isolated():
+    """Single-region figure-8 bubble must isolate unowned secondary lobe via DT saddle Voronoi cut."""
+    img = np.full((1300, 900), 255, dtype=np.uint8)
+    cv2.circle(img, (585, 765), 100, 0, 5)
+    cv2.circle(img, (455, 990), 180, 0, 5)
+    cv2.circle(img, (585, 765), 95, 255, -1)
+    cv2.circle(img, (455, 990), 175, 255, -1)
+    m_f8 = np.zeros_like(img)
+    cv2.circle(m_f8, (585, 765), 97, 255, -1)
+    cv2.circle(m_f8, (455, 990), 177, 255, -1)
+    cnts, _ = cv2.findContours(m_f8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    pts = cnts[0].reshape(-1, 2).tolist()
+    r = BubbleRegion(
+        355,
+        935,
+        210,
+        120,
+        "src",
+        translated_text="Fine, if we fall short, so be it!",
+        bubble_id=0,
+        mask_pts=pts,
+        is_bubble_text=True,
+    )
+    inp = _new_inpainter()
+    rs = inp._build_bubble_row_spans(r, use_full_bubble=True, other_regions=[r], img_w=900, img_gray=img)
+    assert rs is not None, "Expected valid row spans for single-region figure-8 bubble"
+    top_y = rs["base_y"] + rs["top"]
+    bot_y = rs["base_y"] + rs["bottom"]
+    assert top_y >= 820, f"Text crept into unowned top lobe: top_y={top_y}"
+    assert bot_y <= 1170, f"Unexpected bottom overflow: bot_y={bot_y}"
+    print("[PASS] 25. single-region figure-8 isolates unowned secondary lobe")
+
+
+def test_hairy_starburst_bubble_mask_no_outline_leak():
+    """Hairy spiky bubbles with overshooting/clipped mask_pts must erode and seal spikes cleanly."""
+    img = np.full((500, 500, 3), 255, dtype=np.uint8)
+    img[220:, 20:] = (20, 15, 15)
+    cx, cy, rad = 250, 220, 130
+    for deg in range(0, 360, 2):
+        ang = np.deg2rad(deg)
+        x0, y0 = int(round(cx + (rad - 2) * np.cos(ang))), int(round(cy + (rad - 2) * np.sin(ang)))
+        x1, y1 = int(round(cx + (rad + 22) * np.cos(ang))), int(round(cy + (rad + 22) * np.sin(ang)))
+        cv2.line(img, (x0, y0), (x1, y1), (10, 10, 10), 2)
+    cv2.circle(img, (cx, cy), rad - 1, (255, 255, 255), -1)
+    cv2.putText(img, "NO!", (205, 232), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (10, 10, 10), 4)
+    ox1, oy1, ox2, oy2 = cx - rad - 18, cy - rad - 18, cx + rad + 35, cy + rad + 28
+    overshoot_pts = [[ox1, oy1], [ox2, oy1], [ox2, oy2], [ox1, oy2]]
+    r = BubbleRegion(195, 195, 110, 55, "src", translated_text="NO!", bubble_id=0, mask_pts=overshoot_pts, is_bubble_text=True)
+
+    inp = _new_inpainter(inpaint_engine="lama")
+    m = inp._build_inpaint_mask(Image.fromarray(img), [r])
+    yy, xx = np.ogrid[:500, :500]
+    outside_ring = np.hypot(xx - cx, yy - cy) > (rad + 2)
+    assert int(np.sum((m > 0) & outside_ring)) == 0, "Inpaint mask leaked outside hairy bubble ring"
+    assert float(np.mean(m[r.y : r.y + r.h, r.x : r.x + r.w] > 0)) >= 0.95, "Text box inside hairy bubble not masked"
+
+    img_solid = img.copy()
+    inp_solid = _new_inpainter(inpaint_engine="solid")
+    inp_solid._clean_region_np(img_solid, r, [r])
+    changed_out = np.any(np.abs(img_solid.astype(np.int16) - img.astype(np.int16)) > 20, axis=2) & outside_ring
+    assert int(np.sum(changed_out)) == 0, "Solid clean leaked outside hairy bubble ring"
+    print("[PASS] 26. hairy spiky bubble mask erodes clipped edges & seals spike barrier")
+
+
+def test_fake_artwork_burst_sfx_rejected():
+    """Giant jagged colored artwork bursts with repeated SFX must not keep bubble_id or pass SFX filter."""
+    rng = np.random.default_rng(7)
+    img = rng.integers(25, 65, size=(1680, 970, 3), dtype=np.uint8)
+    # Jagged (< 0.30 circularity) polygon enclosing (0..440, 632..1428) over mixed red/black artwork
+    pts_list = []
+    cx, cy = 230, 1020
+    for k in range(36):
+        ang = 2.0 * np.pi * k / 36.0
+        r_pt = 460.0 if (k % 2 == 0) else 320.0
+        px = max(0, min(969, int(round(cx + r_pt * 0.95 * np.cos(ang)))))
+        py = max(0, min(1679, int(round(cy + r_pt * 1.10 * np.sin(ang)))))
+        pts_list.append([px, py])
+    pts_burst = np.array(pts_list, dtype=np.int32)
+    # Paint heterogeneous red/dark artwork + high-contrast brush strokes (no uniform bubble fill)
+    for gy in range(600, 1480, 40):
+        col = (195, 40, 40) if ((gy // 40) % 2 == 0) else (35, 30, 35)
+        cv2.rectangle(img, (0, gy), (520, gy + 38), col, -1)
+    cv2.fillPoly(img, [np.array([[10, 640], [220, 720], [160, 1360], [10, 1360]], dtype=np.int32)], (245, 245, 245))
+    cv2.circle(img, (260, 900), 130, (20, 20, 25), -1)
+
+    det = _new_inpainter(content_mode="manhwa", sfx_strictness=0.55)
+    bid, mpts = det._match_bubble_for_box(0, 632, 440, 796, [pts_burst], img_np=img)
+    assert bid == -1 and mpts is None, f"Fake jagged colored burst mask should be rejected, got bid={bid}"
+
+    reg = BubbleRegion(
+        0,
+        632,
+        440,
+        796,
+        "嗷嗷嗷!!",
+        confidence=0.0,
+        bubble_id=0,
+        mask_pts=pts_burst.tolist(),
+        is_bubble_text=True,
+    )
+    kept = det._apply_sfx_strictness_filter(Image.fromarray(img), [reg])
+    assert len(kept) == 0, f"Giant burst repeated SFX should be dropped by SFX filter, kept={kept}"
+    print("[PASS] 27. fake jagged artwork burst mask rejected & giant repeated SFX dropped")
+
+
+def test_dark_cover_title_jagged_mask_rejected():
+    """Jagged cover-title masks darker than exterior artwork must not be treated as translucent bubbles."""
+    rng = np.random.default_rng(11)
+    img = rng.integers(135, 165, size=(1787, 1280, 3), dtype=np.uint8)
+    # Jagged vertical cover strip (< 0.30 circ) with dark/mixed artwork stripes inside
+    pts_list = [[0, 90]]
+    for y in range(110, 1000, 40):
+        pts_list.append([295 if (y // 40) % 2 == 0 else 160, y])
+    pts_list.append([0, 1020])
+    pts = np.array(pts_list, dtype=np.int32)
+    for y in range(90, 1020, 40):
+        col = (35, 38, 42) if ((y // 40) % 2 == 0) else (125, 128, 134)
+        cv2.rectangle(img, (0, y), (300, y + 38), col, -1)
+    det = _new_inpainter(content_mode="manga", sfx_strictness=0.50)
+    reg = BubbleRegion(
+        12, 99, 211, 834, "こっそりと堂", confidence=0.0, bubble_id=0, mask_pts=pts.tolist(), is_bubble_text=True
+    )
+    kept = det._apply_sfx_strictness_filter(Image.fromarray(img), [reg])
+    assert len(kept) == 0, f"Giant dark cover title strip should be dropped, kept={kept}"
+    print("[PASS] 28. dark cover-title jagged mask rejected & dropped by SFX filter")
+
+
+def test_tapered_bubble_no_exterior_seed_or_margin_leak():
+    """Tapered/narrow bubbles must not pick up exterior white background from bbox corners, page edges, or blind widening."""
+    inp = _new_inpainter(content_mode="manga")
+
+    # 1. Tall tapered white oval near right edge whose rectangular bbox corner pokes out into white margin below
+    img = np.full((600, 320, 3), 255, dtype=np.uint8)
+    # Dark left artwork + dark horizontal bar at y=545 bounding the exterior white margin below the bubble
+    img[:, :180] = (40, 40, 40)
+    img[545:560, 180:] = (20, 20, 20)
+    cv2.ellipse(img, (245, 200), (42, 180), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(img, (245, 200), (42, 180), 0, 0, 360, (15, 15, 15), 4)
+    angles = np.linspace(0, 2 * np.pi, 32, endpoint=False)
+    poly = np.stack([245 + 42 * np.cos(angles), 200 + 180 * np.sin(angles)], axis=1).astype(np.int32).tolist()
+    r1 = BubbleRegion(
+        208, 30, 76, 355, "src",
+        translated_text="S-sorry, I was just thinking about something else...",
+        bubble_id=0, mask_pts=poly, is_bubble_text=True,
+    )
+    gray = np.mean(img.astype(np.float32), axis=2)
+    rs1 = inp._build_bubble_row_spans(r1, use_full_bubble=True, img_w=320, img_gray=gray, content_mode="manga")
+    assert rs1 is not None
+    assert rs1["base_y"] + rs1["bottom"] <= 390, f"Row spans leaked below bubble into margin: bot={rs1['base_y'] + rs1['bottom']}"
+    rendered1 = np.array(inp.render_text(Image.fromarray(img), [r1]))
+    # Region below bubble (y=400..540) must remain completely untouched white
+    below_diff = int(np.sum(np.max(np.abs(rendered1[400:540, 185:].astype(int) - img[400:540, 185:].astype(int)), axis=2) > 10))
+    assert below_diff == 0, f"Text rendered outside bubble below y=400: {below_diff} px"
+
+    # 2. Bubble not touching left page edge (x=65) with open left side must not expand to x=0
+    img2 = np.full((340, 300, 3), 255, dtype=np.uint8)
+    cv2.line(img2, (65, 60), (220, 60), (15, 15, 15), 4)
+    cv2.line(img2, (220, 60), (220, 270), (15, 15, 15), 4)
+    cv2.line(img2, (65, 270), (220, 270), (15, 15, 15), 4)
+    poly2 = [[65, 60], [220, 60], [220, 270], [65, 270]]
+    r2 = BubbleRegion(85, 80, 115, 170, "src", translated_text="HELLO", bubble_id=0, mask_pts=poly2, is_bubble_text=True)
+    rs2 = inp._build_bubble_row_spans(r2, use_full_bubble=True, img_w=300, img_gray=np.mean(img2.astype(np.float32), axis=2), content_mode="manga")
+    assert rs2 is not None and rs2["base_x"] >= 60, f"Expansion leaked to page edge: base_x={rs2['base_x'] if rs2 else None}"
+
+    # 3. Maskless narrow speech bubble must not blindly expand horizontally past its dark borders
+    img3 = np.full((320, 300, 3), 210, dtype=np.uint8)
+    cv2.ellipse(img3, (150, 160), (42, 115), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(img3, (150, 160), (42, 115), 0, 0, 360, (15, 15, 15), 4)
+    r3 = BubbleRegion(112, 60, 76, 200, "src", translated_text="SOMEHOW EMBARRASSING...", bubble_id=0, mask_pts=None, is_bubble_text=True)
+    rs3 = inp._build_bubble_row_spans(r3, use_full_bubble=True, img_w=300, img_gray=np.mean(img3.astype(np.float32), axis=2), content_mode="manga")
+    assert rs3 is None, f"Maskless true speech bubble should not blindly expand horizontally: {rs3}"
+    print("[PASS] 29. tapered bubble no exterior seed, page-edge leak, or maskless bubble overflow")
+
+
+def test_narrow_tall_manga_bubble_long_word_split_sizing():
+    """Tall narrow manga bubbles with 8-14 letter bottleneck words must split cleanly and scale up instead of staying tiny."""
+    inp = _new_inpainter(content_mode="manga")
+    img = np.full((320, 200, 3), 255, dtype=np.uint8)
+    angles = np.linspace(0, 2 * np.pi, 32, endpoint=False)
+    poly = np.stack([100 + 52 * np.cos(angles), 160 + 135 * np.sin(angles)], axis=1).astype(np.int32).tolist()
+    r1 = BubbleRegion(
+        56, 35, 88, 250, "src",
+        translated_text="All female students will participate!",
+        bubble_id=0, mask_pts=poly, is_bubble_text=True,
+    )
+    r2 = BubbleRegion(
+        56, 35, 88, 250, "src",
+        translated_text="I share this responsibility too!",
+        bubble_id=0, mask_pts=poly, is_bubble_text=True,
+    )
+    r3 = BubbleRegion(
+        68, 45, 64, 210, "src",
+        translated_text="Wonderful!",
+        bubble_id=0, mask_pts=np.stack([100 + 36 * np.cos(angles), 150 + 110 * np.sin(angles)], axis=1).astype(np.int32).tolist(),
+        is_bubble_text=True,
+    )
+    gray = np.mean(img.astype(np.float32), axis=2)
+    font_path = inp.cfg["default_font"]["family"]
+    for reg, min_sz in [(r1, 14), (r2, 18), (r3, 12)]:
+        rs = inp._build_bubble_row_spans(reg, use_full_bubble=True, img_w=200, img_gray=gray, content_mode="manga")
+        sz = inp._auto_font_size(reg, reg.translated_text, font_path, row_spans=rs, content_mode="manga")
+        assert sz >= min_sz and getattr(reg, "_allow_word_split", False), (
+            f"Expected word-split sizing >= {min_sz} for {reg.translated_text!r}, got sz={sz} split={getattr(reg, '_allow_word_split', False)}"
+        )
+    print("[PASS] 30. narrow tall manga bubbles split bottleneck words and scale up")
+
+
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONUTF8", "1")
     test_maskless_white_oval()
@@ -528,4 +743,10 @@ if __name__ == "__main__":
     test_colored_gradient_bubble_preserves_gradient()
     test_skip_inpaint_guards_in_build_mask_and_rerender_clean()
     test_starburst_tip_match_and_dark_uniform_mask_kept()
-    print("\nALL 24 SHARED REGRESSION TESTS PASSED!")
+    test_unowned_figure8_lobe_isolated()
+    test_hairy_starburst_bubble_mask_no_outline_leak()
+    test_fake_artwork_burst_sfx_rejected()
+    test_dark_cover_title_jagged_mask_rejected()
+    test_tapered_bubble_no_exterior_seed_or_margin_leak()
+    test_narrow_tall_manga_bubble_long_word_split_sizing()
+    print("\nALL 30 SHARED REGRESSION TESTS PASSED!")

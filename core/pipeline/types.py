@@ -131,3 +131,32 @@ def filter_similar_seed_labels(
         )
     ]
     return filtered or seed_ids
+
+
+def erode_roi_mask(
+    mask: np.ndarray,
+    kernel: np.ndarray,
+    bx1: int,
+    by1: int,
+    bx2: int,
+    by2: int,
+    img_w: int,
+    img_h: int,
+) -> np.ndarray:
+    """Erode a tight ROI mask against 0 on interior edges while preserving page-clipped edges."""
+    import cv2
+
+    mp = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    if by1 <= 0:
+        mp[0, 1:-1] = mp[1, 1:-1]
+    if by2 >= img_h:
+        mp[-1, 1:-1] = mp[-2, 1:-1]
+    if bx1 <= 0:
+        mp[1:-1, 0] = mp[1:-1, 1]
+    if bx2 >= img_w:
+        mp[1:-1, -1] = mp[1:-1, -2]
+    mp[0, 0] = mp[0, 1] if by1 <= 0 else (mp[1, 0] if bx1 <= 0 else 0)
+    mp[0, -1] = mp[0, -2] if by1 <= 0 else (mp[1, -1] if bx2 >= img_w else 0)
+    mp[-1, 0] = mp[-1, 1] if by2 >= img_h else (mp[-2, 0] if bx1 <= 0 else 0)
+    mp[-1, -1] = mp[-1, -2] if by2 >= img_h else (mp[-2, -1] if bx2 >= img_w else 0)
+    return cv2.erode(mp, kernel, borderType=cv2.BORDER_REPLICATE)[1:-1, 1:-1]

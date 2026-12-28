@@ -689,9 +689,10 @@ class DetectorMixin:
 
         self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
         if all_bubbles:
+            img_np_c = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
             for r in regions:
                 bubble_id, this_mask_pts = self._match_bubble_for_box(
-                    r.x, r.y, r.x + r.w, r.y + r.h, all_bubbles
+                    r.x, r.y, r.x + r.w, r.y + r.h, all_bubbles, img_np=img_np_c
                 )
                 r.bubble_id = bubble_id
                 r.mask_pts = this_mask_pts
@@ -1326,7 +1327,7 @@ class DetectorMixin:
         regions: List[BubbleRegion] = []
         next_fallback_id = len(all_bubbles) + 1000
         for score, cid, (x1, y1, x2, y2) in kept_texts:
-            bubble_id, this_mask_pts = self._match_bubble_for_box(x1, y1, x2, y2, all_bubbles)
+            bubble_id, this_mask_pts = self._match_bubble_for_box(x1, y1, x2, y2, all_bubbles, img_np=img_np)
             if bubble_id != -1 and cid == 1 and this_mask_pts is not None:
                 if self._mask_ink_coverage(img_np, this_mask_pts, x1, y1, x2, y2) < 0.90:
                     bubble_id = -1
@@ -1513,9 +1514,12 @@ class DetectorMixin:
             )
         if not y11_bubbles:
             return
+        img_np_y11 = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
         upgraded = 0
         for r in regions:
-            bid_y, mpts_y = self._match_bubble_for_box(r.x, r.y, r.x + r.w, r.y + r.h, y11_bubbles)
+            bid_y, mpts_y = self._match_bubble_for_box(
+                r.x, r.y, r.x + r.w, r.y + r.h, y11_bubbles, img_np=img_np_y11
+            )
             if bid_y != -1 and mpts_y is not None:
                 r.bubble_id = bid_y
                 r.mask_pts = mpts_y
@@ -1547,9 +1551,17 @@ class DetectorMixin:
         return mask_covers_box(mask_pts, x1, y1, x2, y2, min_span=min_span, min_edge_frac=min_edge_frac)
 
     @staticmethod
-    def _match_bubble_for_box(x1: int, y1: int, x2: int, y2: int, all_bubbles: list) -> tuple:
+    def _match_bubble_for_box(
+        x1: int, y1: int, x2: int, y2: int, all_bubbles: list, img_np: Optional[np.ndarray] = None
+    ) -> tuple:
         """Match a text box to the tightest enclosing bubble polygon (smallest area first)."""
         import cv2
+
+        fake_chk = None
+        if img_np is not None:
+            from core.pipeline.inpainters import InpaintMixin
+
+            fake_chk = InpaintMixin._is_fake_artwork_mask
 
         cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
         w, h = max(1, x2 - x1), max(1, y2 - y1)
@@ -1564,6 +1576,8 @@ class DetectorMixin:
             best_j, best_hits, best_area, best_pts = -1, -1, float("inf"), None
             for j, mask_pts in enumerate(all_bubbles):
                 if len(mask_pts) <= 2:
+                    continue
+                if fake_chk is not None and fake_chk(img_np, mask_pts):
                     continue
                 if not DetectorMixin._mask_covers_box(
                     mask_pts, x1, y1, x2, y2, min_span=min_span, min_edge_frac=min_edge_frac
@@ -1799,6 +1813,8 @@ class DetectorMixin:
                 logger.debug(f"[Ogkalu Stable Dual] RT-DETR assist skipped: {e}")
 
         def _rescue_bubble_for_box(x1: int, y1: int, x2: int, y2: int, cur_bid: int = -1, cur_pts=None) -> tuple:
+            from core.pipeline.inpainters import InpaintMixin
+
             cur_cov = (
                 self._mask_ink_coverage(img_np, cur_pts, x1, y1, x2, y2)
                 if cur_bid != -1 and cur_pts is not None
@@ -1808,7 +1824,11 @@ class DetectorMixin:
             for bb, _ in sorted(rt_bubbles, key=lambda it: (it[0][2] - it[0][0]) * (it[0][3] - it[0][1])):
                 if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3]:
                     poly = self._extract_rtdetr_bubble_poly(img_np, *bb, text_box=(x1, y1, x2, y2))
-                    if poly is not None and self._mask_covers_box(poly, x1, y1, x2, y2):
+                    if (
+                        poly is not None
+                        and self._mask_covers_box(poly, x1, y1, x2, y2)
+                        and not InpaintMixin._is_fake_artwork_mask(img_np, poly)
+                    ):
                         new_cov = self._mask_ink_coverage(img_np, poly, x1, y1, x2, y2)
                         if new_cov > cur_cov + 0.03:
                             all_bubbles.append(poly)
@@ -1816,7 +1836,7 @@ class DetectorMixin:
                             return len(all_bubbles) - 1, poly.astype(int).tolist()
             if cur_bid == -1:
                 local_poly = self._detect_local_bubble_poly(img_np, x1, y1, x2, y2)
-                if local_poly is not None:
+                if local_poly is not None and not InpaintMixin._is_fake_artwork_mask(img_np, local_poly):
                     all_bubbles.append(local_poly)
                     bubble_scores.append(0.75)
                     return len(all_bubbles) - 1, local_poly.astype(int).tolist()
@@ -1827,7 +1847,7 @@ class DetectorMixin:
         for x1, y1, x2, y2, score, t_poly in raw_text_boxes:
             if self._is_blank_region_np(img_np, x1, y1, x2, y2):
                 continue
-            bubble_id, this_mask_pts = self._match_bubble_for_box(x1, y1, x2, y2, all_bubbles)
+            bubble_id, this_mask_pts = self._match_bubble_for_box(x1, y1, x2, y2, all_bubbles, img_np=img_np)
             if bubble_id == -1 and self._is_noise_or_speedline_box(img_np, x1, y1, x2, y2, score):
                 continue
             if bubble_id == -1 or (
@@ -1885,7 +1905,14 @@ class DetectorMixin:
                     ex1, ey1, ex2, ey2 = reg.bbox
                     reg_area = max(1, reg.w * reg.h)
                     expands_horiz = rx1 < ex1 - 15 or rx2 > ex2 + 15
+                    expands_vert = (
+                        r_cid == 1
+                        and reg.bubble_id != -1
+                        and reg.mask_pts is not None
+                        and (ry1 < ey1 - 10 or ry2 > ey2 + 10)
+                    )
                     ov_y = max(0, min(ey2, ry2) - max(ey1, ry1))
+                    ov_x = max(0, min(ex2, rx2) - max(ex1, rx1))
                     ux1 = min(ex1, rx1)
                     uy1 = min(ey1, ry1)
                     ux2 = max(ex2, rx2)
@@ -1893,7 +1920,12 @@ class DetectorMixin:
                     bounded_vert = (uy2 - uy1) <= max(int(reg.h * 1.35), reg.h + 36) and ov_y >= 0.65 * max(
                         1, ry2 - ry1
                     )
-                    if not r_clipped and inter >= 0.72 * reg_area and expands_horiz and bounded_vert:
+                    bounded_horiz = (ux2 - ux1) <= max(int(reg.w * 1.35), reg.w + 36) and ov_x >= 0.65 * max(
+                        1, rx2 - rx1
+                    )
+                    if not r_clipped and inter >= 0.72 * reg_area and (
+                        (expands_horiz and bounded_vert) or (expands_vert and bounded_horiz)
+                    ):
                         fits_cleanly = True
                         if reg.bubble_id != -1 and reg.mask_pts is not None:
                             if not self._mask_covers_box(reg.mask_pts, ux1, uy1, ux2, uy2, min_span=0.55):
@@ -1906,6 +1938,8 @@ class DetectorMixin:
                         elif (ux2 - ux1) > reg.w * 2.2 or (uy2 - uy1) > reg.h * 2.2:
                             fits_cleanly = False
                         if fits_cleanly:
+                            if (ux2 - ux1) > reg.w * 1.15 or (uy2 - uy1) > reg.h * 1.15:
+                                reg.text_mask_pts = None
                             reg.x, reg.y, reg.w, reg.h = ux1, uy1, ux2 - ux1, uy2 - uy1
                     elif (
                         reg.bubble_id == -1
@@ -1932,7 +1966,7 @@ class DetectorMixin:
                             matched_bubble_ids.add(nb_id)
                 continue
 
-            bubble_id, this_mask_pts = self._match_bubble_for_box(rx1, ry1, rx2, ry2, all_bubbles)
+            bubble_id, this_mask_pts = self._match_bubble_for_box(rx1, ry1, rx2, ry2, all_bubbles, img_np=img_np)
             if bubble_id == -1 and self._is_noise_or_speedline_box(
                 img_np, rx1, ry1, rx2, ry2, r_score, is_bubble_text=(r_cid == 1)
             ):
@@ -2070,13 +2104,21 @@ class DetectorMixin:
                 roi_poly = pts - np.array([bx1, by1], dtype=np.int32)
                 pmask = np.zeros((bh, bw), dtype=np.uint8)
                 cv2.fillPoly(pmask, [roi_poly], 255)
-                er_px = max(3, min(8, int(min(bw, bh) * 0.16)))
+                er_px = (
+                    max(2, min(5, int(min(bw, bh) * 0.12)))
+                    if min(bw, bh) < 55
+                    else max(3, min(8, int(min(bw, bh) * 0.16)))
+                )
                 er_mask = cv2.erode(pmask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (er_px * 2 + 1, er_px * 2 + 1)))
                 interior_px = gray_img[by1:by2, bx1:bx2][er_mask > 0]
-                if len(interior_px) < 16 or float(np.std(interior_px)) < 11.0:
+                if len(interior_px) < 16:
                     continue
                 int_med = float(np.median(interior_px))
-                ink_map = ((np.abs(gray_img[by1:by2, bx1:bx2].astype(np.float32) - int_med) > 45.0) & (er_mask > 0)).astype(np.uint8)
+                min_fb_std = 8.5 if (int_med >= 235.0 and min(bw, bh) < 65) else 11.0
+                if float(np.std(interior_px)) < min_fb_std:
+                    continue
+                ink_diff_thr = 30.0 if (int_med >= 235.0 and min(bw, bh) < 65) else 45.0
+                ink_map = ((np.abs(gray_img[by1:by2, bx1:bx2].astype(np.float32) - int_med) > ink_diff_thr) & (er_mask > 0)).astype(np.uint8)
                 ink_cnt = int(np.sum(ink_map))
                 if ink_cnt < 18:
                     continue
@@ -2465,7 +2507,9 @@ class DetectorMixin:
                         if overlaps:
                             continue
                         # Only rescue high-confidence free text OR text clearly inside a speech bubble
-                        bid_r, mpts_r = self._match_bubble_for_box(rx1, ry1, rx2, ry2, all_b_polys)
+                        bid_r, mpts_r = self._match_bubble_for_box(
+                            rx1, ry1, rx2, ry2, all_b_polys, img_np=img_np_k
+                        )
                         if bid_r == -1 and r_cid == 1:
                             rcx, rcy = (rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5
                             for bb, _ in sorted(rt_bubbles, key=lambda it: (it[0][2] - it[0][0]) * (it[0][3] - it[0][1])):
@@ -3608,7 +3652,7 @@ class DetectorMixin:
         min_side = 10 if strictness <= 0.25 else (14 if strictness <= 0.70 else 18)
         min_area = 250 if strictness <= 0.25 else (450 if strictness <= 0.70 else 750)
         min_conf_short = 0.30 + (0.35 * strictness)
-        short_len_cutoff = 1 if strictness <= 0.25 else (2 if strictness <= 0.45 else (4 if strictness <= 0.70 else 6))
+        short_len_cutoff = 1 if strictness <= 0.25 else (2 if strictness <= 0.45 else 3)
         max_area_ratio = max(0.015, 0.095 - (0.075 * strictness))
         max_sfx_len = 10 if strictness <= 0.50 else (14 if strictness <= 0.75 else 18)
         ignore_dots = bool(self.cfg.get("ignore_floating_dots", True))
@@ -3616,11 +3660,14 @@ class DetectorMixin:
         filtered = []
         dropped = 0
         img_gray_sfx = None
+        img_rgb_sfx = None
+        from core.pipeline.inpainters import InpaintMixin
+
         for r in regions:
             raw_txt = r.source_text.strip() if r.source_text else ""
             compact_txt = re.sub(r"\s+", "", raw_txt)
             r_conf = float(getattr(r, "confidence", 1.0) or 0.0)
-            if len(compact_txt) <= 1 or is_garbage_ocr_text(raw_txt, conf=r_conf, in_bubble=(r.bubble_id != -1)):
+            if (r.bubble_id == -1 and len(compact_txt) <= 1) or is_garbage_ocr_text(raw_txt, conf=r_conf, in_bubble=(r.bubble_id != -1)):
                 print(f"[SFX Filter] Dropping noise/1-char text: '{raw_txt}' (bid={r.bubble_id}), bbox=({r.x},{r.y},{r.w}x{r.h})")
                 dropped += 1
                 continue
@@ -3679,7 +3726,7 @@ class DetectorMixin:
                 )
                 or (len(compact_txt) == 3 and len(set(compact_txt.upper())) <= 2)
             )
-            if is_short_ascii_halluc:
+            if r.bubble_id == -1 and is_short_ascii_halluc:
                 import cv2
 
                 if img_gray_sfx is None:
@@ -3723,7 +3770,8 @@ class DetectorMixin:
             text_len = len(compact_txt)
             region_area = r.w * r.h
             if (
-                region_area > ref_area * 0.18
+                r.bubble_id == -1
+                and region_area > ref_area * 0.18
                 and text_len <= 3
                 and not any(ch in compact_txt for ch in "!！?？")
             ):
@@ -3746,8 +3794,16 @@ class DetectorMixin:
                     continue
 
             if r.bubble_id != -1:
-                filtered.append(r)
-                continue
+                if r.mask_pts is not None and InpaintMixin._is_jagged_mask(r.mask_pts):
+                    if img_rgb_sfx is None:
+                        img_rgb_sfx = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
+                    if InpaintMixin._is_fake_artwork_mask(img_rgb_sfx, r.mask_pts):
+                        r.bubble_id = -1
+                        r.mask_pts = None
+                        r.is_bubble_text = False
+                if r.bubble_id != -1:
+                    filtered.append(r)
+                    continue
 
             # Drop free-floating comic scan-site watermarks / domain tags (never dialogue/SFX)
             if re.search(
@@ -3913,6 +3969,7 @@ class DetectorMixin:
         x1, y1 = max(1, int(r.x)), max(1, int(r.y))
         x2, y2 = min(iw - 2, int(r.x + r.w)), min(ih - 2, int(r.y + r.h))
         edge_cut_max = 0.0
+        edge_win_max = 0.0
         if x2 > x1 and y2 > y1:
             pad_e = 6
             px1, py1 = max(0, x1 - pad_e), max(0, y1 - pad_e)
@@ -3923,14 +3980,28 @@ class DetectorMixin:
             mag = np.hypot(gx, gy)
             lx1, ly1 = x1 - px1, y1 - py1
             lx2, ly2 = x2 - px1, y2 - py1
-            edge_cut_max = max(
-                float(np.mean(mag[ly1, lx1:lx2] > 60.0)),
-                float(np.mean(mag[ly2, lx1:lx2] > 60.0)),
-                float(np.mean(mag[ly1:ly2, lx1] > 60.0)),
-                float(np.mean(mag[ly1:ly2, lx2] > 60.0)),
-            )
+            for line in (
+                mag[ly1, lx1:lx2],
+                mag[ly2, lx1:lx2],
+                mag[ly1:ly2, lx1],
+                mag[ly1:ly2, lx2],
+            ):
+                if len(line) == 0:
+                    continue
+                hit = (line > 60.0).astype(np.int32)
+                edge_cut_max = max(edge_cut_max, float(np.mean(hit)))
+                win = max(24, len(line) // 3)
+                if len(line) > win:
+                    cs = np.concatenate(([0], np.cumsum(hit)))
+                    edge_win_max = max(edge_win_max, float(np.max(cs[win:] - cs[:-win])) / float(win))
+                else:
+                    edge_win_max = max(edge_win_max, float(np.mean(hit)))
 
-        return (edge_cut_max >= 0.42) or (has_ellipsis_frag and char_area_frac >= 0.012)
+        return (
+            (edge_cut_max >= 0.42)
+            or (edge_win_max >= 0.55 and r.bubble_id == -1)
+            or (has_ellipsis_frag and char_area_frac >= 0.012)
+        )
 
     def _apply_nuisance_filter(self, regions: List[BubbleRegion]) -> List[BubbleRegion]:
         """Drop tiny free-floating junk detections (1-2 punctuation/artifact chars)."""

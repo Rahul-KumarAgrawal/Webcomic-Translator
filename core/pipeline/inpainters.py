@@ -8,7 +8,13 @@ import numpy as np
 from PIL import Image
 
 from core.model_paths import inpaint_path
-from core.pipeline.types import BubbleRegion, close_clipped_edge_bays, filter_similar_seed_labels, mask_covers_box
+from core.pipeline.types import (
+    BubbleRegion,
+    close_clipped_edge_bays,
+    erode_roi_mask,
+    filter_similar_seed_labels,
+    mask_covers_box,
+)
 
 logger = logging.getLogger("core.inpainter")
 
@@ -368,7 +374,8 @@ class InpaintMixin:
             if pure_white_frac >= 0.45 and dark_spike_frac >= 0.04 and float(np.percentile(sat_vals, 85)) <= 22.0:
                 return False
         ni_dist = np.max(np.abs(non_ink.astype(np.int16) - bg.astype(np.int16)), axis=1)
-        if float(np.mean(ni_dist > 28)) <= 0.22:
+        frac_nonuniform = float(np.mean(ni_dist > 28))
+        if frac_nonuniform <= 0.22:
             return False
 
         # Real spiky translucent bubbles (e.g. white/tinted overlay on skin/wall) differ visibly
@@ -380,7 +387,10 @@ class InpaintMixin:
             out_med = np.median(out_px, axis=0)
             luma_lift = float(np.mean(in_med) - np.mean(out_med))
             rgb_diff = float(np.max(np.abs(in_med.astype(np.int16) - out_med.astype(np.int16))))
-            if luma_lift >= 10.0 or rgb_diff >= 16.0:
+            in_sat = float(np.max(in_med) - np.min(in_med))
+            if luma_lift >= 10.0 or (
+                rgb_diff >= 16.0 and frac_nonuniform <= 0.42 and (luma_lift >= -8.0 or in_sat >= 24.0)
+            ):
                 return False
         return True
 
@@ -820,10 +830,21 @@ class InpaintMixin:
                 state_dict = torch.load(str(weights_path), map_location=self.device, weights_only=True)
                 net.load_state_dict(state_dict, strict=True)
                 net.to(self.device)
+                use_cuda = str(self.device).startswith("cuda") and torch.cuda.is_available()
+                if use_cuda:
+                    net.half()
+                    self._manga_text_seg_dtype = torch.float16
+                else:
+                    self._manga_text_seg_dtype = torch.float32
                 net.eval()
+                self._manga_text_seg_norm = (
+                    torch.tensor([0.485, 0.456, 0.406], device=self.device, dtype=self._manga_text_seg_dtype).view(1, 3, 1, 1),
+                    torch.tensor([0.229, 0.224, 0.225], device=self.device, dtype=self._manga_text_seg_dtype).view(1, 3, 1, 1),
+                )
                 self._manga_text_seg_model = net
-                print(f"[Manga-Text-Seg-2025] Loaded pixel text mask model on {self.device}")
-                logger.info("[Modular] [VRAM] Loaded Manga-Text-Segmentation-2025 on %s", self.device)
+                mode_tag = "fp16" if use_cuda else "fp32"
+                print(f"[Manga-Text-Seg-2025] Loaded pixel text mask model on {self.device} ({mode_tag})")
+                logger.info("[Modular] [VRAM] Loaded Manga-Text-Segmentation-2025 on %s (%s)", self.device, mode_tag)
                 return net
             except Exception as e:
                 logger.error("[Manga-Text-Seg-2025] Failed to load model: %s", e)
@@ -837,72 +858,112 @@ class InpaintMixin:
         threshold: float = 0.45,
         dilate_px: int = 5,
     ) -> Optional[np.ndarray]:
-        """Generate a pixel-exact letter mask using Manga-Text-Segmentation-2025 cropped per region."""
+        """Generate a pixel-exact letter mask using batched FP16 Manga-Text-Segmentation-2025."""
         net = self._get_manga_text_seg_model(auto_download=True)
         if net is None:
             return None
 
         import cv2
         import torch
-        import torch.nn.functional as F
 
         img_rgb = image if image.mode == "RGB" else image.convert("RGB")
         img_np = np.asarray(img_rgb)
         img_h, img_w = img_np.shape[:2]
         mask = np.zeros((img_h, img_w), dtype=np.uint8)
-        mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
-        std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
-        use_cuda = str(self.device).startswith("cuda") and torch.cuda.is_available()
-
-        # Lock model loading & CUDA inference so parallel Phase 3 threads don't thrash GPU memory
-        if not hasattr(self, "_text_seg_lock"):
-            self._text_seg_lock = threading.Lock()
+        dtype = getattr(self, "_manga_text_seg_dtype", torch.float32)
+        if hasattr(self, "_manga_text_seg_norm"):
+            mean, std = self._manga_text_seg_norm
+        else:
+            mean = torch.tensor([0.485, 0.456, 0.406], device=self.device, dtype=dtype).view(1, 3, 1, 1)
+            std = torch.tensor([0.229, 0.224, 0.225], device=self.device, dtype=dtype).view(1, 3, 1, 1)
 
         ctx_pad = 16
         keep_pad = 6
         kernel_d = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px)) if dilate_px > 1 else None
 
+        # Collect valid region crops and bucket by similar padded dimensions to minimize padding waste
+        items = []
+        for r in regions:
+            if getattr(r, "skip_inpaint", False):
+                continue
+            rx1 = max(0, int(r.x))
+            ry1 = max(0, int(r.y))
+            rx2 = min(img_w, int(r.x + r.w))
+            ry2 = min(img_h, int(r.y + r.h))
+            if rx2 <= rx1 or ry2 <= ry1:
+                continue
+            cx1 = max(0, rx1 - ctx_pad)
+            cy1 = max(0, ry1 - ctx_pad)
+            cx2 = min(img_w, rx2 + ctx_pad)
+            cy2 = min(img_h, ry2 + ctx_pad)
+            patch = img_np[cy1:cy2, cx1:cx2]
+            ph, pw = patch.shape[:2]
+            if ph < 8 or pw < 8:
+                continue
+            pad_h = ((ph + 31) // 32) * 32
+            pad_w = ((pw + 31) // 32) * 32
+            items.append((rx1, ry1, rx2, ry2, cx1, cy1, patch, ph, pw, pad_h, pad_w))
+
+        if not items:
+            return mask
+
+        items.sort(key=lambda it: (it[9] * it[10], it[10], it[9]))
+        max_bs = 8
+        max_batch_px = 1_600_000
+        batches = []
+        cur = []
+        cur_h = 0
+        cur_w = 0
+        for it in items:
+            nh, nw = it[9], it[10]
+            new_h = max(cur_h, nh)
+            new_w = max(cur_w, nw)
+            min_area = cur[0][9] * cur[0][10] if cur else nh * nw
+            if cur and (
+                len(cur) >= max_bs
+                or (len(cur) + 1) * new_h * new_w > max_batch_px
+                or (new_h * new_w) > min_area * 3.0
+            ):
+                batches.append((cur, cur_h, cur_w))
+                cur = [it]
+                cur_h, cur_w = nh, nw
+            else:
+                cur.append(it)
+                cur_h, cur_w = new_h, new_w
+        if cur:
+            batches.append((cur, cur_h, cur_w))
+
+        # Pack padded CPU batch arrays outside the GPU lock (ImageNet mean RGB pads to ~0.0 after norm)
+        packed_batches = []
+        for b_items, bh, bw in batches:
+            batch_np = np.empty((len(b_items), bh, bw, 3), dtype=np.uint8)
+            batch_np[...] = (124, 116, 104)
+            for bi, it in enumerate(b_items):
+                batch_np[bi, : it[7], : it[8]] = it[6]
+            packed_batches.append((b_items, batch_np))
+
+        # Lock only the GPU forward pass so parallel Phase 3 threads don't thrash VRAM or block CPU post-proc
+        if not hasattr(self, "_text_seg_lock"):
+            self._text_seg_lock = threading.Lock()
+
+        batch_outputs = []
         with self._text_seg_lock, torch.inference_mode():
-            for r in regions:
-                if getattr(r, "skip_inpaint", False):
-                    continue
-                rx1 = max(0, int(r.x))
-                ry1 = max(0, int(r.y))
-                rx2 = min(img_w, int(r.x + r.w))
-                ry2 = min(img_h, int(r.y + r.h))
-                if rx2 <= rx1 or ry2 <= ry1:
-                    continue
+            for b_items, batch_np in packed_batches:
+                bt = torch.from_numpy(batch_np).to(self.device).permute(0, 3, 1, 2).to(dtype=dtype)
+                bt = (bt / 255.0 - mean) / std
+                probs = net(bt).sigmoid()
+                batch_outputs.append((b_items, (probs > threshold).cpu().numpy()))
 
-                cx1 = max(0, rx1 - ctx_pad)
-                cy1 = max(0, ry1 - ctx_pad)
-                cx2 = min(img_w, rx2 + ctx_pad)
-                cy2 = min(img_h, ry2 + ctx_pad)
-                patch = img_np[cy1:cy2, cx1:cx2]
-                ph, pw = patch.shape[:2]
-                if ph < 8 or pw < 8:
-                    continue
-
-                pad_h = (32 - ph % 32) % 32
-                pad_w = (32 - pw % 32) % 32
-                t = torch.from_numpy(np.ascontiguousarray(patch)).to(self.device).permute(2, 0, 1).unsqueeze(0).float() / 255.0
-                t = (t - mean) / std
-                if pad_h > 0 or pad_w > 0:
-                    t = F.pad(t, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
-
-                if use_cuda:
-                    with torch.amp.autocast("cuda"):
-                        probs = net(t).sigmoid()
-                else:
-                    probs = net(t).sigmoid()
-
-                prob_np = probs[0, 0, :ph, :pw].float().cpu().numpy()
-                bin_patch = (prob_np > threshold).astype(np.uint8) * 255
+        # Post-process dilation and mask merge concurrently outside the GPU lock
+        for b_items, bin_all in batch_outputs:
+            bin_u8 = bin_all.astype(np.uint8) * 255
+            for bi, (rx1, ry1, rx2, ry2, cx1, cy1, _patch, _ph, _pw, _pad_h, _pad_w) in enumerate(b_items):
                 # Crop strictly to region box (+ small anti-alias margin) so nearby art/borders aren't masked
                 kx1 = max(0, rx1 - keep_pad)
                 ky1 = max(0, ry1 - keep_pad)
                 kx2 = min(img_w, rx2 + keep_pad)
                 ky2 = min(img_h, ry2 + keep_pad)
-                sub_m = bin_patch[ky1 - cy1 : ky2 - cy1, kx1 - cx1 : kx2 - cx1]
+                sub_m = bin_u8[bi, 0, ky1 - cy1 : ky2 - cy1, kx1 - cx1 : kx2 - cx1]
                 if kernel_d is not None and np.any(sub_m):
                     sub_m = cv2.dilate(sub_m, kernel_d, iterations=1)
                 mask[ky1:ky2, kx1:kx2] = cv2.bitwise_or(mask[ky1:ky2, kx1:kx2], sub_m)
@@ -954,9 +1015,20 @@ class InpaintMixin:
                     cv2.fillPoly(poly_roi, [pts - np.array([bx1, by1], dtype=np.int32)], 255)
                     erode_px = self._resolve_mask_shrink_px(r.w, r.h, min_auto=2, max_auto=5)
                     k = erode_px * 2 + 1
-                    poly_roi = cv2.erode(poly_roi, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+                    poly_roi = erode_roi_mask(
+                        poly_roi,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
+                        bx1,
+                        by1,
+                        bx2,
+                        by2,
+                        img_w,
+                        img_h,
+                    )
                     # Snap polygon strictly inside real dark bubble outline so AI inpainting never creeps out
-                    poly_roi = self._clip_mask_to_bubble_outline(img_np_full[by1:by2, bx1:bx2], poly_roi, r, bx1, by1)
+                    poly_roi = self._clip_mask_to_bubble_outline(
+                        img_np_full[by1:by2, bx1:bx2], poly_roi, r, bx1, by1, img_size=(img_w, img_h)
+                    )
                     if np.max(poly_roi) > 0:
                         mask[by1:by2, bx1:bx2] = cv2.bitwise_or(mask[by1:by2, bx1:bx2], poly_roi)
                         # Zero-leftover-text guarantee: ensure high-contrast interior glyphs inside r.bbox are masked
@@ -1477,7 +1549,12 @@ class InpaintMixin:
 
     @staticmethod
     def _clip_mask_to_bubble_outline(
-        patch_np: np.ndarray, poly_mask: np.ndarray, region: BubbleRegion, bx1: int, by1: int
+        patch_np: np.ndarray,
+        poly_mask: np.ndarray,
+        region: BubbleRegion,
+        bx1: int,
+        by1: int,
+        img_size: Optional[tuple] = None,
     ) -> np.ndarray:
         """
         Keep *poly_mask* strictly inside the real dark bubble border by removing any rim
@@ -1494,12 +1571,46 @@ class InpaintMixin:
         if len(inner_px) < 30 or float(np.median(inner_px)) < 155.0:
             return poly_mask
 
-        # Detect dark outlines touching the outer edge or exterior of the raw polygon
-        dark_ol = (gray < 105).astype(np.uint8)
-        n_d, lbl_d = cv2.connectedComponents(dark_ol, connectivity=8)
+        rx1 = max(0, min(bw - 1, region.x - bx1))
+        ry1 = max(0, min(bh - 1, region.y - by1))
+        rx2 = max(rx1 + 1, min(bw, region.x + region.w - bx1))
+        ry2 = max(ry1 + 1, min(bh, region.y + region.h - by1))
+
+        # Detect dark or colored bubble outlines touching the outer edge or exterior of the raw polygon.
+        # Close 1-3px bright slits between dense radial spikes (strictly outside region.bbox interior)
+        # so hairy/spiky bubble borders act as a continuous barrier.
+        sat_p = np.max(patch_np, axis=2).astype(np.int16) - np.min(patch_np, axis=2).astype(np.int16)
+        inner_med = float(np.median(inner_px))
+        if inner_med >= 220.0:
+            dark_ol = ((gray < 155) | ((gray < 195) & (sat_p >= 18))).astype(np.uint8)
+        else:
+            dark_ol = (gray < 118).astype(np.uint8)
+        outside_txt = np.ones((bh, bw), dtype=bool)
+        pad_in_x = min(4, max(0, (rx2 - rx1) // 6))
+        pad_in_y = min(4, max(0, (ry2 - ry1) // 6))
+        outside_txt[
+            ry1 + pad_in_y : max(ry1 + pad_in_y, ry2 - pad_in_y),
+            rx1 + pad_in_x : max(rx1 + pad_in_x, rx2 - pad_in_x),
+        ] = False
+        dark_ext_closed = cv2.morphologyEx(
+            (dark_ol & outside_txt).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)
+        )
+        dark_barrier = np.where(outside_txt, np.maximum(dark_ol, dark_ext_closed), dark_ol).astype(np.uint8)
+
+        n_d, lbl_d = cv2.connectedComponents(dark_barrier, connectivity=8)
         if n_d <= 1:
             return poly_mask
-        rim_seed = (poly_mask == 0)
+        rim_seed = poly_mask == 0
+        if img_size is not None:
+            iw, ih = int(img_size[0]), int(img_size[1])
+            if by1 > 0:
+                rim_seed[0, :] = True
+            if by1 + bh < ih:
+                rim_seed[-1, :] = True
+            if bx1 > 0:
+                rim_seed[:, 0] = True
+            if bx1 + bw < iw:
+                rim_seed[:, -1] = True
         if not np.any(rim_seed):
             return poly_mask
         ext_ids = [int(l) for l in np.unique(lbl_d[rim_seed]) if l > 0]
@@ -1512,10 +1623,6 @@ class InpaintMixin:
         n_c, lbl_c = cv2.connectedComponents(cand, connectivity=8)
         if n_c <= 2:
             return cand if np.any(cand) else poly_mask
-        rx1 = max(0, min(bw - 1, region.x - bx1))
-        ry1 = max(0, min(bh - 1, region.y - by1))
-        rx2 = max(rx1 + 1, min(bw, region.x + region.w - bx1))
-        ry2 = max(ry1 + 1, min(bh, region.y + region.h - by1))
         # Inset seed box slightly so corner pixels spilling outside the bubble curve don't seed exterior panels
         ins_x = max(0, min(6, (rx2 - rx1) // 8))
         ins_y = max(0, min(6, (ry2 - ry1) // 8))
@@ -1656,9 +1763,9 @@ class InpaintMixin:
                 erode_px = self._resolve_mask_shrink_px(bw, bh, min_auto=3, max_auto=6)
                 ksize = erode_px * 2 + 1
                 kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
-                eroded = cv2.erode(poly_mask, kernel, iterations=1)
+                eroded = erode_roi_mask(poly_mask, kernel, bx1, by1, bx2, by2, img_w, img_h)
                 if np.max(eroded) == 0:
-                    eroded = cv2.erode(poly_mask, np.ones((3, 3), np.uint8), iterations=1)
+                    eroded = erode_roi_mask(poly_mask, np.ones((3, 3), np.uint8), bx1, by1, bx2, by2, img_w, img_h)
                 if np.max(eroded) == 0:
                     eroded = poly_mask
 
@@ -1688,7 +1795,16 @@ class InpaintMixin:
                 if np.any(eroded > 0):
                     is_light_est = float(np.mean(bg_color)) > 120.0
                     gray_p = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY)
-                    ink_bin = (gray_p < 155) if is_light_est else (gray_p > 105)
+                    if is_light_est:
+                        ink_bin = gray_p < 155
+                        if min(bg_color) >= 225 and np.any(text_mask > 0):
+                            c_dist_bg = np.max(
+                                np.abs(patch_np.astype(np.int16) - np.array(bg_color, dtype=np.int16)),
+                                axis=2,
+                            )
+                            ink_bin = ink_bin | ((text_mask > 0) & (c_dist_bg > 28))
+                    else:
+                        ink_bin = gray_p > 105
                     ink_halo = cv2.dilate(ink_bin.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
                     pure_bg_px = patch_np[(eroded > 0) & (~ink_halo)]
                     if len(pure_bg_px) >= 20:
@@ -1760,8 +1876,8 @@ class InpaintMixin:
                         )
                         if is_smooth_gradient:
                             # Guard against solid white bubbles whose coarse mask overshot across a thin
-                            # outline onto a flat gray panel (medianBlur erases thin outlines -> lap90≈0).
-                            if bg_sat <= 20 and tx2 > tx1 and ty2 > ty1 and np.any(eroded > 0):
+                            # outline onto a flat gray/beige/tinted panel (medianBlur erases thin outlines -> lap90≈0).
+                            if bg_sat <= 60 and tx2 > tx1 and ty2 > ty1 and np.any(eroded > 0):
                                 g_cand = pure_bg_px if len(pure_bg_px) >= 20 else patch_np[eroded > 0]
                                 if len(g_cand) >= 20 and float(np.mean(np.min(g_cand, axis=1) >= 235)) >= 0.35:
                                     g_luma = np.mean(g_cand, axis=1)
@@ -1822,8 +1938,10 @@ class InpaintMixin:
                     if tx2 > tx1 and ty2 > ty1:
                         # Protect outer bubble outlines strictly inside rim_zone only:
                         # never trace dark connected artwork (legs/fingers/hair) inward across text_mask.
-                        rim_zone = (poly_mask > 0) & (~cv2.erode(poly_mask, np.ones((21, 21), np.uint8)))
-                        outline_cand = ((gray_p < 95) & (rim_zone > 0)).astype(np.uint8)
+                        rim_zone = (poly_mask > 0) & (erode_roi_mask(poly_mask, np.ones((21, 21), np.uint8), bx1, by1, bx2, by2, img_w, img_h) == 0)
+                        sat_rim = np.max(patch_np, axis=2).astype(np.int16) - np.min(patch_np, axis=2).astype(np.int16)
+                        ol_px = (gray_p < 95) | ((bg_mean_f >= 220.0) & ((gray_p < 155) | ((gray_p < 195) & (sat_rim >= 18))))
+                        outline_cand = (ol_px & (rim_zone > 0)).astype(np.uint8)
                         n_ol, lbl_ol, stats_ol, _ = cv2.connectedComponentsWithStats(
                             outline_cand, connectivity=8
                         )
@@ -1885,6 +2003,7 @@ class InpaintMixin:
                                 )
                             if solid_s is not None:
                                 fill_mask = solid_s
+                                is_translucent = False
                             else:
                                 # Fill the WHOLE faint/cloud bubble seamlessly as one single bubble!
                                 fill_mask = cv2.bitwise_and(eroded, inside_outline)
@@ -1953,7 +2072,9 @@ class InpaintMixin:
                                         fill_mask = filled
 
                     # Snap solid fill strictly inside the real dark bubble outline so coarse masks never creep out
-                    fill_mask = self._clip_mask_to_bubble_outline(patch_np, fill_mask, region, bx1, by1)
+                    fill_mask = self._clip_mask_to_bubble_outline(
+                        patch_np, fill_mask, region, bx1, by1, img_size=(img_w, img_h)
+                    )
 
                     # Do not let cleaning a bubble creep into a neighbor bubble that is marked skip_inpaint
                     # (while protecting this active region's own text box from overlapping ignored duplicates)
@@ -1977,6 +2098,8 @@ class InpaintMixin:
                             fill_mask[iy1 - by1 : iy2 - by1, ix1 - bx1 : ix2 - bx1] > 0
                         ).astype(np.uint8) * 255
                     uncovered = covered_box == 0
+                    safe_interior = None
+                    ext_outline_u = None
                     if int(np.sum(uncovered)) > 16:
                         r_patch = img_np[ry1:ry2, rx1:rx2]
                         if is_translucent:
@@ -2010,8 +2133,13 @@ class InpaintMixin:
                                 py1 = max(0, ry1 - pad_m)
                                 px2 = min(img_w, rx2 + pad_m)
                                 py2 = min(img_h, ry2 + pad_m)
-                                p_gray = cv2.cvtColor(img_np[py1:py2, px1:px2], cv2.COLOR_RGB2GRAY)
-                                p_dark = (p_gray < 95).astype(np.uint8)
+                                p_rgb_u = img_np[py1:py2, px1:px2]
+                                p_gray = cv2.cvtColor(p_rgb_u, cv2.COLOR_RGB2GRAY)
+                                if min(bg_color) >= 220:
+                                    p_sat_u = np.max(p_rgb_u, axis=2).astype(np.int16) - np.min(p_rgb_u, axis=2).astype(np.int16)
+                                    p_dark = ((p_gray < 155) | ((p_gray < 195) & (p_sat_u >= 18))).astype(np.uint8)
+                                else:
+                                    p_dark = (p_gray < 95).astype(np.uint8)
                                 in_rbox = np.zeros_like(p_dark, dtype=bool)
                                 in_rbox[ry1 - py1 : ry2 - py1, rx1 - px1 : rx2 - px1] = True
                                 margin_far = np.ones_like(p_dark, dtype=bool)
@@ -2072,7 +2200,9 @@ class InpaintMixin:
                             # Keep pure-white bubbles tight so very light gray panels (e.g. 235 vs 254) never bleed in
                             if min(bg_color) >= 245:
                                 bg_thresh_u = min(bg_thresh_u, 14)
-                            ext_outline_u = self._build_ext_outline_barrier(img_np, rx1, ry1, rx2, ry2, pad_m=14)
+                            ext_outline_u = self._build_ext_outline_barrier(
+                                img_np, rx1, ry1, rx2, ry2, pad_m=14, allow_colored=(min(bg_color) >= 220)
+                            )
                             bg_like_box = ((r_dist <= bg_thresh_u) & (ext_outline_u == 0)).astype(np.uint8) * 255
                             # Allow only a tiny 1-2px step strictly inside the outline barrier (never jumping a 3px border)
                             covered_safe = ((covered_box > 0) & (ext_outline_u == 0)).astype(np.uint8) * 255
@@ -2104,12 +2234,64 @@ class InpaintMixin:
                             fill_u = (safe_interior > 0) & uncovered
                             if np.any(fill_u):
                                 r_patch[fill_u] = bg_color
+                            # Bridge narrow glyph-sized inward notches where text (e.g. colored 'A' in 'Arisa'
+                            # or 'e' near a narration box border) touches the outline inside poly_mask,
+                            # using zero-padded morphology + full-polygon erosion so box borders at rx1/rx2 stay intact.
+                            if (
+                                (not is_translucent)
+                                and min(bg_color) >= 220
+                                and np.any(safe_interior > 0)
+                            ):
+                                pad_nc = 8
+                                si_pad = cv2.copyMakeBorder(
+                                    safe_interior, pad_nc, pad_nc, pad_nc, pad_nc, cv2.BORDER_CONSTANT, value=0
+                                )
+                                nc_pad = cv2.morphologyEx(
+                                    si_pad,
+                                    cv2.MORPH_CLOSE,
+                                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+                                )
+                                notch_closed = nc_pad[pad_nc:-pad_nc, pad_nc:-pad_nc]
+                                poly_er_full = erode_roi_mask(
+                                    poly_mask, np.ones((7, 7), np.uint8), bx1, by1, bx2, by2, img_w, img_h
+                                )
+                                poly_inner = np.zeros_like(safe_interior, dtype=bool)
+                                if ix2 > ix1 and iy2 > iy1:
+                                    poly_inner[iy1 - ry1 : iy2 - ry1, ix1 - rx1 : ix2 - rx1] = (
+                                        poly_er_full[iy1 - by1 : iy2 - by1, ix1 - bx1 : ix2 - bx1] > 0
+                                    )
+                                notch_cand = (notch_closed > 0) & (safe_interior == 0) & poly_inner
+                                if np.any(notch_cand):
+                                    n_nc, lbl_nc, st_nc, _ = cv2.connectedComponentsWithStats(
+                                        notch_cand.astype(np.uint8), connectivity=8
+                                    )
+                                    clean_notch = np.zeros_like(safe_interior)
+                                    for ni in range(1, n_nc):
+                                        nw = int(st_nc[ni, cv2.CC_STAT_WIDTH])
+                                        nh = int(st_nc[ni, cv2.CC_STAT_HEIGHT])
+                                        na = int(st_nc[ni, cv2.CC_STAT_AREA])
+                                        if 4 <= na <= 650 and min(nw, nh) <= 24:
+                                            clean_notch[lbl_nc == ni] = 255
+                                    if np.any(clean_notch):
+                                        self._zero_ignored_neighbors_mask(
+                                            clean_notch, rx1, ry1, region, other_regions, pad=2
+                                        )
+                                        r_patch[clean_notch > 0] = bg_color
+                                        safe_interior[clean_notch > 0] = 255
+                    else:
+                        safe_interior = None
                     # Final zero-leftover-text pass for solid bubbles: catch any isolated interior ink stroke
                     # left inside region.bbox (e.g. thick punctuation/tail glyphs right inside the bubble rim)
                     # without ever touching connected exterior outlines or panel borders.
                     if (not is_translucent) or float(np.mean(bg_color)) >= 195.0:
                         res_ink = self._extract_residual_text_ink_mask(img_np, rx1, ry1, rx2, ry2)
                         if res_ink is not None and np.any(res_ink):
+                            if not is_translucent:
+                                base_res = (covered_box > 0) | (safe_interior > 0) if safe_interior is not None else (covered_box > 0)
+                                allowed_res = cv2.dilate(base_res.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+                                if ext_outline_u is not None:
+                                    allowed_res &= ext_outline_u == 0
+                                res_ink[~allowed_res] = 0
                             self._zero_ignored_neighbors_mask(res_ink, rx1, ry1, region, other_regions, pad=2)
                             r_patch_now = img_np[ry1:ry2, rx1:rx2]
                             r_dist2 = np.max(
@@ -2406,9 +2588,9 @@ class InpaintMixin:
 
     @staticmethod
     def _build_ext_outline_barrier(
-        img_np: np.ndarray, rx1: int, ry1: int, rx2: int, ry2: int, pad_m: int = 14
+        img_np: np.ndarray, rx1: int, ry1: int, rx2: int, ry2: int, pad_m: int = 14, allow_colored: bool = False
     ) -> np.ndarray:
-        """Return uint8 mask inside (rx1:rx2, ry1:ry2) of dark outlines connected outside that box."""
+        """Return uint8 mask inside (rx1:rx2, ry1:ry2) of dark/colored outlines connected outside that box."""
         import cv2
 
         img_h, img_w = img_np.shape[:2]
@@ -2417,8 +2599,13 @@ class InpaintMixin:
             return np.zeros((max(0, rh), max(0, rw)), dtype=np.uint8)
         px1, py1 = max(0, rx1 - pad_m), max(0, ry1 - pad_m)
         px2, py2 = min(img_w, rx2 + pad_m), min(img_h, ry2 + pad_m)
-        p_gray = cv2.cvtColor(img_np[py1:py2, px1:px2], cv2.COLOR_RGB2GRAY)
-        p_dark = (p_gray < 110).astype(np.uint8)
+        sub_rgb = img_np[py1:py2, px1:px2]
+        p_gray = cv2.cvtColor(sub_rgb, cv2.COLOR_RGB2GRAY)
+        if allow_colored:
+            p_sat = np.max(sub_rgb, axis=2).astype(np.int16) - np.min(sub_rgb, axis=2).astype(np.int16)
+            p_dark = ((p_gray < 155) | ((p_gray < 195) & (p_sat >= 18))).astype(np.uint8)
+        else:
+            p_dark = (p_gray < 110).astype(np.uint8)
         n_pd, lbl_pd = cv2.connectedComponents(p_dark, connectivity=8)
         if n_pd <= 1:
             return np.zeros((rh, rw), dtype=np.uint8)

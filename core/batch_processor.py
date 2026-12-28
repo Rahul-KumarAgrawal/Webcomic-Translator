@@ -1752,7 +1752,13 @@ def _process_pages_standard(
 
         return page_idx, page_num, page_results
 
-    can_parallel_phase3 = (inpaint_engine in ("solid", "none", "") and not use_yuzumarker and len(page_data_list) > 1)
+    use_text_seg_p3 = str(cfg.get("text_mask_engine", "default") or "default").strip().lower() == "manga_text_seg_2025"
+    can_parallel_phase3 = (
+        inpaint_engine in ("solid", "none", "")
+        and not use_yuzumarker
+        and not use_text_seg_p3
+        and len(page_data_list) > 1
+    )
     if can_parallel_phase3:
         import concurrent.futures
         max_workers = min(8, os.cpu_count() or 4, len(page_data_list))

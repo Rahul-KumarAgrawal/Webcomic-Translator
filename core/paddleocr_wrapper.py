@@ -761,7 +761,7 @@ def _extract_clean_bubble_crop(image: Image.Image, region, expand_px: int = 3) -
 
                     area_ratio = float(np.count_nonzero(pmask)) / float(max(1, ch * cw))
                     if area_ratio >= 0.45:
-                        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+                        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
                         pmask = cv2.dilate(pmask, kernel, iterations=1)
                         crop_np = np.array(crop_pil)
                         interior = crop_np[pmask > 0]
@@ -769,6 +769,46 @@ def _extract_clean_bubble_crop(image: Image.Image, region, expand_px: int = 3) -
                             bg_color = np.percentile(interior, 85, axis=0).astype(np.uint8)
                             crop_np[pmask == 0] = bg_color
                             crop_pil = Image.fromarray(crop_np)
+        except Exception:
+            pass
+
+    if getattr(region, "bubble_id", -1) != -1 and not getattr(region, "_gap_fill_text", ""):
+        try:
+            ch, cw = crop_pil.height, crop_pil.width
+            if cw >= 16 and ch >= 16:
+                arr = np.asarray(crop_pil, dtype=np.float32)
+                bg = np.median(arr.reshape(-1, 3), axis=0)
+                fill_color = tuple(int(c) for c in np.clip(bg, 0, 255))
+                diff = np.linalg.norm(arr - bg, axis=2)
+                is_bg = (diff <= 42.0).astype(np.uint8)
+                n_bg, _lbl_bg, st_bg, _ = cv2.connectedComponentsWithStats(is_bg, connectivity=4)
+                main_bg = int(st_bg[1:, cv2.CC_STAT_AREA].max()) if n_bg > 1 else 0
+                if main_bg >= 0.35 * cw * ch:
+                    ink = (diff > 45.0).astype(np.uint8)
+                    n_cc, lbl, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+                    erase = np.zeros((ch, cw), dtype=bool)
+                    for cid in range(1, n_cc):
+                        cx, cy, wc, hc, ca = stats[cid]
+                        if ca < 6:
+                            continue
+                        on_l = cx <= 3
+                        on_r = (cx + wc) >= cw - 3
+                        on_t = cy <= 2
+                        on_b = (cy + hc) >= ch - 2
+                        if not (on_l or on_r):
+                            continue
+                        if hc >= 10 and wc <= max(10, int(0.32 * cw)):
+                            cm = lbl == cid
+                            rw = cm[cy : cy + hc, cx : cx + wc].sum(axis=1)
+                            med_rw = float(np.median(rw[rw > 0])) if np.any(rw > 0) else 99.0
+                            if med_rw <= 4.5 and (wc <= 8 or on_t or on_b):
+                                erase |= cm
+                    if erase.any():
+                        kept = (ink > 0) & ~erase
+                        paint = (cv2.dilate(erase.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~kept
+                        out = np.array(crop_pil)
+                        out[paint] = fill_color
+                        crop_pil = Image.fromarray(out)
         except Exception:
             pass
 
@@ -993,16 +1033,16 @@ def run_paddle_ocr_on_regions(
                 continue
             if force_vertical:
                 crop_pil = crop_pil.rotate(90, expand=True)
-            prep_entries.append((region, _prepare_paddle_crop(crop_pil, cfg)))
+            prep_entries.append((region, crop_pil, _prepare_paddle_crop(crop_pil, cfg)))
 
         if prep_entries:
-            crops_bgr = [cb for _, cb in prep_entries]
+            crops_bgr = [cb for _, _, cb in prep_entries]
             if isinstance(v5_engine, PPOCRv5TorchEngine) and len(crops_bgr) > 1:
                 boxes_per_crop = v5_engine.detect_boxes_batch(crops_bgr, unclip_ratio=1.55)
             else:
                 boxes_per_crop = [v5_engine.detect_boxes(cb, unclip_ratio=1.65) for cb in crops_bgr]
 
-            for (region, crop_bgr), boxes in zip(prep_entries, boxes_per_crop):
+            for (region, crop_pil, crop_bgr), boxes in zip(prep_entries, boxes_per_crop):
                 if not boxes:
                     continue
                 start_idx = len(all_line_crops)
@@ -1028,6 +1068,63 @@ def run_paddle_ocr_on_regions(
                 if lines:
                     region.source_text = "\n".join(lines)
                     region.confidence = sum(confs) / len(confs)
+
+        # Retry empty regions with unpadded 2x upscale (white padding in _prepare_paddle_crop
+        # can suppress DBNet detection on small faint colored text, e.g. pink '¿cómo?').
+        for region, crop_pil, _ in prep_entries:
+            if region.source_text and region.source_text.strip():
+                continue
+            cands = []
+            if region.w < 75 or region.h < 40:
+                exp_pil = _extract_clean_bubble_crop(image, region, expand_px=12)
+                if force_vertical:
+                    exp_pil = exp_pil.rotate(90, expand=True)
+                if exp_pil.size != crop_pil.size and exp_pil.size[0] >= 4 and exp_pil.size[1] >= 4:
+                    cands.append(exp_pil)
+            cands.append(crop_pil)
+            for cand_pil in cands:
+                rgb_np = np.array(cand_pil.convert("RGB"))
+                h_c, w_c = rgb_np.shape[:2]
+                scale = 3 if max(w_c, h_c) < 80 else (2 if max(w_c, h_c) < 220 else 1)
+                up_rgb = (
+                    cv2.resize(rgb_np, (w_c * scale, h_c * scale), interpolation=cv2.INTER_CUBIC)
+                    if scale > 1
+                    else rgb_np
+                )
+                for try_np in (
+                    up_rgb,
+                    np.array(ImageOps.autocontrast(Image.fromarray(up_rgb), cutoff=1)),
+                ):
+                    try_bgr = try_np[:, :, ::-1].copy()
+                    fb_boxes = v5_engine.detect_boxes(try_bgr, unclip_ratio=1.75)
+                    if not fb_boxes:
+                        continue
+                    fb_crops = []
+                    fb_kept = []
+                    for box in fb_boxes:
+                        lc = v5_engine._get_rotate_crop_image(try_bgr, box)
+                        if lc is not None:
+                            fb_kept.append(box)
+                            fb_crops.append(lc)
+                    if not fb_crops:
+                        continue
+                    fb_preds = v5_engine.recognize_crops(fb_crops, batch_size=8)
+                    raw_items = [
+                        (box, txt, conf)
+                        for box, (txt, conf) in zip(fb_kept, fb_preds)
+                        if txt
+                    ]
+                    lines, confs = _order_ocr_lines(
+                        raw_items,
+                        force_vertical=force_vertical,
+                        crop_size=(try_bgr.shape[1], try_bgr.shape[0]),
+                    )
+                    if lines:
+                        region.source_text = "\n".join(lines)
+                        region.confidence = sum(confs) / len(confs)
+                        break
+                if region.source_text and region.source_text.strip():
+                    break
         return regions
 
     # PaddleOCR 2.8.1 GPU
