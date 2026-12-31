@@ -222,6 +222,20 @@ def is_sfx_or_non_meaningful_floating(text: str, conf: float = 1.0) -> bool:
     if has_hira and has_kata:
         if any(w in core for w in _MEANINGFUL_HIRAGANA) or any(w in core for w in _MEANINGFUL_KATAKANA):
             return False
+        # Preserve longer, diverse mixed-kana clauses/dialogue (e.g. このオナホはやばいっ)
+        # even when ending in an emphatic っ/ー, while still dropping short or repeated SFX.
+        clean_kana = re.sub(r"[\.\…・~〜\-—–!?！？♡♥]+", "", core)
+        hira_cnt = sum(1 for c in clean_kana if "\u3040" <= c <= "\u309f")
+        kata_cnt = sum(1 for c in clean_kana if "\u30a0" <= c <= "\u30ff")
+        has_repeated_sfx_unit = bool(re.search(r"(.{2,3})\1", clean_kana) or re.search(r"(.)\1{2,}", clean_kana))
+        if (
+            len(clean_kana) >= 7
+            and len(set(clean_kana)) >= 6
+            and hira_cnt >= 3
+            and kata_cnt >= 2
+            and not has_repeated_sfx_unit
+        ):
+            return False
         if core.endswith(("っ", "ッ", "ー")) or len(core) <= 5:
             return True
         return False

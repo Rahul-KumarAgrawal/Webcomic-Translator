@@ -389,6 +389,38 @@ class DetectorMixin:
         return int(np.sum(diff > 22.0)) < 6
 
     @staticmethod
+    def _has_outlined_glyph_strokes(gray: np.ndarray) -> bool:
+        """
+        Return True when *gray* contains dense, high-contrast black-and-white haloed
+        stroke components typical of outlined manga dialogue floating over screentone/dark art.
+        """
+        import cv2
+
+        if gray.ndim != 2:
+            gray = cv2.cvtColor(gray, cv2.COLOR_RGB2GRAY)
+        gh, gw = gray.shape[:2]
+        if min(gh, gw) < 40 or (gh * gw) < 4000:
+            return False
+        if float(np.std(gray)) < 70.0:
+            return False
+        w_mask = (gray >= 225).astype(np.uint8)
+        b_mask = (gray <= 45).astype(np.uint8)
+        if float(np.mean(w_mask)) < 0.15 or float(np.mean(b_mask)) < 0.15:
+            return False
+        k5 = np.ones((5, 5), np.uint8)
+        haloed_b = b_mask & cv2.dilate(w_mask, k5)
+        haloed_w = w_mask & cv2.dilate(b_mask, k5)
+        if float(np.mean(haloed_b)) < 0.06 or float(np.mean(haloed_w)) < 0.06:
+            return False
+        nhb, _, sthb, _ = cv2.connectedComponentsWithStats(haloed_b, connectivity=8)
+        hb_cc = sum(1 for i in range(1, nhb) if int(sthb[i, cv2.CC_STAT_AREA]) >= 20)
+        if hb_cc < 20:
+            return False
+        nhw, _, sthw, _ = cv2.connectedComponentsWithStats(haloed_w, connectivity=8)
+        hw_cc = sum(1 for i in range(1, nhw) if int(sthw[i, cv2.CC_STAT_AREA]) >= 20)
+        return hw_cc >= 20
+
+    @staticmethod
     def _is_noise_or_speedline_box(
         img_np: np.ndarray,
         x1: int,
@@ -452,8 +484,10 @@ class DetectorMixin:
 
         # Manga screentone / halftone dot-grid hallucination guard:
         # Pure regular halftone dots produce dozens of tiny (<18px) blobs with almost no glyph-sized strokes.
+        # Skip this rejection when dense black-and-white haloed strokes indicate outlined dialogue text
+        # sitting over halftone (median-relative thresholding merges the halo+ink into huge blobs).
         gh_p, gw_p = gray.shape[:2]
-        if gh_p >= 20 and gw_p >= 20 and score < 0.72:
+        if gh_p >= 20 and gw_p >= 20 and score < 0.72 and not DetectorMixin._has_outlined_glyph_strokes(gray):
             raw_ink = (np.abs(gray.astype(np.float32) - med) > 38.0).astype(np.uint8) * 255
             n_st, _ls, st_s, _ = cv2.connectedComponentsWithStats(raw_ink, connectivity=8)
             tiny_dots = 0
@@ -1855,6 +1889,10 @@ class DetectorMixin:
             ):
                 bubble_id, this_mask_pts = _rescue_bubble_for_box(x1, y1, x2, y2, bubble_id, this_mask_pts)
             min_req = conf if bubble_id != -1 else free_conf
+            if score < min_req and bubble_id == -1 and score >= conf:
+                patch_chk = img_np[max(0, y1) : min(img_h, y2), max(0, x1) : min(img_w, x2)]
+                if patch_chk.size > 0 and self._has_outlined_glyph_strokes(patch_chk):
+                    min_req = conf
             if score < min_req:
                 continue
             if bubble_id != -1:
@@ -3843,8 +3881,13 @@ class DetectorMixin:
             # including Japanese Kanji+Hiragana sentences like 'こんなこと親子じゃないと') is real dialogue — NOT SFX!
             unique_cjk = len(set(cjk_chars))
             jp_hira_chars = [ch for ch in compact_txt if "\u3040" <= ch <= "\u309f"]
+            jp_kata_chars = [ch for ch in compact_txt if "\u30a0" <= ch <= "\u30ff" and ch != "・"]
+            jp_kana_seq = "".join(ch for ch in compact_txt if ("\u3040" <= ch <= "\u309f" or ("\u30a0" <= ch <= "\u30ff" and ch != "・")))
             jp_prose_chars = cjk_chars + jp_hira_chars
             unique_jp_prose = len(set(jp_prose_chars))
+            has_mixed_kana_repeat = bool(
+                re.search(r"(.{2,3})\1", jp_kana_seq) or re.search(r"(.)\1{2,}", jp_kana_seq)
+            )
             has_dialogue_mark = any(ch in compact_txt for ch in "，。,.；;：:！？!?…♡♥")
             has_hangul_dialogue = any("\uac00" <= ch <= "\ud7af" for ch in compact_txt) and len(set(compact_txt)) >= 3
             is_repeated_sfx = bool(
@@ -3856,6 +3899,7 @@ class DetectorMixin:
                 or (cjk_count >= 2 and unique_cjk >= 2 and is_narrow_vertical_col and area_per_char <= 8500 and region_area <= ref_area * 0.06)
                 or (unique_cjk >= 8 and region_area <= ref_area * 0.08 and area_per_char <= 9500)
                 or (cjk_count >= 1 and len(jp_hira_chars) >= 4 and unique_jp_prose >= 6 and len(jp_prose_chars) >= 7 and (region_area <= ref_area * 0.09 or area_per_char <= 2500))
+                or (len(jp_hira_chars) >= 3 and len(jp_kata_chars) >= 2 and len(jp_kana_seq) >= 7 and len(set(jp_kana_seq)) >= 6 and not has_mixed_kana_repeat and (region_area <= ref_area * 0.09 or area_per_char <= 2500))
                 or (has_hangul_dialogue and len(compact_txt) >= 5 and area_per_char <= 9500 and region_area <= ref_area * 0.08)
             )
             is_giant_sparse_art = (

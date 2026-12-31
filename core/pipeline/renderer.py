@@ -179,33 +179,38 @@ class RendererMixin:
 
         reach = 48
         sides = 0
+        # For a light/white box the enclosing border is dark (< 105); for a dark/black box it must
+        # be light (> 150) so a solid dark bar/panel background does not count as its own border.
+        def _is_border_px(arr: np.ndarray) -> np.ndarray:
+            return (arr < 105) if is_uniform_light else (arr > 150)
+
         # Ignore wide full-panel horizontal borders extending far beyond a narrow floating text box
         def _is_wide_panel_row(row_y: int) -> bool:
             if rw >= 0.60 * img_w:
                 return False
-            return float(np.mean(gray[row_y, :] < 105)) >= 0.75
+            return float(np.mean(_is_border_px(gray[row_y, :]))) >= 0.75
 
         # Top horizontal line across [rx1:rx2]
         ty0, ty1 = max(0, ry1 - reach), max(0, ry1)
         if ty1 - ty0 >= 2:
-            covs = np.mean(gray[ty0:ty1, max(0, rx1) : min(img_w, rx2)] < 105, axis=1)
+            covs = np.mean(_is_border_px(gray[ty0:ty1, max(0, rx1) : min(img_w, rx2)]), axis=1)
             best_i = int(np.argmax(covs))
             if float(covs[best_i]) >= 0.80 and not _is_wide_panel_row(ty0 + best_i):
                 sides += 1
         # Bottom horizontal line across [rx1:rx2]
         by0, by1 = min(img_h, ry2), min(img_h, ry2 + reach)
         if by1 - by0 >= 2:
-            covs = np.mean(gray[by0:by1, max(0, rx1) : min(img_w, rx2)] < 105, axis=1)
+            covs = np.mean(_is_border_px(gray[by0:by1, max(0, rx1) : min(img_w, rx2)]), axis=1)
             best_i = int(np.argmax(covs))
             if float(covs[best_i]) >= 0.80 and not _is_wide_panel_row(by0 + best_i):
                 sides += 1
         # Left vertical line across [ry1:ry2]
         lx0, lx1 = max(0, rx1 - reach), max(0, rx1)
-        if lx1 - lx0 >= 2 and float(np.max(np.mean(gray[max(0, ry1) : min(img_h, ry2), lx0:lx1] < 105, axis=0))) >= 0.80:
+        if lx1 - lx0 >= 2 and float(np.max(np.mean(_is_border_px(gray[max(0, ry1) : min(img_h, ry2), lx0:lx1]), axis=0))) >= 0.80:
             sides += 1
         # Right vertical line across [ry1:ry2]
         rx0, rx1_b = min(img_w, rx2), min(img_w, rx2 + reach)
-        if rx1_b - rx0 >= 2 and float(np.max(np.mean(gray[max(0, ry1) : min(img_h, ry2), rx0:rx1_b] < 105, axis=0))) >= 0.80:
+        if rx1_b - rx0 >= 2 and float(np.max(np.mean(_is_border_px(gray[max(0, ry1) : min(img_h, ry2), rx0:rx1_b]), axis=0))) >= 0.80:
             sides += 1
         return sides >= 3
 

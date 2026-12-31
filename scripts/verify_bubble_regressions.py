@@ -717,6 +717,86 @@ def test_narrow_tall_manga_bubble_long_word_split_sizing():
     print("[PASS] 30. narrow tall manga bubbles split bottleneck words and scale up")
 
 
+def test_mixed_kana_dialogue_kept_and_sfx_dropped():
+    """Kanji-less mixed Hiragana+Katakana dialogue sentences ending in っ/ー survive SFX filtering, while short/repeated SFX drop."""
+    inp = _new_inpainter(sfx_strictness=0.82)
+    img = Image.fromarray(np.full((800, 600, 3), 240, dtype=np.uint8))
+    cases = [
+        ("このオナホはやばいっ", True),
+        ("ドキッとさせないでっ", True),
+        ("どきっ", False),
+        ("ドキっと", False),
+        ("ビクッビクッ", False),
+        ("ザワザワするっ", False),
+        ("ちゅっ...ぷ...", False),
+        ("ペロ", False),
+    ]
+    for txt, should_keep in cases:
+        r = BubbleRegion(50, 50, 120, 260, source_text=txt, confidence=0.92, bubble_id=-1)
+        kept = inp._apply_sfx_strictness_filter(img, [r])
+        assert (len(kept) == 1) == should_keep, f"SFX filter mismatch for {txt!r}: kept={len(kept)}, expected={should_keep}"
+    print("[PASS] 31. mixed-kana dialogue kept while short/repeated SFX dropped")
+
+
+def test_outlined_text_on_halftone_not_rejected_as_screentone():
+    """White-outlined black glyph strokes over halftone pass noise check, while pure halftone dots stay rejected."""
+    inp = _new_inpainter(sfx_strictness=0.82)
+    # Pure regular halftone dot grid (tiny 2-6px dots on mid-gray background)
+    ht = np.full((260, 200, 3), 146, dtype=np.uint8)
+    for y in range(4, 256, 8):
+        for x in range(4, 196, 8):
+            cv2.rectangle(ht, (x, y), (x + 1, y + 1), (40, 40, 40), -1)
+    assert inp._is_noise_or_speedline_box(ht, 0, 0, 200, 260, 0.285), "Pure halftone grid should still be rejected"
+
+    # Dense white-outlined black strokes over the same halftone background (realistic manga column packing)
+    outlined = ht.copy()
+    for col_x in (26, 62, 98, 134, 170):
+        for row_y in range(24, 244, 28):
+            cv2.circle(outlined, (col_x, row_y), 13, (248, 248, 248), -1)
+            cv2.line(outlined, (col_x - 8, row_y - 4), (col_x + 8, row_y - 4), (8, 8, 8), 5)
+            cv2.line(outlined, (col_x, row_y - 8), (col_x, row_y + 8), (8, 8, 8), 5)
+    assert inp._has_outlined_glyph_strokes(outlined), "Outlined glyph strokes should be recognized"
+    assert not inp._is_noise_or_speedline_box(outlined, 0, 0, 200, 260, 0.285), "Outlined text over halftone must not be dropped"
+    print("[PASS] 32. outlined text on halftone kept while pure halftone grid rejected")
+
+
+def test_solid_dark_bar_gets_box_border_while_white_bordered_dark_box_kept():
+    """Solid borderless dark bar must get cleaned with box_border; white-bordered dark box stays enclosed."""
+    inp = _new_inpainter()
+    # 1. Borderless tilted/solid black bar over mid-gray art with light/red text
+    img = np.full((360, 260, 3), (85, 78, 72), dtype=np.uint8)
+    bar_pts = np.array([[10, 40], [180, 15], [220, 340], [50, 355]], dtype=np.int32)
+    cv2.fillPoly(img, [bar_pts], (0, 0, 0))
+    # Bright skin patch on right rim to mimic rotated bar rim contamination
+    cv2.rectangle(img, (195, 40), (260, 350), (220, 175, 150), -1)
+    cv2.fillPoly(img, [bar_pts], (0, 0, 0))
+    cv2.putText(img, "JP", (65, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (240, 240, 240), 4)
+    cv2.putText(img, "RED", (60, 210), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (210, 40, 40), 4)
+    r = BubbleRegion(42, 48, 160, 260, "src", translated_text="CLEAN BOX TEXT", bubble_id=-1, mask_pts=None)
+    gray_before = np.mean(img.astype(np.float32), axis=2)
+    assert not inp._has_enclosing_box_border(gray_before, r.x, r.y, r.x + r.w, r.y + r.h), (
+        "Solid black bar without a light border must not be treated as an enclosed box border"
+    )
+    inpainted = inp.inpaint(Image.fromarray(img), [r])
+    assert hasattr(r, "_box_border_cleaned"), "Solid dark bar region must get cleaned and boxed"
+    assert r._box_border_cleaned[4] == (0, 0, 0), f"Expected snapped black fill, got {r._box_border_cleaned[4]}"
+    inp_arr = np.array(inpainted)
+    assert np.all(inp_arr[r.y : r.y + r.h, r.x : r.x + r.w] == 0), "Source text inside dark bar was not erased"
+    rendered = np.array(inp.render_text(inpainted, [r]))
+    # White rounded border should appear around the cleaned dark box
+    assert float(np.mean(rendered[r.y - 4 : r.y + 4, r.x : r.x + r.w, 0] > 200)) > 0.30, "Expected white border on dark box"
+
+    # 2. Genuine white-bordered dark narration box sitting inside a dark panel remains enclosed
+    wbox = np.full((240, 240, 3), (20, 20, 20), dtype=np.uint8)
+    cv2.rectangle(wbox, (40, 40), (200, 200), (0, 0, 0), -1)
+    cv2.rectangle(wbox, (40, 40), (200, 200), (245, 245, 245), 3)
+    wgray = np.mean(wbox.astype(np.float32), axis=2)
+    assert inp._has_enclosing_box_border(wgray, 48, 48, 192, 192), (
+        "White-bordered dark narration box should still be detected as enclosed"
+    )
+    print("[PASS] 33. solid dark bar gets black box_border while white-bordered dark box stays enclosed")
+
+
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONUTF8", "1")
     test_maskless_white_oval()
@@ -749,4 +829,7 @@ if __name__ == "__main__":
     test_dark_cover_title_jagged_mask_rejected()
     test_tapered_bubble_no_exterior_seed_or_margin_leak()
     test_narrow_tall_manga_bubble_long_word_split_sizing()
-    print("\nALL 30 SHARED REGRESSION TESTS PASSED!")
+    test_mixed_kana_dialogue_kept_and_sfx_dropped()
+    test_outlined_text_on_halftone_not_rejected_as_screentone()
+    test_solid_dark_bar_gets_box_border_while_white_bordered_dark_box_kept()
+    print("\nALL 33 SHARED REGRESSION TESTS PASSED!")

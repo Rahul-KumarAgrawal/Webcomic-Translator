@@ -2470,6 +2470,15 @@ class InpaintMixin:
             edge_bg = (255, 255, 255)
         elif max(edge_bg) <= 45:
             edge_bg = (0, 0, 0)
+        elif max(edge_bg) <= 110:
+            # Tilted dark bars can contaminate the axis-aligned rim sample with adjacent art;
+            # snap to pure black when the interior is overwhelmingly solid black.
+            img_h, img_w = img_np.shape[:2]
+            patch = img_np[max(0, region.y) : min(img_h, region.y + region.h), max(0, region.x) : min(img_w, region.x + region.w)]
+            if patch.size > 0:
+                p_max = np.max(patch, axis=2)
+                if float(np.median(p_max)) <= 25.0 and float(np.mean(p_max <= 45)) >= 0.60:
+                    edge_bg = (0, 0, 0)
         img_np[fy1:fy2, fx1:fx2] = np.array(edge_bg, dtype=np.uint8).reshape(1, 1, 3)
         region._box_border_cleaned = (fx1, fy1, fx2, fy2, edge_bg)
 
