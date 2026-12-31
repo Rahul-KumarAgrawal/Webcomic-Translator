@@ -222,6 +222,24 @@ class DetectorMixin:
             if not getattr(r, "masks", None):
                 continue
             boxes = getattr(r, "boxes", None)
+            # Collect high-confidence YOLO11m-seg panel frames (cls=1) on this tile so any
+            # speech_bubble false positive that wraps an entire open panel frame is rejected.
+            frame_boxes = []
+            if target_cls_id is not None and boxes is not None:
+                frame_cls_id = next(
+                    (int(k) for k, v in (getattr(r, "names", None) or {}).items() if str(v).lower() == "frame"),
+                    1,
+                )
+                if frame_cls_id != int(target_cls_id):
+                    for f_idx, f_box in enumerate(boxes):
+                        if f_box.cls is None or int(f_box.cls[0]) != frame_cls_id:
+                            continue
+                        f_sc = float(f_box.conf[0]) if f_box.conf is not None else 0.0
+                        if f_sc < 0.65:
+                            continue
+                        fc = f_box.xyxy[0].cpu().numpy().tolist()
+                        frame_boxes.append((float(fc[0]), float(fc[1]) + y_off, float(fc[2]), float(fc[3]) + y_off))
+
             for idx, m in enumerate(r.masks.xy):
                 if target_cls_id is not None and boxes is not None and idx < len(boxes) and boxes[idx].cls is not None:
                     if int(boxes[idx].cls[0]) != int(target_cls_id):
@@ -239,6 +257,19 @@ class DetectorMixin:
                 bw, bh = bb[2] - bb[0], bb[3] - bb[1]
                 if bw > 0.96 * img_w and bh > 0.92 * ref_h:
                     continue
+                if frame_boxes:
+                    bb_a = max(1.0, bw * bh)
+                    is_panel_fp = False
+                    for fb in frame_boxes:
+                        fb_a = max(1.0, (fb[2] - fb[0]) * (fb[3] - fb[1]))
+                        ix = max(0.0, min(bb[2], fb[2]) - max(bb[0], fb[0]))
+                        iy = max(0.0, min(bb[3], fb[3]) - max(bb[1], fb[1]))
+                        inter = ix * iy
+                        if self._box_iou(bb, fb) >= 0.80 or (inter >= 0.82 * fb_a and inter >= 0.82 * bb_a):
+                            is_panel_fp = True
+                            break
+                    if is_panel_fp:
+                        continue
                 is_clipped = bool(
                     tile_h > 0 and img_h > 0 and ((y_off > 0 and bb[1] <= y_off + 18) or (y_end < img_h and bb[3] >= y_end - 18))
                 )
@@ -2002,6 +2033,40 @@ class DetectorMixin:
                             reg.text_mask_pts = None
                             reg.is_bubble_text = True
                             matched_bubble_ids.add(nb_id)
+                elif (
+                    not r_clipped
+                    and r_score >= 0.70
+                    and all(rg.bubble_id == -1 for rg, _ in overlapping_regs)
+                ):
+                    # Collapse multiple capped/overlapping partial YOLO fragments of the same
+                    # tall vertical column into one unclipped, high-confidence RT-DETR box.
+                    ov_regs = [rg for rg, _ in overlapping_regs]
+                    min_x1 = min(rg.x for rg in ov_regs)
+                    max_x2 = max(rg.x + rg.w for rg in ov_regs)
+                    all_inside = all(
+                        inter >= 0.72 * max(1, rg.w * rg.h)
+                        and rg.x >= rx1 - 24
+                        and (rg.x + rg.w) <= rx2 + 24
+                        for rg, inter in overlapping_regs
+                    )
+                    ov_sorted = sorted(ov_regs, key=lambda rg: rg.y)
+                    has_v_overlap = any(
+                        (ov_sorted[k].y + ov_sorted[k].h) > ov_sorted[k + 1].y + 24
+                        for k in range(len(ov_sorted) - 1)
+                    )
+                    max_rh = max(rg.h for rg in ov_regs)
+                    if (
+                        all_inside
+                        and (max_x2 - min_x1) <= 1.35 * rw
+                        and rh >= 1.25 * max_rh
+                        and (has_v_overlap or max_rh >= 700)
+                    ):
+                        keep_reg = ov_regs[0]
+                        keep_reg.x, keep_reg.y, keep_reg.w, keep_reg.h = rx1, ry1, rx2 - rx1, ry2 - ry1
+                        keep_reg.text_mask_pts = None
+                        keep_reg.is_bubble_text = False
+                        drop_ids = {id(rg) for rg in ov_regs[1:]}
+                        regions[:] = [rg for rg in regions if id(rg) not in drop_ids]
                 continue
 
             bubble_id, this_mask_pts = self._match_bubble_for_box(rx1, ry1, rx2, ry2, all_bubbles, img_np=img_np)
@@ -2035,7 +2100,26 @@ class DetectorMixin:
         # Fallback bubble segmentation rescue: if YOLO11m-seg left any text region unmatched (bubble_id == -1),
         # consult Ogkalu's YOLOv8 speech-bubble segmenter on only the tile(s) containing unmatched regions
         # so spiky/starburst bubbles missed by YOLO11m-seg still get their full bubble polygon.
-        unmatched_regs = [r for r in regions if r.bubble_id == -1]
+        # Skip regions that RT-DETR already confirmed as text_free (cid=2) with no overlapping RT-DETR bubble
+        # so pure floating-text pages don't pay for loading/running a second bubble model unnecessarily.
+        def _is_confirmed_text_free(reg: BubbleRegion) -> bool:
+            if not rt_texts:
+                return False
+            rcx, rcy = reg.x + reg.w * 0.5, reg.y + reg.h * 0.5
+            if any(bb[0] <= rcx <= bb[2] and bb[1] <= rcy <= bb[3] for bb, _ in rt_bubbles):
+                return False
+            r_area = max(1, reg.w * reg.h)
+            for r_sc, r_cid, r_bb, _r_cl in rt_texts:
+                if r_cid != 2 or r_sc < 0.70:
+                    continue
+                ix = max(0, min(reg.x + reg.w, r_bb[2]) - max(reg.x, r_bb[0]))
+                iy = max(0, min(reg.y + reg.h, r_bb[3]) - max(reg.y, r_bb[1]))
+                rb_area = max(1, (r_bb[2] - r_bb[0]) * (r_bb[3] - r_bb[1]))
+                if (ix * iy) >= 0.75 * min(r_area, rb_area):
+                    return True
+            return False
+
+        unmatched_regs = [r for r in regions if r.bubble_id == -1 and not _is_confirmed_text_free(r)]
         if use_y11_bubble and unmatched_regs and bubble_path.exists():
             try:
                 if not hasattr(self, "_ogkalu_bubble_model") or self._ogkalu_bubble_model is None:
@@ -3253,6 +3337,7 @@ class DetectorMixin:
             if ow - pad_x * 2 < 10:
                 return False
             top_r, bot_r = (a, b) if a.y <= b.y else (b, a)
+            v_overlap = (top_r.y + top_r.h) - bot_r.y
             gy1 = max(0, min(top_r.y + top_r.h, bot_r.y) - 10)
             gy2 = min(img_h, max(top_r.y + top_r.h, bot_r.y) + 10)
             if gy2 - gy1 < 4:
@@ -3271,6 +3356,10 @@ class DetectorMixin:
             else:
                 has_border = float(np.max(np.mean(band < 105, axis=1))) > 0.65
                 min_gutter = max(8, int(ow * 0.12))
+            # When two same-column boxes already overlap heavily vertically, inter-character
+            # spacing rows look uniform/blank; require a real horizontal border to block merging.
+            if v_overlap > 24:
+                return has_border
             uniform_blank_rows = int(np.sum(blank_band))
             return has_border or uniform_blank_rows >= min_gutter
 
@@ -3673,7 +3762,11 @@ class DetectorMixin:
         """Filter out 1-character bubble-tail/artifact text and strictness-scaled free-floating SFX."""
         import re
 
-        from core.ocr_postprocessor import is_garbage_ocr_text, is_sfx_or_non_meaningful_floating
+        from core.ocr_postprocessor import (
+            _is_lexical_jp_dialogue,
+            is_garbage_ocr_text,
+            is_sfx_or_non_meaningful_floating,
+        )
 
         try:
             strictness = max(0.0, min(0.95, float(self.cfg.get("sfx_strictness", 0.55))))
@@ -3945,11 +4038,19 @@ class DetectorMixin:
 
             has_label_colon = bool(re.search(r"[^\s:：][:：][^\s:：]", raw_txt))
             is_compact_cjk_phrase = (cjk_count >= 4 or has_label_colon) and area_per_char < 1500 and region_area <= ref_area * 0.03
+            is_jp_lex_col = (
+                is_narrow_vertical_col
+                and region_area <= ref_area * 0.06
+                and not is_repeated_sfx
+                and cjk_count == 0
+                and _is_lexical_jp_dialogue(compact_txt)
+            )
             if (
                 strictness >= 0.75
                 and text_len <= short_len_cutoff
                 and not is_compact_cjk_phrase
                 and not is_real_cjk_dialogue
+                and not is_jp_lex_col
             ):
                 print(
                     f"[SFX Filter] Dropping short outside-bubble text: '{r.source_text}' "
@@ -3964,6 +4065,7 @@ class DetectorMixin:
                 and area_per_char >= 2500
                 and not is_cjk_title_banner
                 and not is_real_cjk_dialogue
+                and not is_jp_lex_col
             ):
                 print(
                     f"[SFX Filter] Dropping oversized SFX/artwork: '{r.source_text[:30]}' "

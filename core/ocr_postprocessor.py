@@ -7,7 +7,109 @@ Local deterministic post-processing for OCR extracted text:
 """
 
 import re
+import threading
 from typing import List
+
+_JP_TAGGER_LOCK = threading.Lock()
+_JP_TAGGER = None  # None = uninitialized, False = unavailable
+
+
+def _get_jp_tagger():
+    """Lazily initialize offline fugashi/UniDic-lite tagger (shared, CPU-only, ~0.1-0.5ms/line)."""
+    global _JP_TAGGER
+    if _JP_TAGGER is not None:
+        return _JP_TAGGER or None
+    with _JP_TAGGER_LOCK:
+        if _JP_TAGGER is not None:
+            return _JP_TAGGER or None
+        try:
+            import fugashi
+
+            _JP_TAGGER = fugashi.Tagger()
+        except Exception:
+            _JP_TAGGER = False
+        return _JP_TAGGER or None
+
+
+def _is_lexical_jp_dialogue(core: str) -> bool:
+    """
+    Use offline UniDic-lite POS tags to recognize genuine Japanese dialogue/reactions
+    (adjectives, verbs, slang i-adjective contractions like きっつ->きつい) without
+    maintaining a manual word list, while keeping SFX adverbs/sighs dropped.
+    """
+    tagger = _get_jp_tagger()
+    if tagger is None:
+        return False
+    clauses = [c for c in re.split(r"[\.\…!！?？・~〜\-—–♡♥❤「」『』\(\)\[\]\s]+", core) if c]
+    for cl in clauses:
+        if len(cl) < 2:
+            continue
+        toks = list(tagger(cl))
+        if not toks or any(w.is_unk for w in toks):
+            continue
+        # Skip repeated ABAB/AAA sound clauses unless UniDic parses the clause (or っ-stripped base) as a real adjective (e.g. いい / いいっ).
+        is_rep = bool(re.fullmatch(r"(.{1,3})\1+[っッぁぃぅぇぉー]?", cl))
+        if is_rep:
+            if len(toks) == 1 and toks[0].feature.pos1 == "形容詞":
+                return True
+            base_r = re.sub(r"[っッー]+", "", cl)
+            if len(base_r) == 2 and base_r != cl:
+                bt_r = list(tagger(base_r))
+                if len(bt_r) == 1 and bt_r[0].feature.pos1 == "形容詞" and not bt_r[0].is_unk:
+                    return True
+            continue
+        # Reject bare single-token mimetic/onomatopoeic adverbs, sighs/moans, symbols, or particles.
+        if len(toks) == 1 and toks[0].feature.pos1 in ("副詞", "感動詞", "記号", "補助記号", "助詞", "助動詞"):
+            continue
+        # Reject bare short っ/ッ-ending verb forms like もぐっ (ambiguous with munching SFX).
+        if len(toks) == 1 and toks[0].feature.pos1 == "動詞" and cl.endswith(("っ", "ッ")) and len(cl) <= 4:
+            continue
+
+        has_real_word = False
+        has_func_tail = any(w.feature.pos1 in ("助詞", "助動詞") for w in toks)
+        all_real_or_func = True
+        for w in toks:
+            p1, p2 = w.feature.pos1, w.feature.pos2
+            surf = w.surface
+            if p1 == "形容詞" and len(surf) >= 2:
+                has_real_word = True
+            elif p1 == "動詞" and p2 == "一般" and len(surf) >= 2:
+                has_real_word = True
+            elif p1 == "動詞" and p2 == "非自立可能" and len(surf) >= 3 and has_func_tail:
+                has_real_word = True
+            elif p1 == "形状詞" and p2 == "一般" and len(surf) >= 2:
+                has_real_word = True
+            elif p1 == "名詞" and p2 == "普通名詞" and (len(surf) >= 3 or (len(surf) == 2 and has_func_tail)):
+                has_real_word = True
+            elif p1 == "代名詞" and len(surf) >= 2:
+                has_real_word = True
+            elif p1 in ("助詞", "助動詞", "補助記号", "接尾辞", "連体詞", "感動詞"):
+                continue
+            else:
+                all_real_or_func = False
+        if has_real_word and all_real_or_func:
+            return True
+
+        # Slang i-adjective contractions/clippings (e.g. きっつ -> きつい, さむっ -> さむい, いいっ -> いい).
+        if ("っ" in cl or "ッ" in cl) and not is_rep:
+            base = re.sub(r"[っッー]+", "", cl)
+            if 2 <= len(base) <= 4 and base != cl:
+                btoks = list(tagger(base))
+                if len(btoks) == 1 and btoks[0].feature.pos1 == "形容詞" and not btoks[0].is_unk:
+                    return True
+                cand = base + "い"
+                ctoks = list(tagger(cand))
+                if (
+                    len(ctoks) == 1
+                    and ctoks[0].surface == cand
+                    and not ctoks[0].is_unk
+                    and (
+                        (ctoks[0].feature.pos1 == "形容詞" and ctoks[0].feature.pos2 == "一般")
+                        or (ctoks[0].feature.pos1 == "接尾辞" and ctoks[0].feature.pos2 == "形容詞的")
+                    )
+                ):
+                    return True
+    return False
 
 _LATIN_LETTER = r"A-Za-zÁÉÍÓÚÜÑáéíóúüñÀÈÌÒÙÃÕÂÊÎÔÛÇàèìòùãõâêîôûç"
 
@@ -71,7 +173,7 @@ _MEANINGFUL_HIRAGANA = {
     "それ", "あれ", "どれ", "だれ", "いつ", "どこ", "すき", "きらい", "すごい",
     "こわい", "かわいい", "うれしい", "かなしい", "くるしい", "いたい", "くそ",
     "ばか", "あほ", "おはよう", "おやすみ", "さよなら", "ただいま", "おかえり",
-    "いらっしゃい", "すみません", "すいません", "おねがい", "だいじょうぶ",
+    "いらっしゃい", "すみません", "すいません", "おねがい", "だいじょうぶ", "やばい",
 }
 
 _CJK_ONOMATOPOEIA_CHARS = set("轟啪咚咔嚓嘩啦砰咻嗖哐咣叮噹嗡唰噌嘶噗嗒滴答呼呼嘩啦刷轰隆哗")
@@ -178,8 +280,10 @@ def is_sfx_or_non_meaningful_floating(text: str, conf: float = 1.0) -> bool:
     has_hangul = any("\uac00" <= c <= "\ud7af" for c in core)
 
     # ABAB or AAA repeated-sound SFX across Kana / Hangul / CJK (e.g. ドキドキ, ゴゴゴ, 두근두근, 轟轟)
+    # Exception: 2-char repeated real Hiragana adjectives with emphatic っ (e.g. いいっ).
     if re.fullmatch(r"(.{1,3})\1+[ッっーァィゥェォぁぃぅぇぉ]?", core):
-        return True
+        if not (has_hira and not has_kata and not has_kanji and len(core) <= 3 and _is_lexical_jp_dialogue(core)):
+            return True
 
     # 1. CJK Kanji: keep real narration/captions/dialogue; drop pure Chinese onomatopoeia
     if has_kanji:
@@ -211,8 +315,21 @@ def is_sfx_or_non_meaningful_floating(text: str, conf: float = 1.0) -> bool:
         # Real Hiragana sentences/clauses usually contain grammar endings or >= 5 distinct chars
         if re.search(r"(?:って|かな|だよ|なの|です|ます|ない|いる|ある|から|けど|して|した|った|んだ)", core):
             return False
+        # Keep diverse heart-marked lines (e.g. 'おっほぉ...♡') without letting short/repeated SFX
+        # through, and leave `core` untouched so trailing hearts still shield 'おまんごぢぬぅ♡' / 'うまぁ♡'.
+        kana_only = re.sub(r"[\.\…!！?？・~〜\-—–♡♥❤「」『』\(\)\[\]]+", "", core)
+        has_kana_repeat = bool(re.search(r"(.)\1{1,}", kana_only) or re.search(r"(.{2,3})\1", kana_only))
+        has_heart = any(ch in compact for ch in "♡♥❤")
+        if has_heart and len(kana_only) >= 4 and len(set(kana_only)) >= 3 and not has_kana_repeat:
+            return False
         # Sighs / stutters / sokuon-ending / short non-lexical Hiragana SFX (e.g. どきっ, びくっ, はぁぁ, わわっ)
-        if core.endswith(("っ", "ぁ", "ぃ", "ぅ", "ぇ", "ぉ", "ー")) or re.search(r"(.)\1{1,}", core):
+        if _is_lexical_jp_dialogue(core):
+            return False
+        if (
+            core.endswith(("っ", "ぁ", "ぃ", "ぅ", "ぇ", "ぉ", "ー"))
+            or re.search(r"(.)\1{1,}", core)
+            or re.fullmatch(r"(.{1,3})\1+[っぁぃぅぇぉー]?", kana_only)
+        ):
             return True
         if len(core) <= 3:
             return True
@@ -235,6 +352,8 @@ def is_sfx_or_non_meaningful_floating(text: str, conf: float = 1.0) -> bool:
             and kata_cnt >= 2
             and not has_repeated_sfx_unit
         ):
+            return False
+        if _is_lexical_jp_dialogue(core):
             return False
         if core.endswith(("っ", "ッ", "ー")) or len(core) <= 5:
             return True

@@ -365,6 +365,20 @@ class InpaintMixin:
         non_ink = in_px[luma > 100] if float(np.mean(bg)) > 120.0 else in_px[luma < 150]
         if len(non_ink) < 20:
             return False
+        # Reject giant jagged masks (>= 8% of page) filled with substantial mid-gray artwork shading
+        # (e.g. YOLO11m-seg grabbing an entire open white manga panel + chest/background shading),
+        # and narrower very-jagged masks (>= 5% of page, circularity < 0.20) dominated by gray shading
+        # (e.g. grabbing speedlines/panel background around tall floating text).
+        area_pts = float(cv2.contourArea(pts))
+        page_frac = area_pts / float(max(1, img_h * img_w))
+        mid_gray_frac = float(np.mean((luma >= 120.0) & (luma <= 220.0)))
+        if page_frac >= 0.08 and mid_gray_frac >= 0.12:
+            return True
+        perim_pts = float(cv2.arcLength(pts, True))
+        circ_pts = (4.0 * float(np.pi) * area_pts) / (perim_pts * perim_pts) if perim_pts > 0.0 else 0.0
+        if page_frac >= 0.05 and circ_pts < 0.20 and mid_gray_frac >= 0.28:
+            return True
+
         # Preserve real monochrome spiky starburst bubbles (pure white/cream interior + crisp dark spikes):
         # anti-aliased gray spike tips must NOT trigger a false "fake artwork" rejection.
         if float(np.mean(bg)) >= 210.0:
@@ -1406,6 +1420,10 @@ class InpaintMixin:
         new_pts = np.asarray(healed_poly, dtype=np.int32).reshape(-1, 2)
         nx1, ny1 = int(np.min(new_pts[:, 0])), int(np.min(new_pts[:, 1]))
         nx2, ny2 = int(np.max(new_pts[:, 0])) + 1, int(np.max(new_pts[:, 1])) + 1
+        # Never accept a "healed" polygon that drifted off the actual text region (e.g. into a white gutter above a panel).
+        rcy_chk = region.y + region.h * 0.5
+        if not (ny1 <= rcy_chk <= ny2) or not InpaintMixin._mask_covers_region(new_pts.tolist(), region):
+            return False
         for o in others:
             if InpaintMixin._bbox_overlap_ratio(nx1, ny1, nx2, ny2, o.x, o.y, o.x + o.w, o.y + o.h) > 0.15:
                 return False
@@ -1593,7 +1611,7 @@ class InpaintMixin:
             rx1 + pad_in_x : max(rx1 + pad_in_x, rx2 - pad_in_x),
         ] = False
         dark_ext_closed = cv2.morphologyEx(
-            (dark_ol & outside_txt).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)
+            (dark_ol & outside_txt).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)
         )
         dark_barrier = np.where(outside_txt, np.maximum(dark_ol, dark_ext_closed), dark_ol).astype(np.uint8)
 
@@ -2076,6 +2094,53 @@ class InpaintMixin:
                         patch_np, fill_mask, region, bx1, by1, img_size=(img_w, img_h)
                     )
 
+                    # Recover leftover text strokes inside (eroded & text_mask) that faint scan tints
+                    # (e.g. pale-pink white-out diff ~31-32 vs solid_bg_threshold=30) carved out of solid fill,
+                    # and on smooth pure-white bubbles also recover thin border-touching glyph stubs (e.g. 哥/是).
+                    if min(bg_color) >= 220 and tx2 > tx1 and ty2 > ty1 and np.any(eroded > 0):
+                        gray_rec = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY)
+                        uncov_t = (eroded > 0) & (text_mask > 0) & (fill_mask == 0)
+                        if np.any(uncov_t & (gray_rec < 165)):
+                            rim_rec = poly_mask == 0
+                            if by1 > 0:
+                                rim_rec[0, :] = True
+                            if by2 < img_h:
+                                rim_rec[-1, :] = True
+                            if bx1 > 0:
+                                rim_rec[:, 0] = True
+                            if bx2 < img_w:
+                                rim_rec[:, -1] = True
+                            dark_rec = (gray_rec < 155).astype(np.uint8)
+                            nd_r, ld_r = cv2.connectedComponents(dark_rec, connectivity=8)
+                            ext_ids_r = [int(l) for l in np.unique(ld_r[rim_rec]) if l > 0] if nd_r > 1 else []
+                            ext_dark_r = np.isin(ld_r, ext_ids_r) if ext_ids_r else np.zeros_like(dark_rec, dtype=bool)
+                            iso_ink_r = uncov_t & (dark_rec > 0) & (~ext_dark_r)
+                            if np.any(iso_ink_r):
+                                iso_dil = cv2.dilate(
+                                    iso_ink_r.astype(np.uint8) * 255,
+                                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+                                )
+                                ext_prot = cv2.dilate(ext_dark_r.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+                                iso_dil[(eroded == 0) | ext_prot] = 0
+                                fill_mask = np.maximum(fill_mask, iso_dil)
+                            # Smooth pure-white oval: recover thin glyph strokes inside eroded & text_mask
+                            # even if their tip barely touches the bubble's black border (skip thick hair/walls).
+                            if min(bg_color) >= 240 and not self._is_jagged_mask(region.mask_pts):
+                                deep_er = erode_roi_mask(
+                                    poly_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)), bx1, by1, bx2, by2, img_w, img_h
+                                )
+                                stub_zone = (deep_er > 0) & (text_mask > 0) & (fill_mask == 0) & (dark_rec > 0)
+                                if np.any(stub_zone):
+                                    stroke_dt = cv2.distanceTransform(dark_rec, cv2.DIST_L2, 5)
+                                    thin_stub = stub_zone & (stroke_dt <= 4.5)
+                                    if np.any(thin_stub):
+                                        stub_dil = cv2.dilate(
+                                            thin_stub.astype(np.uint8) * 255,
+                                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                                        )
+                                        stub_dil[deep_er == 0] = 0
+                                        fill_mask = np.maximum(fill_mask, stub_dil)
+
                     # Do not let cleaning a bubble creep into a neighbor bubble that is marked skip_inpaint
                     # (while protecting this active region's own text box from overlapping ignored duplicates)
                     self._zero_ignored_neighbors_mask(fill_mask, bx1, by1, region, other_regions, pad=2)
@@ -2464,7 +2529,10 @@ class InpaintMixin:
     def _paint_box_border_patch(
         self, img_np: np.ndarray, region: BubbleRegion, fx1: int, fy1: int, fx2: int, fy2: int
     ) -> None:
-        """Solid-fill *(fx1:fx2, fy1:fy2)* and record `_box_border_cleaned` for border drawing."""
+        """Oval-fill the enclosing speech-bubble patch and record `_box_border_cleaned` for border drawing."""
+        import cv2
+        from core.pipeline.renderer import RendererMixin
+
         edge_bg = self._sample_bg_color_np(img_np, region)
         if min(edge_bg) >= 195:
             edge_bg = (255, 255, 255)
@@ -2479,8 +2547,40 @@ class InpaintMixin:
                 p_max = np.max(patch, axis=2)
                 if float(np.median(p_max)) <= 25.0 and float(np.mean(p_max <= 45)) >= 0.60:
                     edge_bg = (0, 0, 0)
-        img_np[fy1:fy2, fx1:fx2] = np.array(edge_bg, dtype=np.uint8).reshape(1, 1, 3)
-        region._box_border_cleaned = (fx1, fy1, fx2, fy2, edge_bg)
+        img_h, img_w = img_np.shape[:2]
+        if RendererMixin._should_use_rect_box_border(region.w, region.h):
+            # Ultra-tall/long banners use a tight rounded rectangle (no surfboard oval overshoot, no square corners).
+            ox1, oy1 = max(2, fx1), max(2, fy1)
+            ox2, oy2 = min(img_w - 3, fx2), min(img_h - 3, fy2)
+            rw_r, rh_r = max(1, ox2 - ox1), max(1, oy2 - oy1)
+            rad = RendererMixin._box_border_rect_radius(rw_r, rh_r)
+            from PIL import ImageDraw
+            rm = Image.new("L", (rw_r, rh_r), 0)
+            ImageDraw.Draw(rm).rounded_rectangle([0, 0, rw_r - 1, rh_r - 1], radius=rad, fill=255)
+            shape_mask = np.asarray(rm)
+            # Still clear full inner text box [fx1:fx2, fy1:fy2] so no corner glyph peeks out of the rounded radius
+            shape_name = "rect"
+        else:
+            ox1, oy1, ox2, oy2 = RendererMixin._compute_box_border_oval_bbox(fx1, fy1, fx2, fy2, (img_w, img_h))
+            oval_w = ox2 - ox1
+            oval_h = oy2 - oy1
+            # Fill strictly inside the oval (ellipse) so no sharp square corners stick out past the border.
+            shape_mask = np.zeros((oval_h, oval_w), dtype=np.uint8)
+            cv2.ellipse(
+                shape_mask,
+                (oval_w // 2, oval_h // 2),
+                (max(1, oval_w // 2), max(1, oval_h // 2)),
+                0,
+                0,
+                360,
+                255,
+                -1,
+            )
+            shape_name = "oval"
+        patch_dst = img_np[oy1:oy2, ox1:ox2]
+        patch_dst[shape_mask > 0] = np.array(edge_bg, dtype=np.uint8)
+        region._box_border_cleaned = (ox1, oy1, ox2, oy2, edge_bg)
+        region._box_border_shape = shape_name
 
     @classmethod
     def _detect_maskless_dark_box_white_halo(

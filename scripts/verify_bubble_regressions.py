@@ -783,8 +783,12 @@ def test_solid_dark_bar_gets_box_border_while_white_bordered_dark_box_kept():
     inp_arr = np.array(inpainted)
     assert np.all(inp_arr[r.y : r.y + r.h, r.x : r.x + r.w] == 0), "Source text inside dark bar was not erased"
     rendered = np.array(inp.render_text(inpainted, [r]))
-    # White rounded border should appear around the cleaned dark box
-    assert float(np.mean(rendered[r.y - 4 : r.y + 4, r.x : r.x + r.w, 0] > 200)) > 0.30, "Expected white border on dark box"
+    # White oval border should appear at the top apex and mid-left/mid-right edges of the oval
+    ox1, oy1, ox2, oy2, _ = r._box_border_cleaned
+    omx, omy = (ox1 + ox2) // 2, (oy1 + oy2) // 2
+    assert np.any(rendered[oy1 : oy1 + 12, omx - 8 : omx + 8, 0] > 200), "Expected white oval top border"
+    assert np.any(rendered[omy - 8 : omy + 8, ox1 : ox1 + 12, 0] > 200), "Expected white oval left border"
+    assert np.any(rendered[omy - 8 : omy + 8, ox2 - 12 : ox2, 0] > 200), "Expected white oval right border"
 
     # 2. Genuine white-bordered dark narration box sitting inside a dark panel remains enclosed
     wbox = np.full((240, 240, 3), (20, 20, 20), dtype=np.uint8)
@@ -795,6 +799,306 @@ def test_solid_dark_bar_gets_box_border_while_white_bordered_dark_box_kept():
         "White-bordered dark narration box should still be detected as enclosed"
     )
     print("[PASS] 33. solid dark bar gets black box_border while white-bordered dark box stays enclosed")
+
+
+def test_hiragana_yabai_and_heart_marked_lines():
+    """Keep Hiragana 'やばい' and diverse heart-marked lines while still dropping short/repeated SFX."""
+    inp = _new_inpainter(sfx_strictness=0.82)
+    img = Image.fromarray(np.full((1791, 1280, 3), 240, dtype=np.uint8))
+    cases = [
+        ("おほぉっ♥やばいい♥", True),
+        ("おっほぉ...♡", True),
+        ("ほらほらぁ♡どっぴゅん♡どっぴゅん♡", True),
+        ("おまんごぢぬぅ♡", True),
+        ("うまぁ♡", True),
+        ("びく♡", False),
+        ("はぁぁぁ♡", False),
+        ("どきどき♡", False),
+        ("ぷるぷる♡", False),
+        ("どきっ", False),
+        ("はぁぁ", False),
+        ("わわっ", False),
+        ("ざわわ", False),
+        ("ちゅっ...ぷ...", False),
+    ]
+    for txt, should_keep in cases:
+        r = BubbleRegion(50, 50, 120, 260, source_text=txt, confidence=0.92, bubble_id=-1)
+        kept = inp._apply_sfx_strictness_filter(img, [r])
+        assert (len(kept) == 1) == should_keep, f"Hiragana SFX mismatch for {txt!r}: kept={len(kept)}, expected={should_keep}"
+    print("[PASS] 34. Hiragana やばい and diverse heart-marked lines kept while SFX stay dropped")
+
+
+def test_overlapping_tall_column_fragments_merge():
+    """Overlapping same-column vertical text fragments merge when no horizontal panel border separates them."""
+    inp = _new_inpainter()
+    img = np.full((1800, 1000, 3), (255, 160, 190), dtype=np.uint8)
+    for y in range(160, 1620, 60):
+        cv2.rectangle(img, (150, y), (220, y + 36), (255, 255, 255), -1)
+    regs = [
+        BubbleRegion(126, 146, 138, 943, ""),
+        BubbleRegion(135, 712, 125, 936, ""),
+    ]
+    merged = inp._merge_nearby_regions(regs, image=Image.fromarray(img))
+    assert len(merged) == 1, f"Expected 2 overlapping fragments to merge into 1 column, got {len(merged)}"
+    assert merged[0].y == 146 and (merged[0].y + merged[0].h) == 1648
+
+    # Still must NOT merge if a real dark horizontal panel border cuts across the overlap zone
+    img_b = img.copy()
+    cv2.line(img_b, (0, 900), (1000, 900), (10, 10, 10), 6)
+    regs_b = [
+        BubbleRegion(126, 146, 138, 943, ""),
+        BubbleRegion(135, 712, 125, 936, ""),
+    ]
+    merged_b = inp._merge_nearby_regions(regs_b, image=Image.fromarray(img_b))
+    assert len(merged_b) == 2, "Real horizontal panel border must still block merging"
+    print("[PASS] 35. overlapping tall column fragments merge unless blocked by horizontal border")
+
+
+def test_giant_jagged_shaded_panel_mask_rejected():
+    """A jagged monochrome mask covering >=8% of the page with >=12% mid-gray shading is rejected as fake artwork."""
+    inp = _new_inpainter()
+    img = np.full((1000, 800, 3), 255, dtype=np.uint8)
+    # Build a jagged (>=0.30? no, <0.30 circularity) polygon covering >12% of the page with soft gray shading
+    pts = []
+    for k in range(40):
+        ang = 2.0 * np.pi * k / 40.0
+        rad = 260 if k % 2 == 0 else 110
+        pts.append([int(260 + rad * np.cos(ang)), int(480 + rad * 1.3 * np.sin(ang))])
+    poly = np.array(pts, dtype=np.int32)
+    cv2.fillPoly(img, [poly], (255, 255, 255))
+    cv2.rectangle(img, (120, 380), (400, 720), (175, 175, 175), -1)
+    cv2.polylines(img, [poly], True, (20, 20, 20), 6)
+    assert inp._is_fake_artwork_mask(img, poly.tolist()), "Giant shaded jagged panel mask must be rejected"
+    print("[PASS] 36. giant jagged shaded open-panel mask rejected as fake artwork")
+
+
+def test_yolo11_frame_mask_rejects_panel_bubble_false_positive():
+    """A YOLO11m-seg speech_bubble mask matching a high-conf panel frame (cls=1) must be dropped, keeping real bubbles."""
+    from types import SimpleNamespace
+    import torch
+
+    inp = _new_inpainter()
+    panel_poly = np.array([[0, 100], [400, 100], [400, 700], [0, 700]], dtype=np.float32)
+    real_poly = np.array([[50, 140], [190, 140], [190, 260], [50, 260]], dtype=np.float32)
+    boxes = [
+        SimpleNamespace(cls=torch.tensor([1]), conf=torch.tensor([0.96]), xyxy=torch.tensor([[0, 98, 400, 702]], dtype=torch.float32)),
+        SimpleNamespace(cls=torch.tensor([2]), conf=torch.tensor([0.70]), xyxy=torch.tensor([[0, 100, 400, 700]], dtype=torch.float32)),
+        SimpleNamespace(cls=torch.tensor([2]), conf=torch.tensor([0.95]), xyxy=torch.tensor([[50, 140, 190, 260]], dtype=torch.float32)),
+    ]
+    res = [SimpleNamespace(names={0: "character", 1: "frame", 2: "speech_bubble"}, boxes=boxes, masks=SimpleNamespace(xy=[panel_poly, panel_poly, real_poly]))]
+    all_b, all_bb, all_sc, all_cl = [], [], [], []
+    inp._append_yolo_bubble_masks(res, 0, 1000, 1500, all_b, all_bb, bubble_scores=all_sc, tile_h=1500, img_h=1500, bubble_clipped=all_cl, target_cls_id=2)
+    assert len(all_b) == 1, f"Expected only real bubble kept after frame FP filter, got {len(all_b)}"
+    assert all_bb[0][0] == 50.0 and all_bb[0][2] == 190.0
+    print("[PASS] 37. YOLO11m-seg frame class rejects full-panel bubble false positives")
+
+
+def test_long_box_border_uses_rounded_rect_instead_of_oval():
+    """Ultra-tall/long floating banners use rounded rect instead of surfboard oval; normal ones stay oval."""
+    inp = _new_inpainter()
+    img = np.full((1800, 1000, 3), (255, 160, 190), dtype=np.uint8)
+    r_tall = BubbleRegion(100, 120, 130, 1450, "src", translated_text="VERY LONG VERTICAL NARRATION TEXT", bubble_id=-1, mask_pts=None)
+    r_norm = BubbleRegion(500, 300, 150, 290, "src", translated_text="SHORT LINE", bubble_id=-1, mask_pts=None)
+    inpainted = inp.inpaint(Image.fromarray(img), [r_tall, r_norm])
+    assert getattr(r_tall, "_box_border_shape", None) == "rect", f"Expected rect for tall banner, got {getattr(r_tall, '_box_border_shape', None)}"
+    assert getattr(r_norm, "_box_border_shape", None) == "oval", f"Expected oval for normal text, got {getattr(r_norm, '_box_border_shape', None)}"
+    # Tall rect stays tight around the banner instead of overshooting vertically like an oval
+    _, ty1, _, ty2, _ = r_tall._box_border_cleaned
+    assert ty1 >= 112 and ty2 <= 1578, f"Tall rect overshot vertically: {ty1}..{ty2}"
+    rendered = np.array(inp.render_text(inpainted, [r_tall, r_norm]))
+    # Top-left corner of rounded rect's near-top edge (x=tx1+30, y=ty1) should have border, not just apex
+    assert np.any(rendered[ty1 : ty1 + 10, 126:146, 0] < 60), "Expected rounded-rect top border on tall banner"
+    print("[PASS] 38. ultra-tall/long box_border uses rounded rectangle while normal text stays oval")
+
+
+def test_heal_flat_mask_rejects_drifted_gutter_polygon():
+    """_heal_flat_mask must not replace a bubble mask with a white gutter polygon above the panel."""
+    inp = _new_inpainter()
+    img = np.full((600, 300, 3), 255, dtype=np.uint8)
+    # Top panel border separating white gutter (y=0..220) from bubble panel (y=224..580)
+    cv2.rectangle(img, (20, 224), (280, 580), (230, 230, 230), -1)
+    cv2.line(img, (20, 224), (280, 224), (10, 10, 10), 4)
+    cv2.ellipse(img, (150, 355), (42, 74), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(img, (150, 355), (42, 74), 0, 0, 360, (10, 10, 10), 3)
+    # Flattened top edge mask right on the real oval
+    pts = [[125, 283], [175, 283], [192, 355], [175, 428], [125, 428], [108, 355]]
+    r = BubbleRegion(120, 288, 60, 130, "src", translated_text="I-I mean, it's not like...", bubble_id=0, mask_pts=pts, is_bubble_text=True)
+    healed = inp._heal_flat_mask(img, r, other_regions=[])
+    if healed:
+        assert inp._mask_covers_region(r.mask_pts, r), "Healed mask drifted off the text region!"
+        ys = [p[1] for p in r.mask_pts]
+        assert min(ys) <= r.y + r.h * 0.5 <= max(ys)
+    # Also ensure _auto_font_size respects allow_row_spans_rebuild=False (does not widen enclosed white bubble)
+    r_fl = BubbleRegion(120, 288, 60, 130, "src", translated_text="I-I mean, it's not like...", bubble_id=-1, mask_pts=None, is_bubble_text=False)
+    sz_no_rebuild = inp._auto_font_size(r_fl, r_fl.translated_text, "./fonts/anime_ace.ttf", row_spans=None, content_mode="manga", allow_row_spans_rebuild=False)
+    assert sz_no_rebuild <= 14, f"Expected tight font_size without widening rebuild, got {sz_no_rebuild}"
+    print("[PASS] 39. _heal_flat_mask rejects drifted gutter polygon and _auto_font_size respects no-rebuild")
+
+
+def test_solid_white_bubble_erases_text_touching_faint_pink_tint():
+    """Isolated dark text touching a pale-pink scan tint (diff~32) at a solid white bubble edge must still erase."""
+    inp = _new_inpainter(solid_bg_threshold=30)
+    img = np.full((340, 280, 3), 205, dtype=np.uint8)
+    cv2.rectangle(img, (30, 30), (250, 310), (255, 255, 255), -1)
+    cv2.rectangle(img, (30, 30), (250, 310), (10, 10, 10), 4)
+    # Pale-pink white-out strip (RGB 235,224,224 -> diff 31 > threshold 30) touching the right outline
+    img[110:280, 212:248] = (235, 224, 224)
+    cv2.putText(img, "TXT", (148, 175), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (10, 10, 10), 4)
+    poly = [[32, 32], [248, 32], [248, 308], [32, 308]]
+    r = BubbleRegion(50, 60, 185, 210, "src", translated_text="OK", bubble_id=0, mask_pts=poly, is_bubble_text=True)
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    # All dark ink inside text area touching the faint pink strip must be erased
+    assert int(np.sum(out[120:195, 145:230, 0] < 100)) == 0, "Text touching pale-pink scan tint was left un-erased"
+    # Outer dark border stays intact (cv2.rectangle thickness=4 around y=30 spans y=28..32)
+    assert float(np.mean(out[29:32, 30:250, 0] < 60)) > 0.98
+    print("[PASS] 40. solid white bubble erases isolated text touching faint scan tint")
+
+
+def test_smooth_white_bubble_erases_thin_border_touching_glyph_stub():
+    """Smooth white oval erases thin border-touching glyph stubs strictly inside deep_er & text_mask."""
+    inp = _new_inpainter()
+    img = np.full((320, 240, 3), 20, dtype=np.uint8)
+    cv2.ellipse(img, (120, 160), (75, 130), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(img, (120, 160), (75, 130), 0, 0, 360, (10, 10, 10), 3)
+    # Thin horizontal glyph stroke touching the left border and protruding 30px inward
+    cv2.rectangle(img, (48, 120), (88, 124), (10, 10, 10), -1)
+    cv2.rectangle(img, (62, 114), (66, 138), (10, 10, 10), -1)
+    ang = np.linspace(0, 2 * np.pi, 36, endpoint=False)
+    poly = np.stack([120 + 75 * np.cos(ang), 160 + 130 * np.sin(ang)], axis=1).astype(np.int32).tolist()
+    r = BubbleRegion(50, 80, 140, 160, "src", translated_text="OK", bubble_id=0, mask_pts=poly, is_bubble_text=True)
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    # Thin interior stroke (>= 7px inside oval) must be erased
+    assert int(np.sum(out[114:138, 60:88, 0] < 100)) == 0, "Thin border-touching glyph stub was not erased"
+    # Outer dark border stays intact
+    assert float(np.mean(out[155:165, 43:48, 0] < 60)) > 0.70
+    print("[PASS] 41. smooth white bubble erases thin border-touching glyph stubs")
+
+
+def test_narrow_jagged_shaded_panel_mask_rejected():
+    """Jagged mask covering 5-8% of page with heavy mid-gray shading (Oniichan p33) is rejected, while <=4.5% starburst stays kept."""
+    inp = _new_inpainter()
+    # Canvas 1450x2000 (~2.9M px); jagged polygon ~6.2% of page (area ~180k, circ < 0.20), mid-gray luma=170
+    h, w = 2000, 1450
+    img = np.full((h, w, 3), 170, dtype=np.uint8)
+    # Long jagged comb-like strip (~300x700) giving low circularity (< 0.20) and ~6.2% page area
+    pts = []
+    for k in range(18):
+        y = k * 40
+        pts.append([1040 + (0 if k % 2 == 0 else 100), y])
+    for k in range(17, -1, -1):
+        y = k * 40
+        pts.append([1430 - (0 if k % 2 == 0 else 100), y])
+    pts_arr = np.asarray(pts, dtype=np.int32)
+    area = float(cv2.contourArea(pts_arr))
+    perim = float(cv2.arcLength(pts_arr, True))
+    circ = (4.0 * np.pi * area) / (perim * perim)
+    pf = area / float(h * w)
+    assert pf >= 0.05 and pf < 0.08 and circ < 0.20, f"Bad test geometry: pf={pf:.3f}, circ={circ:.3f}"
+    # Mix white and mid-gray >= 28% inside polygon
+    poly_m = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(poly_m, [pts_arr], 255)
+    img[(poly_m > 0) & (np.arange(h)[:, None] % 2 == 0)] = (250, 250, 250)
+    assert inp._is_fake_artwork_mask(img, pts), "Expected narrow jagged shaded mask (p33) to be rejected"
+
+    # Real smaller starburst (~4.2% of page, white interior + dark spikes) must stay preserved
+    img2 = np.full((h, w, 3), 170, dtype=np.uint8)
+    cx, cy = 700, 1000
+    sb = []
+    for i in range(48):
+        ang = 2.0 * np.pi * i / 48.0
+        r = 250 if i % 2 == 0 else 145
+        sb.append([int(cx + r * np.cos(ang)), int(cy + r * np.sin(ang))])
+    sb_arr = np.asarray(sb, dtype=np.int32)
+    sb_pf = float(cv2.contourArea(sb_arr)) / float(h * w)
+    assert sb_pf < 0.05, f"Starburst test geometry too large: pf={sb_pf:.3f}"
+    cv2.fillPoly(img2, [sb_arr], (252, 252, 252))
+    cv2.polylines(img2, [sb_arr], True, (20, 20, 20), 6)
+    assert not inp._is_fake_artwork_mask(img2, sb), "Expected real smaller starburst (<=4.5%) to stay kept"
+    print("[PASS] 42. narrow jagged shaded panel mask rejected while smaller starburst kept")
+
+
+def test_shared_double_bubble_no_span_overlap():
+    """Two side-by-side regions sharing one spiky double-bubble mask (Oniichan p36) must partition cleanly with zero span overlap."""
+    inp = _new_inpainter()
+    h, w = 700, 1200
+    img = np.full((h, w), 255, dtype=np.uint8)
+    m = np.zeros((h, w), dtype=np.uint8)
+    cv2.ellipse(m, (815, 330), (125, 210), 0, 0, 360, 255, -1)
+    cv2.ellipse(m, (1015, 380), (110, 210), 0, 0, 360, 255, -1)
+    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    pts = cnts[0].reshape(-1, 2).tolist()
+    r0 = BubbleRegion(745, 176, 140, 305, "src0", translated_text="Onii-chan is going to pour all his sperm into Hikari's pussy......!!", bubble_id=0, mask_pts=pts, is_bubble_text=True)
+    r1 = BubbleRegion(953, 218, 121, 332, "src1", translated_text="Onii-chan can't hold it anymore...", bubble_id=0, mask_pts=pts, is_bubble_text=True)
+    rs0 = inp._build_bubble_row_spans(r0, use_full_bubble=True, other_regions=[r1], img_w=w, img_gray=img, content_mode="manga")
+    rs1 = inp._build_bubble_row_spans(r1, use_full_bubble=True, other_regions=[r0], img_w=w, img_gray=img, content_mode="manga")
+    assert rs0 is not None and rs1 is not None
+    max_rx0 = max(rs0["base_x"] + s[1] for s in rs0["rows"][rs0["top"] : rs0["bottom"]] if s is not None)
+    min_lx1 = min(rs1["base_x"] + s[0] for s in rs1["rows"][rs1["top"] : rs1["bottom"]] if s is not None)
+    assert max_rx0 < min_lx1, f"Shared double-bubble row spans overlapped: r0 max_rx={max_rx0} >= r1 min_lx={min_lx1}"
+    print("[PASS] 43. shared side-by-side double bubble partitions cleanly with zero span overlap")
+
+
+def test_adjacent_floating_box_borders_do_not_overlap():
+    """Adjacent tall floating box_border regions (Oniichan p31) must both use rounded rects and leave a clean gap between drawn borders."""
+    inp = _new_inpainter()
+    inp.cfg = dict(inp.cfg or {})
+    inp.cfg["floating_text_style"] = "box_border"
+    img = Image.fromarray(np.full((700, 600, 3), 120, dtype=np.uint8))
+    r_left = BubbleRegion(120, 80, 68, 250, "srcL", translated_text="Onii-chan's cock", bubble_id=-1, is_bubble_text=False)
+    r_right = BubbleRegion(251, 140, 114, 415, "srcR", translated_text="It's wrapping even tighter than before...", bubble_id=-1, is_bubble_text=False)
+    cleaned = inp.inpaint(img, [r_left, r_right])
+    assert getattr(r_left, "_box_border_shape", None) == "rect", "Left tall strip should use rounded rect"
+    assert getattr(r_right, "_box_border_shape", None) == "rect", "Right tall strip should use rounded rect"
+    out = np.array(inp.render_text(cleaned, [r_left, r_right]))
+    # Dark border pixels along the horizontal midline between the two boxes must NOT merge (gap at mid_x ~219)
+    mid_x = ((120 + 68) + 251) // 2
+    mid_strip = out[180:300, mid_x - 3 : mid_x + 4]
+    assert np.all(mid_strip == 120), "Adjacent floating box_border shapes collided across the gap midpoint"
+    print("[PASS] 44. adjacent tall floating box_border rects stay separated with clean gap")
+
+
+def test_offline_fugashi_keeps_jp_dialogue_drops_sfx():
+    """Offline fugashi/UniDic-lite keeps unseen Japanese dialogue & slang adjectives (incl. Oniichan p18/p27) while keeping SFX dropped."""
+    from core.ocr_postprocessor import is_sfx_or_non_meaningful_floating
+
+    for txt in (
+        "おお…いい！！",
+        "きっつ・・・ッ",
+        "さむっ",
+        "はやい",
+        "ずるい",
+        "くすぐったい",
+        "たすけて",
+        "わすれた",
+        "うそでしょ",
+        "くさっ",
+        "いいっ",
+    ):
+        assert not is_sfx_or_non_meaningful_floating(txt), f"Expected fugashi to keep JP dialogue {txt!r}"
+    for sfx in (
+        "どきっ",
+        "ドキっと",
+        "ぢゅぽッ",
+        "じる",
+        "はぁ…っ",
+        "びく♡",
+        "はぁぁぁ♡",
+        "どきどき♡",
+        "ぷるぷる♡",
+        "ぐちゅっ",
+        "ぱんっ",
+        "ぎゅっ",
+        "ぴくっ",
+        "もぐっ",
+        "とくん",
+        "こくん",
+        "ちゅっ...ぷ...",
+        "ふらふら",
+        "びしょびしょ",
+        "ぜぇぜぇ",
+    ):
+        assert is_sfx_or_non_meaningful_floating(sfx), f"Expected SFX {sfx!r} to stay dropped"
+    print("[PASS] 45. offline fugashi/UniDic-lite keeps JP dialogue/slang and drops SFX")
 
 
 if __name__ == "__main__":
@@ -832,4 +1136,16 @@ if __name__ == "__main__":
     test_mixed_kana_dialogue_kept_and_sfx_dropped()
     test_outlined_text_on_halftone_not_rejected_as_screentone()
     test_solid_dark_bar_gets_box_border_while_white_bordered_dark_box_kept()
-    print("\nALL 33 SHARED REGRESSION TESTS PASSED!")
+    test_hiragana_yabai_and_heart_marked_lines()
+    test_overlapping_tall_column_fragments_merge()
+    test_giant_jagged_shaded_panel_mask_rejected()
+    test_yolo11_frame_mask_rejects_panel_bubble_false_positive()
+    test_long_box_border_uses_rounded_rect_instead_of_oval()
+    test_heal_flat_mask_rejects_drifted_gutter_polygon()
+    test_solid_white_bubble_erases_text_touching_faint_pink_tint()
+    test_smooth_white_bubble_erases_thin_border_touching_glyph_stub()
+    test_narrow_jagged_shaded_panel_mask_rejected()
+    test_shared_double_bubble_no_span_overlap()
+    test_adjacent_floating_box_borders_do_not_overlap()
+    test_offline_fugashi_keeps_jp_dialogue_drops_sfx()
+    print("\nALL 45 SHARED REGRESSION TESTS PASSED!")

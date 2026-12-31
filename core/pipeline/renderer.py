@@ -95,7 +95,12 @@ class RendererMixin:
             )
             font_size = (
                 self._auto_font_size(
-                    region, region.translated_text, font_path, row_spans=row_spans, content_mode=content_mode
+                    region,
+                    region.translated_text,
+                    font_path,
+                    row_spans=row_spans,
+                    content_mode=content_mode,
+                    allow_row_spans_rebuild=False,
                 )
                 if size_setting == "auto"
                 else int(size_setting)
@@ -138,6 +143,25 @@ class RendererMixin:
                 ):
                     draw_box_border = False
 
+            box_x_bounds = None
+            if draw_box_border and other_regions:
+                lim_lx, lim_rx = None, None
+                r_cx_b = region.x + region.w * 0.5
+                for o in other_regions:
+                    if min(region.y + region.h, o.y + o.h) - max(region.y, o.y) <= 0:
+                        continue
+                    if getattr(o, "bubble_id", -1) != -1 or o.mask_pts is not None:
+                        continue
+                    o_cx_b = o.x + o.w * 0.5
+                    if o_cx_b < r_cx_b:
+                        cand_l = int(round(((o.x + o.w) + region.x) * 0.5)) + 4
+                        lim_lx = cand_l if lim_lx is None else max(lim_lx, cand_l)
+                    else:
+                        cand_r = int(round(((region.x + region.w) + o.x) * 0.5)) - 4
+                        lim_rx = cand_r if lim_rx is None else min(lim_rx, cand_r)
+                if lim_lx is not None or lim_rx is not None:
+                    box_x_bounds = (lim_lx, lim_rx)
+
             font = self._load_font(font_path, font_size)
             self._draw_text_in_bubble(
                 draw,
@@ -152,9 +176,55 @@ class RendererMixin:
                 box_bg_color=bg_color,
                 img_size=result.size,
                 font_path=font_path,
+                box_x_bounds=box_x_bounds,
             )
 
         return result
+
+    @staticmethod
+    def _should_use_rect_box_border(w: float, h: float) -> bool:
+        """Use a rounded rectangle instead of an oval for ultra-tall/long banners (avoids surfboard tips)."""
+        sw = max(1.0, float(w))
+        sh = max(1.0, float(h))
+        return max(sw, sh) >= 650.0 or (max(sw, sh) / min(sw, sh)) >= 3.4
+
+    @staticmethod
+    def _box_border_rect_radius(w: int, h: int) -> int:
+        return max(16, min(40, int(round(min(max(1, w), max(1, h)) * 0.25))))
+
+    @staticmethod
+    def _compute_box_border_oval_bbox(
+        x1: int, y1: int, x2: int, y2: int, img_size: Optional[tuple] = None
+    ) -> tuple:
+        """Compute a smooth oval (ellipse) bbox enclosing rectangle *(x1, y1, x2, y2)* with margin."""
+        rw = max(1.0, float(x2 - x1))
+        rh = max(1.0, float(y2 - y1))
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        half_w, half_h = rw * 0.5, rh * 0.5
+        # Keep all 4 corners of (x1, y1, x2, y2) strictly inside the ellipse (r^2 <= 0.86)
+        # while capping extra length on ultra-tall/wide strips so the oval stays sleek.
+        if rh >= rw:
+            extra_y = max(24.0, min(90.0, rh * 0.24))
+            ry = half_h + extra_y
+            rem = max(0.20, 0.86 - (half_h / ry) ** 2)
+            rx = max(half_w + 18.0, min(half_w * 1.9, half_w / (rem ** 0.5)))
+        else:
+            extra_x = max(24.0, min(90.0, rw * 0.24))
+            rx = half_w + extra_x
+            rem = max(0.20, 0.86 - (half_w / rx) ** 2)
+            ry = max(half_h + 18.0, min(half_h * 1.9, half_h / (rem ** 0.5)))
+        ox1 = int(round(cx - rx))
+        oy1 = int(round(cy - ry))
+        ox2 = int(round(cx + rx))
+        oy2 = int(round(cy + ry))
+        if img_size is not None:
+            img_w, img_h = img_size
+            ox1 = max(2, ox1)
+            oy1 = max(2, oy1)
+            ox2 = min(img_w - 3, ox2)
+            oy2 = min(img_h - 3, oy2)
+        return ox1, oy1, max(ox1 + 2, ox2), max(oy1 + 2, oy2)
 
     @staticmethod
     def _has_enclosing_box_border(gray: np.ndarray, rx1: int, ry1: int, rx2: int, ry2: int) -> bool:
@@ -703,10 +773,19 @@ class RendererMixin:
                         if min(region.y + region.h, o.y + o.h) - max(region.y, o.y) <= 0:
                             continue
                         ocx = o.x + o.w * 0.5
+                        is_o_floating = getattr(o, "bubble_id", -1) == -1 and o.mask_pts is None
                         if ocx < cx:
-                            lx = max(lx, o.x + o.w + 8)
+                            if is_o_floating:
+                                mid_x = int(round(((o.x + o.w) + region.x) * 0.5))
+                                lx = max(lx, min(region.x, mid_x + 22))
+                            else:
+                                lx = max(lx, o.x + o.w + 24)
                         else:
-                            rx = min(rx, o.x - 8)
+                            if is_o_floating:
+                                mid_x = int(round(((region.x + region.w) + o.x) * 0.5))
+                                rx = min(rx, max(region.x + region.w, mid_x - 22))
+                            else:
+                                rx = min(rx, o.x - 24)
                 if rx - lx > region.w + 8:
                     bw = rx - lx
                     bh = region.h
@@ -934,7 +1013,15 @@ class RendererMixin:
                                 interior[reg_ly1 + 8 :, :] = 0
             # Always clamp interior strictly inside continuous panel borders (even if mask refinement fell back)
             interior = RendererMixin._clamp_interior_to_panel_borders(interior, img_gray, base_x, base_y, region)
-            if use_full_bubble:
+            has_shared_same_mask = bool(
+                use_full_bubble
+                and other_regions
+                and any(
+                    o is not region and RendererMixin._same_bubble_mask(region.mask_pts, o.mask_pts)
+                    for o in other_regions
+                )
+            )
+            if use_full_bubble and not has_shared_same_mask:
                 gh_u = img_gray.shape[0] if img_gray is not None else None
                 gw_u = img_w if img_w is not None else (img_gray.shape[1] if img_gray is not None else None)
                 interior = RendererMixin._cut_unowned_figure8_lobes(interior, region, base_x, base_y, gw_u, gh_u)
@@ -1192,7 +1279,15 @@ class RendererMixin:
 
             # Always clamp interior strictly inside continuous panel borders (even if mask refinement fell back)
             interior = RendererMixin._clamp_interior_to_panel_borders(interior, img_gray, base_x, base_y, region)
-            if use_full_bubble:
+            has_shared_same_mask = bool(
+                use_full_bubble
+                and other_regions
+                and any(
+                    o is not region and RendererMixin._same_bubble_mask(region.mask_pts, o.mask_pts)
+                    for o in other_regions
+                )
+            )
+            if use_full_bubble and not has_shared_same_mask:
                 gh_u = img_gray.shape[0] if img_gray is not None else None
                 gw_u = img_w if img_w is not None else (img_gray.shape[1] if img_gray is not None else None)
                 interior = RendererMixin._cut_unowned_figure8_lobes(interior, region, base_x, base_y, gw_u, gh_u)
@@ -1625,10 +1720,11 @@ class RendererMixin:
         font_path: Optional[str],
         row_spans: Optional[dict] = None,
         content_mode: str = "auto",
+        allow_row_spans_rebuild: bool = True,
     ) -> int:
         """Binary-search largest font size fitting all words & wrapped lines inside region/polygon, preferring centered fit."""
         tmp_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-        if row_spans is None:
+        if row_spans is None and allow_row_spans_rebuild:
             row_spans = self._build_bubble_row_spans(region, content_mode=content_mode)
 
         best_centered = self._search_fitting_font_size(
@@ -1802,6 +1898,7 @@ class RendererMixin:
         box_bg_color: tuple = (255, 255, 255),
         img_size: Optional[tuple] = None,
         font_path: Optional[str] = None,
+        box_x_bounds: Optional[tuple] = None,
     ) -> None:
         font_size = font.size if hasattr(font, "size") else 12
         emoji_font = self._load_emoji_font(font_size)
@@ -1908,18 +2005,43 @@ class RendererMixin:
             max_ty = max(py + line_h for _, _, py in placements)
 
             cleaned_info = getattr(region, "_box_border_cleaned", None)
-            if cleaned_info is not None:
-                cx1, cy1, cx2, cy2, fill_tuple = cleaned_info
+            use_rect = getattr(region, "_box_border_shape", None) == "rect" or (
+                getattr(region, "_box_border_shape", None) is None
+                and self._should_use_rect_box_border(region.w, region.h)
+            )
+            if use_rect:
+                if cleaned_info is not None:
+                    cx1, cy1, cx2, cy2, fill_tuple = cleaned_info
+                else:
+                    cx1, cy1, cx2, cy2 = region.x - 4, region.y - 4, region.x + region.w + 4, region.y + region.h + 4
+                    fill_tuple = box_bg_color
+                pad_bx = max(14, int(round(font_size * 0.65)))
+                pad_by = max(12, int(round(font_size * 0.50)))
+                bx1 = min(cx1, min_tx - pad_bx)
+                by1 = min(cy1, min_ty - pad_by)
+                bx2 = max(cx2, max_tx + pad_bx)
+                by2 = max(cy2, max_ty + pad_by)
             else:
-                cx1, cy1, cx2, cy2 = region.x - 4, region.y - 4, region.x + region.w + 4, region.y + region.h + 4
-                fill_tuple = box_bg_color
-
-            pad_bx = max(18, int(round(font_size * 0.85)))
-            pad_by = max(12, int(round(font_size * 0.55)))
-            bx1 = min(cx1, min_tx - pad_bx)
-            by1 = min(cy1, min_ty - pad_by)
-            bx2 = max(cx2, max_tx + pad_bx)
-            by2 = max(cy2, max_ty + pad_by)
+                if cleaned_info is not None:
+                    cx1, cy1, cx2, cy2, fill_tuple = cleaned_info
+                else:
+                    cx1, cy1, cx2, cy2 = self._compute_box_border_oval_bbox(
+                        region.x - 4, region.y - 4, region.x + region.w + 4, region.y + region.h + 4, img_size
+                    )
+                    fill_tuple = box_bg_color
+                tx1, ty1, tx2, ty2 = self._compute_box_border_oval_bbox(
+                    min_tx - 6, min_ty - 4, max_tx + 6, max_ty + 4, img_size
+                )
+                bx1 = min(cx1, tx1)
+                by1 = min(cy1, ty1)
+                bx2 = max(cx2, tx2)
+                by2 = max(cy2, ty2)
+            if box_x_bounds is not None:
+                lim_lx, lim_rx = box_x_bounds
+                if lim_lx is not None and lim_lx <= min_tx - 4:
+                    bx1 = max(bx1, lim_lx)
+                if lim_rx is not None and lim_rx >= max_tx + 4:
+                    bx2 = min(bx2, lim_rx)
             if img_size is not None:
                 img_w, img_h = img_size
                 bx1 = max(2, bx1)
@@ -1928,18 +2050,31 @@ class RendererMixin:
                 by2 = min(img_h - 3, by2)
             bw_box = max(1, bx2 - bx1)
             bh_box = max(1, by2 - by1)
-            # Authentic comic-bubble thickness & smooth rounded corners (not a thin boxy rectangle)
+            # Authentic comic speech-bubble border: sleek oval for normal bubbles, rounded rect for long/tall banners.
             border_w = max(3, min(6, int(round(min(bw_box, bh_box) * 0.035))))
-            bubble_radius = max(18, min(46, int(round(min(bw_box, bh_box) * 0.40))))
             fill_hex = f"#{fill_tuple[0]:02X}{fill_tuple[1]:02X}{fill_tuple[2]:02X}"
             border_hex = "#FFFFFF" if self._is_dark_background(fill_tuple) else "#0F0F0F"
-            draw.rounded_rectangle(
-                [bx1, by1, bx2, by2],
-                radius=bubble_radius,
-                fill=fill_hex,
-                outline=border_hex,
-                width=border_w,
-            )
+            if use_rect:
+                bubble_radius = self._box_border_rect_radius(bw_box, bh_box)
+                draw.rounded_rectangle(
+                    [bx1, by1, bx2, by2],
+                    radius=bubble_radius,
+                    fill=fill_hex,
+                    outline=border_hex,
+                    width=border_w,
+                )
+            else:
+                draw.ellipse(
+                    [bx1, by1, bx2, by2],
+                    fill=fill_hex,
+                    outline=border_hex,
+                    width=border_w,
+                )
+            # Re-center text block inside the final drawn shape (keeps edge-clamped shapes balanced).
+            dx_c = int(round(((bx1 + bx2) - (min_tx + max_tx)) * 0.5))
+            dy_c = int(round(((by1 + by2) - (min_ty + max_ty)) * 0.5))
+            if dx_c or dy_c:
+                placements = [(line, px + dx_c, py + dy_c) for line, px, py in placements]
             outline_color = fill_hex
             stroke_width = 1
 
