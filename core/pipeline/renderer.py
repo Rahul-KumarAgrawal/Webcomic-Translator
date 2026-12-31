@@ -85,6 +85,85 @@ class RendererMixin:
 
             other_regions = [r for r in active_regions if r is not region]
             content_mode = str(self.cfg.get("content_mode", "auto") or "auto").strip().lower()
+
+            # Rotated rounded-rect bubble from Phase 1.5 continuous SAM 2.1 Small fallback:
+            # draw crisp 2x supersampled border + centered horizontal text, rotated together.
+            rbox = getattr(region, "rotated_box", None)
+            if isinstance(rbox, dict) and rbox.get("w") and rbox.get("h"):
+                bw_r = max(16, int(round(float(rbox["w"]))))
+                bh_r = max(16, int(round(float(rbox["h"]))))
+                cx_r = float(rbox["cx"])
+                cy_r = float(rbox["cy"])
+                ang_r = float(rbox.get("angle", 0.0))
+                rad_r = max(8, int(rbox.get("radius", 14)))
+                lw_r = max(2, int(rbox.get("border_w", 4)))
+                bg_c = tuple(int(v) for v in rbox.get("bg_color", [255, 255, 255]))[:3]
+                is_dark_r = self._is_dark_background(bg_c)
+                border_rgba = (255, 255, 255, 255) if is_dark_r else (15, 15, 15, 255)
+                if color == "auto":
+                    txt_color = "#FFFFFF" if is_dark_r else "#0F0F0F"
+                else:
+                    txt_color = color
+                sc = 2
+                ov = Image.new("RGBA", (bw_r * sc, bh_r * sc), (0, 0, 0, 0))
+                od = ImageDraw.Draw(ov)
+                half_lw = (lw_r * sc) // 2
+                od.rounded_rectangle(
+                    [half_lw, half_lw, bw_r * sc - half_lw - 1, bh_r * sc - half_lw - 1],
+                    radius=rad_r * sc,
+                    fill=(bg_c[0], bg_c[1], bg_c[2], 255),
+                    outline=border_rgba,
+                    width=lw_r * sc,
+                )
+                pad_in = max(10, lw_r + 6)
+                avail_w = max(16, bw_r - pad_in * 2) * sc
+                avail_h = max(16, bh_r - pad_in * 2) * sc
+                start_sz = int(min(max(14, bw_r * 0.24), max(14, bh_r * 0.24))) if size_setting == "auto" else int(size_setting)
+                chosen_lines = [region.translated_text]
+                chosen_font = self._load_font(font_path, max(10, start_sz) * sc)
+                chosen_emoji = self._load_emoji_font(max(10, start_sz) * sc)
+                chosen_lh = int(round(max(10, start_sz) * sc * 1.15))
+                words_r = region.translated_text.split()
+                for try_sz in range(max(10, start_sz), 7, -1):
+                    tf = self._load_font(font_path, try_sz * sc)
+                    te = self._load_emoji_font(try_sz * sc)
+                    lines_r = []
+                    cur_ln = ""
+                    for wd in words_r:
+                        cand = f"{cur_ln} {wd}".strip()
+                        if self._get_mixed_textlength(cand, tf, te, od) <= avail_w or not cur_ln:
+                            cur_ln = cand
+                        else:
+                            lines_r.append(cur_ln)
+                            cur_ln = wd
+                    if cur_ln:
+                        lines_r.append(cur_ln)
+                    max_lw_r = max((self._get_mixed_textlength(ln, tf, te, od) for ln in lines_r), default=0)
+                    lh_r = int(round(try_sz * sc * 1.15))
+                    if max_lw_r <= avail_w and lh_r * len(lines_r) <= avail_h:
+                        chosen_lines, chosen_font, chosen_emoji, chosen_lh = lines_r, tf, te, lh_r
+                        break
+                total_th = chosen_lh * len(chosen_lines)
+                y_cur = (bh_r * sc - total_th) * 0.5
+                for ln in chosen_lines:
+                    lw_txt = self._get_mixed_textlength(ln, chosen_font, chosen_emoji, od)
+                    x_cur = (bw_r * sc - lw_txt) * 0.5
+                    self._draw_mixed_line(
+                        od, int(round(x_cur)), int(round(y_cur)), ln, chosen_font, chosen_emoji, txt_color,
+                        f"#{bg_c[0]:02X}{bg_c[1]:02X}{bg_c[2]:02X}", stroke_width=1,
+                    )
+                    y_cur += chosen_lh
+                ov_ds = ov.resize((bw_r, bh_r), Image.LANCZOS)
+                rot = ov_ds.rotate(ang_r, expand=True, resample=Image.BICUBIC)
+                res_rgba = result.convert("RGBA")
+                res_rgba.alpha_composite(
+                    rot,
+                    (int(round(cx_r - rot.width * 0.5)), int(round(cy_r - rot.height * 0.5))),
+                )
+                result = res_rgba.convert("RGB")
+                draw = ImageDraw.Draw(result)
+                continue
+
             row_spans = self._build_bubble_row_spans(
                 region,
                 use_full_bubble=True,
@@ -144,23 +223,40 @@ class RendererMixin:
                     draw_box_border = False
 
             box_x_bounds = None
+            box_y_bounds = None
             if draw_box_border and other_regions:
                 lim_lx, lim_rx = None, None
+                lim_ty, lim_by = None, None
                 r_cx_b = region.x + region.w * 0.5
+                r_cy_b = region.y + region.h * 0.5
                 for o in other_regions:
-                    if min(region.y + region.h, o.y + o.h) - max(region.y, o.y) <= 0:
+                    v_ov = min(region.y + region.h, o.y + o.h) - max(region.y, o.y)
+                    if v_ov <= 0:
                         continue
                     if getattr(o, "bubble_id", -1) != -1 or o.mask_pts is not None:
                         continue
+                    h_ov = min(region.x + region.w, o.x + o.w) - max(region.x, o.x)
                     o_cx_b = o.x + o.w * 0.5
-                    if o_cx_b < r_cx_b:
-                        cand_l = int(round(((o.x + o.w) + region.x) * 0.5)) + 4
+                    o_cy_b = o.y + o.h * 0.5
+                    # Stacked pair with slight vertical overlap (e.g. p24 bottom-left): split vertically at midpoint.
+                    if h_ov > 0 and v_ov <= min(region.h, o.h) * 0.25 and v_ov < h_ov:
+                        mid_y = int(round((max(region.y, o.y) + min(region.y + region.h, o.y + o.h)) * 0.5))
+                        if o_cy_b < r_cy_b:
+                            cand_t = mid_y + 2
+                            lim_ty = cand_t if lim_ty is None else max(lim_ty, cand_t)
+                        else:
+                            cand_b = mid_y - 2
+                            lim_by = cand_b if lim_by is None else min(lim_by, cand_b)
+                    elif o_cx_b < r_cx_b:
+                        cand_l = int(round(((o.x + o.w) + region.x) * 0.5)) + 2
                         lim_lx = cand_l if lim_lx is None else max(lim_lx, cand_l)
                     else:
-                        cand_r = int(round(((region.x + region.w) + o.x) * 0.5)) - 4
+                        cand_r = int(round(((region.x + region.w) + o.x) * 0.5)) - 2
                         lim_rx = cand_r if lim_rx is None else min(lim_rx, cand_r)
                 if lim_lx is not None or lim_rx is not None:
                     box_x_bounds = (lim_lx, lim_rx)
+                if lim_ty is not None or lim_by is not None:
+                    box_y_bounds = (lim_ty, lim_by)
 
             font = self._load_font(font_path, font_size)
             self._draw_text_in_bubble(
@@ -177,20 +273,175 @@ class RendererMixin:
                 img_size=result.size,
                 font_path=font_path,
                 box_x_bounds=box_x_bounds,
+                box_y_bounds=box_y_bounds,
+                allow_row_spans_rebuild=False,
+                base_image=result,
+                other_regions=other_regions,
             )
 
         return result
 
     @staticmethod
     def _should_use_rect_box_border(w: float, h: float) -> bool:
-        """Use a rounded rectangle instead of an oval for ultra-tall/long banners (avoids surfboard tips)."""
-        sw = max(1.0, float(w))
-        sh = max(1.0, float(h))
-        return max(sw, sh) >= 650.0 or (max(sw, sh) / min(sw, sh)) >= 3.4
+        """Default fallback shape is tight rounded rectangle; _choose_min_area_box_shape picks oval when strictly smaller."""
+        return True
 
     @staticmethod
     def _box_border_rect_radius(w: int, h: int) -> int:
-        return max(16, min(40, int(round(min(max(1, w), max(1, h)) * 0.25))))
+        return max(6, min(14, int(round(min(max(1, w), max(1, h)) * 0.14))))
+
+    @staticmethod
+    def _choose_min_area_box_shape(
+        img_np: np.ndarray, region: BubbleRegion, fx1: int, fy1: int, fx2: int, fy2: int
+    ) -> tuple:
+        """
+        Compare the tight rounded rectangle covering *(fx1, fy1, fx2, fy2)* against the smallest
+        axis-aligned oval covering the actual detected text strokes (+6px pad), and return
+        `("oval" | "rect", (ox1, oy1, ox2, oy2))` with whichever has smaller area.
+        """
+        import cv2
+
+        img_h, img_w = img_np.shape[:2]
+        rx1, ry1 = max(2, fx1), max(2, fy1)
+        rx2, ry2 = min(img_w - 3, fx2), min(img_h - 3, fy2)
+        rw, rh = max(1, rx2 - rx1), max(1, ry2 - ry1)
+        rad = RendererMixin._box_border_rect_radius(rw, rh)
+        rect_area = float(rw * rh) - (4.0 - float(np.pi)) * float(rad * rad)
+
+        # Detect original text strokes inside region.bbox to test if an oval wraps them in strictly less area
+        sx1, sy1 = max(0, region.x), max(0, region.y)
+        sx2, sy2 = min(img_w, region.x + region.w), min(img_h, region.y + region.h)
+        if sx2 - sx1 >= 12 and sy2 - sy1 >= 12:
+            patch = cv2.cvtColor(img_np[sy1:sy2, sx1:sx2], cv2.COLOR_RGB2GRAY)
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
+            dd = cv2.morphologyEx(patch, cv2.MORPH_CLOSE, k).astype(np.int16) - patch.astype(np.int16)
+            dl = patch.astype(np.int16) - cv2.morphologyEx(patch, cv2.MORPH_OPEN, k).astype(np.int16)
+            stroke = ((dd > 45) | (dl > 45)).astype(np.uint8)
+            stroke = cv2.morphologyEx(stroke, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+            n_c, lbl, st, _ = cv2.connectedComponentsWithStats(stroke, connectivity=8)
+            clean = np.zeros_like(stroke)
+            for ci in range(1, n_c):
+                if st[ci, cv2.CC_STAT_AREA] >= 10:
+                    clean[lbl == ci] = 255
+            ys, xs = np.where(clean > 0)
+            if len(xs) >= 20:
+                pad = 6.0
+                cx = (float(xs.min()) + float(xs.max())) * 0.5
+                cy = (float(ys.min()) + float(ys.max())) * 0.5
+                hw = max(8.0, (float(xs.max()) - float(xs.min())) * 0.5 + pad)
+                hh = max(8.0, (float(ys.max()) - float(ys.min())) * 0.5 + pad)
+                dx = np.abs(xs.astype(np.float32) - cx) + pad
+                dy = np.abs(ys.astype(np.float32) - cy) + pad
+                best_area = float("inf")
+                best_ab = (hw, hh)
+                base_ratio = hw / max(1.0, hh)
+                for mult in np.linspace(0.65, 1.55, 19):
+                    ratio = base_ratio * float(mult)
+                    b_req = float(np.max(np.sqrt((dx / ratio) ** 2 + dy ** 2)))
+                    a_req = b_req * ratio
+                    area_e = float(np.pi) * a_req * b_req
+                    if area_e < best_area:
+                        best_area = area_e
+                        best_ab = (a_req, b_req)
+                ox1 = max(2, int(np.floor(sx1 + cx - best_ab[0])))
+                oy1 = max(2, int(np.floor(sy1 + cy - best_ab[1])))
+                ox2 = min(img_w - 3, int(np.ceil(sx1 + cx + best_ab[0])))
+                oy2 = min(img_h - 3, int(np.ceil(sy1 + cy + best_ab[1])))
+                # Choose oval only when it is strictly smaller in area AND doesn't flare wildly past the text bbox
+                if (
+                    best_area < rect_area
+                    and ox1 >= rx1 - 12
+                    and ox2 <= rx2 + 12
+                    and oy1 >= ry1 - 12
+                    and oy2 <= ry2 + 12
+                ):
+                    return "oval", (ox1, oy1, max(ox1 + 2, ox2), max(oy1 + 2, oy2))
+        return "rect", (rx1, ry1, max(rx1 + 2, rx2), max(ry1 + 2, ry2))
+
+    @staticmethod
+    def _compute_bubble_tilt_deg(
+        region: BubbleRegion,
+        row_spans: Optional[dict] = None,
+        other_regions: Optional[List[BubbleRegion]] = None,
+    ) -> float:
+        """
+        Return the tilt angle (in PIL CCW degrees, positive = top leans left / bottom right)
+        from the original Japanese text strokes (*region.text_tilt_deg*), with short-fragment
+        sibling inheritance inside the same shared bubble, falling back to *region.text_mask_pts*
+        for legacy sessions without *text_tilt_deg*. Never depends on the bubble polygon shape.
+        """
+        raw_tilt = getattr(region, "text_tilt_deg", None)
+        if raw_tilt is not None:
+            raw_tilt_f = float(raw_tilt)
+            if abs(raw_tilt_f) >= 5.0:
+                return max(-20.0, min(20.0, raw_tilt_f))
+            # Short fragments (e.g. 'ちょっ' next to 'いや...これは...ッ' & 'と...ッ') may lack enough
+            # ink rows for a standalone projection peak; inherit only from slanted siblings in same bubble.
+            bid = getattr(region, "bubble_id", -1)
+            src_len = len((getattr(region, "source_text", "") or "").strip())
+            if bid != -1 and other_regions and src_len <= 5:
+                sib_tilts = [
+                    float(getattr(o, "text_tilt_deg", 0.0) or 0.0)
+                    for o in other_regions
+                    if getattr(o, "bubble_id", -1) == bid
+                    and abs(float(getattr(o, "text_tilt_deg", 0.0) or 0.0)) >= 6.0
+                ]
+                if sib_tilts and (all(t > 0 for t in sib_tilts) or all(t < 0 for t in sib_tilts)):
+                    return max(-20.0, min(20.0, float(np.median(sib_tilts))))
+            return 0.0
+
+        tpts = getattr(region, "text_mask_pts", None)
+        if tpts is None or len(tpts) < 4:
+            return 0.0
+        try:
+            import cv2
+
+            tp = np.asarray(tpts, dtype=np.int32).reshape(-1, 2)
+            tx1, ty1 = int(tp[:, 0].min()), int(tp[:, 1].min())
+            tx2, ty2 = int(tp[:, 0].max()) + 1, int(tp[:, 1].max()) + 1
+            tw, th = tx2 - tx1, ty2 - ty1
+            if tw < 12 or th < 40:
+                return 0.0
+            tm = np.zeros((th, tw), dtype=np.uint8)
+            cv2.fillPoly(tm, [tp - np.array([tx1, ty1], dtype=np.int32)], 255)
+            tys, txs = np.where(tm > 0)
+            if len(txs) < 40:
+                return 0.0
+            tc = np.column_stack([txs - txs.mean(), tys - tys.mean()]).astype(np.float32)
+            te, _ = np.linalg.eigh(np.cov(tc, rowvar=False))
+            aspect = float(np.sqrt(max(1.0, te[1]) / max(1.0, te[0])))
+            if aspect < 1.8:
+                return 0.0
+
+            # Measure both left and right edge slopes across the central 70% of rows so
+            # upright multi-column text with uneven column heights stays at 0.0 deg.
+            ls, rs, ys = [], [], []
+            for ry in range(int(th * 0.15), int(th * 0.85)):
+                cols = np.where(tm[ry] > 0)[0]
+                if len(cols) >= 4:
+                    ls.append(float(cols[0]))
+                    rs.append(float(cols[-1]))
+                    ys.append(float(ry))
+            if len(ys) < 20:
+                return 0.0
+            y_arr = np.asarray(ys, dtype=np.float32)
+            ym = float(y_arr.mean())
+            denom = float(np.sum((y_arr - ym) ** 2))
+            if denom <= 1.0:
+                return 0.0
+            l_arr = np.asarray(ls, dtype=np.float32)
+            r_arr = np.asarray(rs, dtype=np.float32)
+            la = float(np.degrees(np.arctan(float(np.sum((l_arr - l_arr.mean()) * (y_arr - ym)) / denom))))
+            ra = float(np.degrees(np.arctan(float(np.sum((r_arr - r_arr.mean()) * (y_arr - ym)) / denom))))
+            if la * ra <= 0 or min(abs(la), abs(ra)) < 6.5:
+                return 0.0
+            avg = (la + ra) * 0.5
+            if not (7.5 <= abs(avg) <= 32.0):
+                return 0.0
+            mag = min(18.0, abs(avg))
+            return mag if avg > 0 else -mag
+        except Exception:
+            return 0.0
 
     @staticmethod
     def _compute_box_border_oval_bbox(
@@ -1899,10 +2150,14 @@ class RendererMixin:
         img_size: Optional[tuple] = None,
         font_path: Optional[str] = None,
         box_x_bounds: Optional[tuple] = None,
+        box_y_bounds: Optional[tuple] = None,
+        allow_row_spans_rebuild: bool = True,
+        base_image: Optional[Image.Image] = None,
+        other_regions: Optional[List[BubbleRegion]] = None,
     ) -> None:
         font_size = font.size if hasattr(font, "size") else 12
         emoji_font = self._load_emoji_font(font_size)
-        if row_spans is None:
+        if row_spans is None and allow_row_spans_rebuild:
             row_spans = self._build_bubble_row_spans(region)
 
         allow_split = bool(getattr(region, "_allow_word_split", False))
@@ -2015,8 +2270,8 @@ class RendererMixin:
                 else:
                     cx1, cy1, cx2, cy2 = region.x - 4, region.y - 4, region.x + region.w + 4, region.y + region.h + 4
                     fill_tuple = box_bg_color
-                pad_bx = max(14, int(round(font_size * 0.65)))
-                pad_by = max(12, int(round(font_size * 0.50)))
+                pad_bx = max(6, int(round(font_size * 0.30)))
+                pad_by = max(5, int(round(font_size * 0.25)))
                 bx1 = min(cx1, min_tx - pad_bx)
                 by1 = min(cy1, min_ty - pad_by)
                 bx2 = max(cx2, max_tx + pad_bx)
@@ -2038,10 +2293,18 @@ class RendererMixin:
                 by2 = max(cy2, ty2)
             if box_x_bounds is not None:
                 lim_lx, lim_rx = box_x_bounds
-                if lim_lx is not None and lim_lx <= min_tx - 4:
+                if lim_lx is not None:
                     bx1 = max(bx1, lim_lx)
-                if lim_rx is not None and lim_rx >= max_tx + 4:
+                if lim_rx is not None:
                     bx2 = min(bx2, lim_rx)
+                bx2 = max(bx1 + 2, bx2)
+            if box_y_bounds is not None:
+                lim_ty, lim_by = box_y_bounds
+                if lim_ty is not None:
+                    by1 = max(by1, lim_ty)
+                if lim_by is not None:
+                    by2 = min(by2, lim_by)
+                by2 = max(by1 + 2, by2)
             if img_size is not None:
                 img_w, img_h = img_size
                 bx1 = max(2, bx1)
@@ -2075,11 +2338,83 @@ class RendererMixin:
             dy_c = int(round(((by1 + by2) - (min_ty + max_ty)) * 0.5))
             if dx_c or dy_c:
                 placements = [(line, px + dx_c, py + dy_c) for line, px, py in placements]
+            # If neighbor clamping shrank the box tighter than the text, step down font once so text stays inside.
+            if (max_tx - min_tx) > max(1, (bx2 - bx1) - 8) or (max_ty - min_ty) > max(1, (by2 - by1) - 8):
+                avail_w = max(8, (bx2 - bx1) - 8)
+                avail_h = max(8, (by2 - by1) - 8)
+                sub_reg = BubbleRegion(
+                    bx1 + 4, by1 + 4, avail_w, avail_h, region.source_text, translated_text=text
+                )
+                for try_sz in range(font_size - 1, 5, -1):
+                    tf = self._load_font(font_path, try_sz)
+                    te = self._load_emoji_font(try_sz)
+                    f_ok, p_ok = self._layout_text_in_region(
+                        sub_reg, text, tf, te, draw, row_spans=None, force_all=False,
+                        allow_top_fallback=True, allow_word_split=True, min_split_len=min_split_len,
+                    )
+                    if f_ok and p_ok:
+                        font, font_size, emoji_font, placements = tf, try_sz, te, p_ok
+                        break
             outline_color = fill_hex
             stroke_width = 1
 
         if outline_color is None:
             outline_color = "#000000" if color.upper() in ("#FFFFFF", "#FFF", "WHITE") else "#FFFFFF"
+
+        # Slightly tilt rendered text to match genuinely slanted speech bubbles (p36),
+        # only when every rotated pixel stays strictly inside the bubble polygon.
+        if (
+            not box_border
+            and base_image is not None
+            and placements
+            and getattr(region, "bubble_id", -1) != -1
+            and region.mask_pts is not None
+        ):
+            tilt_deg = self._compute_bubble_tilt_deg(region, row_spans=row_spans, other_regions=other_regions)
+            if abs(tilt_deg) >= 5.0:
+                try:
+                    import cv2
+
+                    lh_t = max(font_size + 2, int(round(font_size * 1.12)))
+                    min_x_t = min(px for _, px, _ in placements) - 6
+                    min_y_t = min(py for _, _, py in placements) - 6
+                    max_x_t = max(
+                        px + int(self._get_mixed_textlength(line, font, emoji_font, draw)) for line, px, _ in placements
+                    ) + 6
+                    max_y_t = max(py + lh_t for _, _, py in placements) + 6
+                    tw_o = max(4, max_x_t - min_x_t)
+                    th_o = max(4, max_y_t - min_y_t)
+                    ov = Image.new("RGBA", (tw_o, th_o), (0, 0, 0, 0))
+                    od = ImageDraw.Draw(ov)
+                    for line, lx, ly in placements:
+                        self._draw_mixed_line(
+                            od, lx - min_x_t, ly - min_y_t, line, font, emoji_font, color, outline_color,
+                            stroke_width=stroke_width,
+                        )
+                    img_w, img_h = base_image.size
+                    poly_m = np.zeros((img_h, img_w), dtype=np.uint8)
+                    pts_p = np.asarray(region.mask_pts, dtype=np.int32).reshape(-1, 2)
+                    cv2.fillPoly(poly_m, [pts_p], 255)
+                    poly_er = cv2.erode(poly_m, np.ones((5, 5), np.uint8))
+                    if not np.any(poly_er):
+                        poly_er = poly_m
+                    tcx = (min_x_t + max_x_t) * 0.5
+                    tcy = (min_y_t + max_y_t) * 0.5
+                    for scale in (1.0, 0.70, 0.45):
+                        ang_try = tilt_deg * scale
+                        rot = ov.rotate(ang_try, expand=True, resample=Image.BICUBIC)
+                        rx = int(round(tcx - rot.width * 0.5))
+                        ry = int(round(tcy - rot.height * 0.5))
+                        if rx < 0 or ry < 0 or rx + rot.width > img_w or ry + rot.height > img_h:
+                            continue
+                        rot_a = np.asarray(rot)[:, :, 3] > 80
+                        if not np.any(rot_a):
+                            continue
+                        if np.all(poly_er[ry : ry + rot.height, rx : rx + rot.width][rot_a] > 0):
+                            base_image.paste(rot, (rx, ry), rot)
+                            return
+                except Exception:
+                    pass
 
         for line, x, y in placements:
             self._draw_mixed_line(

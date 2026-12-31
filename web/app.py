@@ -2182,8 +2182,10 @@ def rerender_cbz(cbz_name: str):
                     h = sb.get("h", 0)
                     sb_mask = sb.get("mask_pts")
                     sb_text_mask = sb.get("text_mask_pts")
+                    sb_rotated_box = sb.get("rotated_box")
                     needs_mask_check = (
                         not sb.get("skip_inpaint")
+                        and not sb_rotated_box
                         and (
                             (
                                 bool(sb_mask)
@@ -2219,6 +2221,8 @@ def rerender_cbz(cbz_name: str):
                         text_mask_pts=sb_text_mask,
                         is_bubble_text=bool(sb.get("is_bubble")),
                         skip_inpaint=bool(sb.get("skip_inpaint")),
+                        rotated_box=sb_rotated_box,
+                        text_tilt_deg=sb.get("text_tilt_deg"),
                     )
                     is_partial = False
                     if needs_mask_check:

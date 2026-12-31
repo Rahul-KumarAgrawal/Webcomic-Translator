@@ -1229,11 +1229,15 @@ class DetectorMixin:
         text_bubble_thresh: float,
         text_free_thresh: float,
         include_clipped: bool = False,
+        sam_bubble_thresh: Optional[float] = None,
+        sam_bubble_out: Optional[list] = None,
     ) -> tuple:
         """Run RT-DETR across tiles and return deduplicated (kept_bubble_boxes, kept_texts)."""
         ref_h = min(img_h, max(img_w, int(img_w * 1.5)))
         ref_area = max(1, img_w * ref_h)
         min_thresh = min(text_bubble_thresh, text_free_thresh, bubble_thresh)
+        if sam_bubble_thresh is not None and sam_bubble_out is not None:
+            min_thresh = min(min_thresh, sam_bubble_thresh)
 
         cand_bubbles = []
         cand_texts = []
@@ -1257,8 +1261,11 @@ class DetectorMixin:
                 if is_clipped and ((y2 - y1) < 20 or (x2 - x1) < 20):
                     continue
 
-                if cid == 0 and score >= bubble_thresh:
-                    cand_bubbles.append((score, is_clipped, (x1, y1, x2, y2)))
+                if cid == 0:
+                    if score >= bubble_thresh:
+                        cand_bubbles.append((score, is_clipped, (x1, y1, x2, y2)))
+                    if sam_bubble_thresh is not None and sam_bubble_out is not None and score >= sam_bubble_thresh:
+                        sam_bubble_out.append((score, is_clipped, (x1, y1, x2, y2)))
                 elif cid == 1 and score >= text_bubble_thresh:
                     cand_texts.append((score, cid, is_clipped, (x1, y1, x2, y2)))
                 elif cid == 2 and score >= text_free_thresh:
@@ -1853,6 +1860,7 @@ class DetectorMixin:
         # Intelligent RT-DETR cross-assist (when detector.onnx exists locally):
         # rescues faint/clipped bubble masks, missed dialogue text, and stylized SFX without speedline noise.
         rt_bubbles = []
+        rt_sam_bubbles = []
         rt_texts = []
         rt_sess = self._get_rtdetr_session(auto_download=False)
         if rt_sess is not None:
@@ -1873,6 +1881,8 @@ class DetectorMixin:
                     max(0.25, conf),
                     rt_free_thresh,
                     include_clipped=True,
+                    sam_bubble_thresh=0.11,
+                    sam_bubble_out=rt_sam_bubbles,
                 )
             except Exception as e:
                 logger.debug(f"[Ogkalu Stable Dual] RT-DETR assist skipped: {e}")
@@ -1885,6 +1895,16 @@ class DetectorMixin:
                 if cur_bid != -1 and cur_pts is not None
                 else -1.0
             )
+            cur_covers = (
+                self._mask_covers_box(cur_pts, x1, y1, x2, y2)
+                if cur_bid != -1 and cur_pts is not None
+                else False
+            )
+            cur_area = (
+                float(cv2.contourArea(np.asarray(cur_pts, dtype=np.float32).reshape(-1, 2)))
+                if cur_bid != -1 and cur_pts is not None and len(cur_pts) >= 3
+                else 0.0
+            )
             cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
             for bb, _ in sorted(rt_bubbles, key=lambda it: (it[0][2] - it[0][0]) * (it[0][3] - it[0][1])):
                 if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3]:
@@ -1894,6 +1914,20 @@ class DetectorMixin:
                         and self._mask_covers_box(poly, x1, y1, x2, y2)
                         and not InpaintMixin._is_fake_artwork_mask(img_np, poly)
                     ):
+                        # Never overwrite a valid YOLO/segmentation bubble mask that already covers the text box
+                        # with a bloated extracted polygon that spills onto the RT-DETR bbox walls (e.g. white window/gutter).
+                        if cur_covers and cur_area > 0.0:
+                            new_area = float(cv2.contourArea(poly.astype(np.float32)))
+                            px_min, py_min = int(poly[:, 0].min()), int(poly[:, 1].min())
+                            px_max, py_max = int(poly[:, 0].max()), int(poly[:, 1].max())
+                            touch_edges = (
+                                int(px_min <= bb[0] + 3)
+                                + int(px_max >= bb[2] - 3)
+                                + int(py_min <= bb[1] + 3)
+                                + int(py_max >= bb[3] - 3)
+                            )
+                            if new_area > cur_area * 1.18 and touch_edges >= 2:
+                                continue
                         new_cov = self._mask_ink_coverage(img_np, poly, x1, y1, x2, y2)
                         if new_cov > cur_cov + 0.03:
                             all_bubbles.append(poly)
@@ -2181,6 +2215,51 @@ class DetectorMixin:
                         matched_bubble_ids.add(new_bid)
             except Exception as e:
                 logger.debug(f"[Ogkalu Stable Dual] YOLOv8 bubble fallback skipped: {e}")
+
+        # Tag remaining unmatched (bubble_id == -1) regions that RT-DETR flagged as cid=0 (bubble >= 0.11)
+        # and NOT confirmed text_free (cid=2 >= 0.70). Normal rtdetr_bubble (0.39) stays untouched.
+        # SAM 2.1 Small runs ONCE in a continuous pass after ALL pages finish detection/OCR/SFX filtering.
+        sam_cands = rt_sam_bubbles if rt_sam_bubbles else [(0.0, bc, bb) for bb, bc in rt_bubbles]
+        if sam_cands:
+            sam_cands.sort(key=lambda item: (not item[1], item[0]), reverse=True)
+            for r in regions:
+                if r.bubble_id != -1 or _is_confirmed_text_free(r):
+                    continue
+                rcx, rcy = r.x + r.w * 0.5, r.y + r.h * 0.5
+                r_area = max(1, r.w * r.h)
+                best_bb = None
+                best_key = None
+                for bsc, b_clipped, bb in sam_cands:
+                    bw_c = max(1, bb[2] - bb[0])
+                    bh_c = max(1, bb[3] - bb[1])
+                    bb_area = bw_c * bh_c
+                    if bb_area > max(6.0 * r_area, 0.25 * img_w * img_h):
+                        continue
+                    ix = max(0, min(r.x + r.w, bb[2]) - max(r.x, bb[0]))
+                    iy = max(0, min(r.y + r.h, bb[3]) - max(r.y, bb[1]))
+                    covers_center = bb[0] <= rcx <= bb[2] and bb[1] <= rcy <= bb[3]
+                    if not (covers_center or (ix * iy) >= 0.55 * r_area):
+                        continue
+                    if any(
+                        o is not r
+                        and o.bubble_id != -1
+                        and bb[0] <= (o.x + o.w * 0.5) <= bb[2]
+                        and bb[1] <= (o.y + o.h * 0.5) <= bb[3]
+                        for o in regions
+                    ):
+                        continue
+                    cand_key = (bool(b_clipped), -float(bsc), bb_area)
+                    if best_key is None or cand_key < best_key:
+                        best_key = cand_key
+                        # Union with region.bbox so a slightly short cid=0 box never clips off bottom/top text.
+                        best_bb = (
+                            int(min(bb[0], r.x)),
+                            int(min(bb[1], r.y)),
+                            int(max(bb[2], r.x + r.w)),
+                            int(max(bb[3], r.y + r.h)),
+                        )
+                if best_bb is not None:
+                    r.sam_prompt_box = best_bb
 
         self._last_bubble_masks = [m.astype(int).tolist() for m in all_bubbles]
 
@@ -3933,6 +4012,46 @@ class DetectorMixin:
                         r.mask_pts = None
                         r.is_bubble_text = False
                 if r.bubble_id != -1:
+                    # Drop short non-Kanji SFX/moans wrapped in jagged, heavy-ink brush splashes
+                    # (e.g. open-burst んご..., ぱぉ, バ, ぎっ, ドッ, ボゴッ) where YOLO11m-seg emitted a mask.
+                    if (
+                        strictness >= 0.70
+                        and r.mask_pts is not None
+                        and len(r.mask_pts) >= 3
+                        and len(compact_txt) <= 5
+                        and not any("\u4e00" <= ch <= "\u9fff" for ch in compact_txt)
+                        and not any(ch in compact_txt for ch in "，。；;：:")
+                        and is_sfx_or_non_meaningful_floating(raw_txt, conf=r_conf)
+                    ):
+                        import cv2
+
+                        pts_s = np.asarray(r.mask_pts, dtype=np.int32).reshape(-1, 2)
+                        area_s = float(cv2.contourArea(pts_s))
+                        perim_s = float(cv2.arcLength(pts_s, True))
+                        circ_s = (4.0 * float(np.pi) * area_s) / (perim_s * perim_s) if perim_s > 0.0 else 1.0
+                        if circ_s < 0.52:
+                            if img_gray_sfx is None:
+                                img_gray_sfx = np.array(image.convert("L"))
+                            sx1 = max(0, int(pts_s[:, 0].min()))
+                            sy1 = max(0, int(pts_s[:, 1].min()))
+                            sx2 = min(img_w, int(pts_s[:, 0].max()) + 1)
+                            sy2 = min(img_h, int(pts_s[:, 1].max()) + 1)
+                            if sx2 > sx1 and sy2 > sy1:
+                                pm_s = np.zeros((sy2 - sy1, sx2 - sx1), dtype=np.uint8)
+                                cv2.fillPoly(pm_s, [pts_s - np.array([sx1, sy1], dtype=np.int32)], 255)
+                                er_s = cv2.erode(pm_s, np.ones((7, 7), np.uint8))
+                                if not np.any(er_s > 0):
+                                    er_s = pm_s
+                                ipx_s = img_gray_sfx[sy1:sy2, sx1:sx2][er_s > 0]
+                                dk_s = float(np.mean(ipx_s < 100)) if ipx_s.size > 0 else 0.0
+                                if (circ_s < 0.52 and dk_s >= 0.22) or (circ_s < 0.35 and dk_s >= 0.16):
+                                    print(
+                                        f"[SFX Filter] Dropping jagged brush-SFX burst: '{raw_txt}' "
+                                        f"(circ={circ_s:.2f}, dark={dk_s:.2f}, strictness={strictness:.2f}), "
+                                        f"bbox=({r.x},{r.y},{r.w}x{r.h})"
+                                    )
+                                    dropped += 1
+                                    continue
                     filtered.append(r)
                     continue
 

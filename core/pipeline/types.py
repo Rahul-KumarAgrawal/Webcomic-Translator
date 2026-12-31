@@ -24,6 +24,9 @@ class BubbleRegion:
     skip_inpaint: bool = False    # True if the bubble should be ignored (keep original art)
     is_bubble_text: bool = False  # True if detector explicitly classified text as inside a speech bubble
     is_sfx: bool = False          # True if detector explicitly classified text as free-floating SFX/onomatopoeia
+    sam_prompt_box: Optional[Tuple[int, int, int, int]] = None  # Deferred RT-DETR cid=0 box for continuous post-detection SAM pass
+    rotated_box: Optional[dict] = None  # Tight rotated rounded-rect spec built from continuous SAM 2.1 Small fallback
+    text_tilt_deg: Optional[float] = None  # Original ink-stroke tilt measured before inpainting (PIL CCW deg)
 
     @property
     def bbox(self) -> Tuple[int, int, int, int]:

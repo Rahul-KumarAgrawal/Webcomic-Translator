@@ -45,6 +45,9 @@ for s_path in site.getsitepackages():
                 os.environ["PATH"] = bin_path + os.pathsep + os.environ["PATH"]
 
 # ── Load PaddleOCR 2.x (Fallback engine) ──────────────────────────────────────
+_root_log = logging.getLogger()
+_prev_root_level = _root_log.level
+_prev_root_handlers = list(_root_log.handlers)
 try:
     from paddleocr import PaddleOCR
     try:
@@ -65,6 +68,10 @@ except ImportError:
     except ImportError as e:
         logger.error(f"Failed to load PaddleOCR natively or from source: {e}")
         PaddleOCR = None
+finally:
+    _root_log.setLevel(_prev_root_level)
+    if list(_root_log.handlers) != _prev_root_handlers:
+        _root_log.handlers = _prev_root_handlers
 
 _paddle_ocr_instances = {}
 _ppocr_v5_instances = {}

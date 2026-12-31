@@ -41,8 +41,83 @@ class InpaintMixin:
         base = max(16, min(100, raw_thresh))
         return base if float(np.mean(bg_color)) >= 220.0 else min(115, base + offwhite_pad)
 
+    @staticmethod
+    def _measure_raw_ink_tilt_deg(img_np: np.ndarray, region: BubbleRegion) -> float:
+        """
+        Measure the true slant of the original Japanese text strokes (PIL CCW degrees,
+        positive = top leans left / bottom right) BEFORE inpainting erases them, using
+        vertical column-projection variance maximization (independent of bubble shape).
+        """
+        if getattr(region, "bubble_id", -1) == -1 or getattr(region, "rotated_box", None):
+            return 0.0
+        txt = (getattr(region, "source_text", "") or "").strip()
+        if txt and len(txt) < 3:
+            return 0.0
+        try:
+            import cv2
+
+            ih, iw = img_np.shape[:2]
+            x1, y1 = max(0, int(region.x)), max(0, int(region.y))
+            x2, y2 = min(iw, int(region.x + region.w)), min(ih, int(region.y + region.h))
+            cw, ch = x2 - x1, y2 - y1
+            if cw < 16 or ch < 70 or (ch < 90 and ch < cw * 1.35):
+                return 0.0
+            crop = img_np[y1:y2, x1:x2]
+            gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop
+            roi = np.ones(gray.shape, dtype=bool)
+            if region.mask_pts is not None and len(region.mask_pts) >= 3:
+                mp = np.zeros(gray.shape, dtype=np.uint8)
+                pts = np.asarray(region.mask_pts, dtype=np.int32).reshape(-1, 2) - np.array([x1, y1], dtype=np.int32)
+                cv2.fillPoly(mp, [pts], 255)
+                mp_er = cv2.erode(mp, np.ones((7, 7), np.uint8))
+                if np.any(mp_er):
+                    roi = mp_er > 0
+            bg = float(np.median(gray[roi]))
+            ink = ((bg - gray.astype(np.float32) > 45.0) if bg >= 128.0 else (gray.astype(np.float32) - bg > 45.0)) & roi
+            u8 = ink.astype(np.uint8)
+            if int(np.sum(u8)) < 80:
+                return 0.0
+            sc = min(1.0, 160.0 / max(ch, cw))
+            small = cv2.resize(u8, (max(16, int(cw * sc)), max(16, int(ch * sc))), interpolation=cv2.INTER_AREA)
+            small = (small > 0.15).astype(np.float32)
+            pad = int(max(small.shape) * 0.4)
+            padded = np.pad(small, pad, mode="constant")
+            ph, pw = padded.shape
+            center = (pw * 0.5, ph * 0.5)
+            best_ang, best_score, s0 = 0.0, -1.0, 1e-6
+            for deg in range(-28, 29):
+                M = cv2.getRotationMatrix2D(center, float(-deg), 1.0)
+                rot = cv2.warpAffine(padded, M, (pw, ph), flags=cv2.INTER_NEAREST)
+                var_c = float(np.var(rot.sum(axis=0)))
+                if deg == 0:
+                    s0 = max(1e-6, var_c)
+                if var_c > best_score:
+                    best_score = var_c
+                    best_ang = float(deg)
+            if abs(best_ang) < 6.0 or (best_score / s0) < 1.25:
+                return 0.0
+            return round(max(-20.0, min(20.0, best_ang)), 2)
+        except Exception:
+            return 0.0
+
     def inpaint(self, image: Image.Image, regions: List[BubbleRegion]) -> Image.Image:
         """Remove original text from bubble regions and return a clean PIL Image."""
+        if regions and any(
+            getattr(r, "bubble_id", -1) != -1
+            and getattr(r, "text_tilt_deg", None) is None
+            and not getattr(r, "rotated_box", None)
+            and not getattr(r, "skip_inpaint", False)
+            for r in regions
+        ):
+            raw_np = np.asarray(image.convert("RGB"))
+            for r in regions:
+                if (
+                    getattr(r, "bubble_id", -1) != -1
+                    and getattr(r, "text_tilt_deg", None) is None
+                    and not getattr(r, "rotated_box", None)
+                    and not getattr(r, "skip_inpaint", False)
+                ):
+                    r.text_tilt_deg = self._measure_raw_ink_tilt_deg(raw_np, r)
         engine = self.cfg.get("inpaint_engine", "lama").lower()
 
         if engine == "aot":
@@ -1484,7 +1559,7 @@ class InpaintMixin:
             if ext_ids:
                 ext_border = cv2.dilate(np.isin(lbl_d, ext_ids).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
 
-        allowed = ((poly > 0) | (tbox > 0)) & (~ext_border)
+        allowed = (poly > 0) & (~ext_border)
         tbox_allowed = allowed & (tbox > 0)
         if not np.any(tbox_allowed):
             return
@@ -1727,6 +1802,39 @@ class InpaintMixin:
 
         img_h, img_w = img_np.shape[:2]
 
+        # Rotated rounded-rect bubble built by Phase 1.5 continuous SAM 2.1 Small fallback:
+        # clean strictly inside the unbordered rotated shape (border is drawn in render_text so
+        # bg_cache never accumulates double borders on Review UI re-renders).
+        rbox = getattr(region, "rotated_box", None)
+        if isinstance(rbox, dict) and rbox.get("w") and rbox.get("h"):
+            from PIL import Image, ImageDraw
+
+            bw_r = max(16, int(round(float(rbox["w"]))))
+            bh_r = max(16, int(round(float(rbox["h"]))))
+            cx_r = float(rbox["cx"])
+            cy_r = float(rbox["cy"])
+            ang_r = float(rbox.get("angle", 0.0))
+            rad_r = max(8, int(rbox.get("radius", 14)))
+            bg_c = tuple(int(v) for v in rbox.get("bg_color", [255, 255, 255]))[:3]
+            ov = Image.new("L", (bw_r * 2, bh_r * 2), 0)
+            ImageDraw.Draw(ov).rounded_rectangle(
+                [0, 0, bw_r * 2 - 1, bh_r * 2 - 1],
+                radius=rad_r * 2,
+                fill=255,
+            )
+            ov_ds = ov.resize((bw_r, bh_r), Image.LANCZOS)
+            rot = ov_ds.rotate(ang_r, expand=True, resample=Image.BICUBIC)
+            rx_p = int(round(cx_r - rot.width * 0.5))
+            ry_p = int(round(cy_r - rot.height * 0.5))
+            rot_np = np.asarray(rot)
+            sx0, sy0 = max(0, -rx_p), max(0, -ry_p)
+            dx0, dy0 = max(0, rx_p), max(0, ry_p)
+            dx1, dy1 = min(img_w, rx_p + rot.width), min(img_h, ry_p + rot.height)
+            if dx1 > dx0 and dy1 > dy0:
+                alpha_m = rot_np[sy0 : sy0 + (dy1 - dy0), sx0 : sx0 + (dx1 - dx0)] > 127
+                img_np[dy0:dy1, dx0:dx1][alpha_m] = np.array(bg_c, dtype=np.uint8)
+            return
+
         # Check BEFORE _strip_partial_mask (which could discard the cloud mask and trigger box_border
         # white fill!): if mask_pts latched onto a lumpy white cloud/halo glow around dark text inside
         # a solid black narration box, restore the outer black color instead of painting the halo white.
@@ -1882,8 +1990,15 @@ class InpaintMixin:
                         ring_lap90 = float(np.percentile(lap_mag[ring_stat_mask], 90))
                         bg_sat = max(bg_color) - min(bg_color)
                         bg_mean = float(np.mean(bg_color))
+                        # Never misclassify thick brush-ink monochrome SFX bursts as smooth gradient bubbles:
+                        # heavy black brush strokes pull median bg_color down to mid-gray and smear into a gray box.
+                        er_gray_px = cv2.cvtColor(patch_np, cv2.COLOR_RGB2GRAY)[eroded > 0]
+                        er_dark_frac = float(np.mean(er_gray_px < 100)) if er_gray_px.size > 0 else 0.0
+                        er_white_frac = float(np.mean(er_gray_px >= 235)) if er_gray_px.size > 0 else 0.0
+                        is_heavy_ink_mono = bg_sat <= 15 and er_dark_frac >= 0.18
                         is_smooth_gradient = (
-                            ring_lap90 <= 18.0
+                            not is_heavy_ink_mono
+                            and ring_lap90 <= 18.0
                             and ring_span >= 25.0
                             and (
                                 bg_mean < 120.0
@@ -2548,23 +2663,21 @@ class InpaintMixin:
                 if float(np.median(p_max)) <= 25.0 and float(np.mean(p_max <= 45)) >= 0.60:
                     edge_bg = (0, 0, 0)
         img_h, img_w = img_np.shape[:2]
-        if RendererMixin._should_use_rect_box_border(region.w, region.h):
-            # Ultra-tall/long banners use a tight rounded rectangle (no surfboard oval overshoot, no square corners).
-            ox1, oy1 = max(2, fx1), max(2, fy1)
-            ox2, oy2 = min(img_w - 3, fx2), min(img_h - 3, fy2)
+        shape_name, (ox1, oy1, ox2, oy2) = RendererMixin._choose_min_area_box_shape(
+            img_np, region, fx1, fy1, fx2, fy2
+        )
+        if shape_name == "rect":
+            # Tight rounded rectangle hiding the full original text box with minimal excess area.
             rw_r, rh_r = max(1, ox2 - ox1), max(1, oy2 - oy1)
             rad = RendererMixin._box_border_rect_radius(rw_r, rh_r)
             from PIL import ImageDraw
             rm = Image.new("L", (rw_r, rh_r), 0)
             ImageDraw.Draw(rm).rounded_rectangle([0, 0, rw_r - 1, rh_r - 1], radius=rad, fill=255)
             shape_mask = np.asarray(rm)
-            # Still clear full inner text box [fx1:fx2, fy1:fy2] so no corner glyph peeks out of the rounded radius
-            shape_name = "rect"
         else:
-            ox1, oy1, ox2, oy2 = RendererMixin._compute_box_border_oval_bbox(fx1, fy1, fx2, fy2, (img_w, img_h))
-            oval_w = ox2 - ox1
-            oval_h = oy2 - oy1
-            # Fill strictly inside the oval (ellipse) so no sharp square corners stick out past the border.
+            oval_w = max(1, ox2 - ox1)
+            oval_h = max(1, oy2 - oy1)
+            # Fill strictly inside the min-area oval so no square corners stick out past the border.
             shape_mask = np.zeros((oval_h, oval_w), dtype=np.uint8)
             cv2.ellipse(
                 shape_mask,
@@ -2576,7 +2689,6 @@ class InpaintMixin:
                 255,
                 -1,
             )
-            shape_name = "oval"
         patch_dst = img_np[oy1:oy2, ox1:ox2]
         patch_dst[shape_mask > 0] = np.array(edge_bg, dtype=np.uint8)
         region._box_border_cleaned = (ox1, oy1, ox2, oy2, edge_bg)

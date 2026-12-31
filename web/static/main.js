@@ -1237,9 +1237,10 @@ function initPageJumper() {
     if (!header) return;
 
     const stickyCard = document.getElementById("review-progress-card");
-    const stickyOffset = stickyCard ? stickyCard.getBoundingClientRect().height + 14 : 20;
+    const stickyTop = stickyCard ? (parseFloat(getComputedStyle(stickyCard).top) || 10) : 0;
+    const stickyOffset = stickyCard ? stickyTop + stickyCard.getBoundingClientRect().height + 12 : 20;
     const topY = header.getBoundingClientRect().top + window.scrollY - stickyOffset;
-    window.scrollTo({ top: Math.max(0, topY), behavior: "smooth" });
+    window.scrollTo({ top: Math.max(0, topY), behavior: "instant" });
 
     header.classList.remove("page-jump-highlight");
     void header.offsetWidth;

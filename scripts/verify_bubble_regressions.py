@@ -894,21 +894,23 @@ def test_yolo11_frame_mask_rejects_panel_bubble_false_positive():
 
 
 def test_long_box_border_uses_rounded_rect_instead_of_oval():
-    """Ultra-tall/long floating banners use rounded rect instead of surfboard oval; normal ones stay oval."""
+    """All floating box_border shapes use tight rounded rectangles (smallest shape hiding original text, no oval bloat)."""
     inp = _new_inpainter()
     img = np.full((1800, 1000, 3), (255, 160, 190), dtype=np.uint8)
     r_tall = BubbleRegion(100, 120, 130, 1450, "src", translated_text="VERY LONG VERTICAL NARRATION TEXT", bubble_id=-1, mask_pts=None)
     r_norm = BubbleRegion(500, 300, 150, 290, "src", translated_text="SHORT LINE", bubble_id=-1, mask_pts=None)
     inpainted = inp.inpaint(Image.fromarray(img), [r_tall, r_norm])
     assert getattr(r_tall, "_box_border_shape", None) == "rect", f"Expected rect for tall banner, got {getattr(r_tall, '_box_border_shape', None)}"
-    assert getattr(r_norm, "_box_border_shape", None) == "oval", f"Expected oval for normal text, got {getattr(r_norm, '_box_border_shape', None)}"
-    # Tall rect stays tight around the banner instead of overshooting vertically like an oval
+    assert getattr(r_norm, "_box_border_shape", None) == "rect", f"Expected tight rect for normal text, got {getattr(r_norm, '_box_border_shape', None)}"
+    # Both rects stay tight around the original text box instead of overshooting like an oval
     _, ty1, _, ty2, _ = r_tall._box_border_cleaned
     assert ty1 >= 112 and ty2 <= 1578, f"Tall rect overshot vertically: {ty1}..{ty2}"
+    nx1, ny1, nx2, ny2, _ = r_norm._box_border_cleaned
+    assert nx1 >= 492 and nx2 <= 658 and ny1 >= 292 and ny2 <= 598, f"Normal rect bloated: {(nx1, ny1, nx2, ny2)}"
     rendered = np.array(inp.render_text(inpainted, [r_tall, r_norm]))
     # Top-left corner of rounded rect's near-top edge (x=tx1+30, y=ty1) should have border, not just apex
     assert np.any(rendered[ty1 : ty1 + 10, 126:146, 0] < 60), "Expected rounded-rect top border on tall banner"
-    print("[PASS] 38. ultra-tall/long box_border uses rounded rectangle while normal text stays oval")
+    print("[PASS] 38. all box_border shapes use tight smallest rounded rectangles without oval bloat")
 
 
 def test_heal_flat_mask_rejects_drifted_gutter_polygon():
@@ -1101,6 +1103,286 @@ def test_offline_fugashi_keeps_jp_dialogue_drops_sfx():
     print("[PASS] 45. offline fugashi/UniDic-lite keeps JP dialogue/slang and drops SFX")
 
 
+def test_monochrome_heavy_ink_burst_no_blurry_gradient_rect():
+    """Heavy-ink monochrome SFX bursts must not trigger _clean_smooth_gradient_bubble_np() blurry gray rectangles outside poly."""
+    inp = _new_inpainter()
+    img = np.full((340, 300, 3), 90, dtype=np.uint8)
+    # Jagged white splash polygon in the middle with thick black brush strokes (>25% dark)
+    pts = [
+        [90, 40], [160, 70], [210, 45], [200, 120], [240, 180],
+        [185, 220], [200, 290], [130, 260], [70, 295], [85, 210],
+        [55, 160], [95, 115],
+    ]
+    pts_arr = np.asarray(pts, dtype=np.int32)
+    cv2.fillPoly(img, [pts_arr], (255, 255, 255))
+    cv2.polylines(img, [pts_arr], True, (15, 15, 15), 3)
+    # Thick black brush strokes dragging interior median down to mid-gray
+    cv2.line(img, (110, 80), (170, 230), (10, 10, 10), 28)
+    cv2.line(img, (175, 90), (120, 250), (10, 10, 10), 24)
+    # _clean_smooth_gradient_bubble_np() itself must never modify pixels outside poly
+    r = BubbleRegion(50, 40, 200, 260, "んご...", translated_text="Ngo...", bubble_id=0, mask_pts=pts, is_bubble_text=True)
+    test_grad = img.copy()
+    inp._clean_smooth_gradient_bubble_np(test_grad, r, pts_arr, (130, 130, 130))
+    pm = np.zeros((340, 300), dtype=np.uint8)
+    cv2.fillPoly(pm, [pts_arr], 255)
+    out_diff = np.max(np.abs(test_grad.astype(np.int16) - img.astype(np.int16)), axis=2)
+    assert int(np.sum(out_diff[pm == 0] > 2)) == 0, "Gradient cleaner leaked outside bubble polygon into rectangular tbox"
+
+    # Full inpaint() must not produce a blurry gray rectangle outside poly either
+    out = np.array(inp.inpaint(Image.fromarray(img), [r]))
+    ext_diff = np.max(np.abs(out.astype(np.int16) - img.astype(np.int16)), axis=2)
+    assert int(np.sum(ext_diff[pm == 0] > 5)) == 0, "Heavy-ink monochrome burst painted outside polygon"
+    print("[PASS] 46. heavy-ink monochrome burst never smears blurry gradient rectangle outside poly")
+
+
+def test_jagged_brush_sfx_burst_dropped_while_normal_bubble_kept():
+    """Jagged heavy-ink short non-Kanji SFX bursts (e.g. んご..., バ, ドッ) are dropped at strictness>=0.70 while real bubbles stay kept."""
+    inp = _new_inpainter()
+    inp.cfg = dict(inp.cfg or {})
+    inp.cfg["sfx_strictness"] = 0.80
+    img = np.full((500, 600, 3), 120, dtype=np.uint8)
+
+    # 1. Jagged low-circ brush-SFX burst (んご...) with heavy black ink (~35%) -> MUST DROP
+    sfx_pts = [
+        [70, 50], [120, 90], [170, 50], [160, 150], [205, 190],
+        [155, 220], [170, 310], [115, 260], [65, 310], [80, 210],
+        [45, 160], [85, 120],
+    ]
+    cv2.fillPoly(img, [np.asarray(sfx_pts, dtype=np.int32)], (255, 255, 255))
+    cv2.line(img, (95, 95), (150, 240), (10, 10, 10), 26)
+    cv2.line(img, (150, 100), (100, 250), (10, 10, 10), 24)
+    r_sfx = BubbleRegion(50, 55, 150, 250, "んご...", translated_text="Ngo...", bubble_id=0, mask_pts=sfx_pts, is_bubble_text=True)
+
+    # 2. Normal white oval dialogue bubble (clean interior, low ink) -> MUST KEEP
+    ang = np.linspace(0, 2 * np.pi, 36, endpoint=False)
+    oval_pts = np.stack([420 + 90 * np.cos(ang), 220 + 130 * np.sin(ang)], axis=1).astype(np.int32).tolist()
+    cv2.fillPoly(img, [np.asarray(oval_pts, dtype=np.int32)], (255, 255, 255))
+    cv2.polylines(img, [np.asarray(oval_pts, dtype=np.int32)], True, (15, 15, 15), 3)
+    cv2.line(img, (410, 150), (410, 260), (15, 15, 15), 3)
+    r_dlg = BubbleRegion(360, 120, 120, 200, "ちょっと待って", translated_text="Wait a second", bubble_id=1, mask_pts=oval_pts, is_bubble_text=True)
+
+    # 3. Real dialogue inside a jagged spiky bubble (low ink, meaningful text) -> MUST KEEP
+    r_spiky_dlg = BubbleRegion(50, 55, 150, 250, "やめてください！", translated_text="Please stop!", bubble_id=2, mask_pts=sfx_pts, is_bubble_text=True)
+
+    kept = inp._apply_sfx_strictness_filter(Image.fromarray(img), [r_sfx, r_dlg, r_spiky_dlg])
+    assert r_sfx not in kept, "Expected jagged brush-SFX burst 'んご...' to be dropped"
+    assert r_dlg in kept, "Expected normal dialogue bubble to stay kept"
+    assert r_spiky_dlg in kept, "Expected real dialogue inside spiky bubble to stay kept"
+    print("[PASS] 47. jagged brush-SFX bursts dropped while normal & spiky dialogue bubbles stay kept")
+
+
+def test_adjacent_narrow_floating_box_borders_no_rebuild_overlap():
+    """Tightly packed narrow floating boxes (Niizuma p24, 6px gap) must not rebuild neighbor-blind row_spans in _draw_text_in_bubble."""
+    inp = _new_inpainter()
+    inp.cfg = dict(inp.cfg or {})
+    inp.cfg["floating_text_style"] = "box_border"
+    img = Image.fromarray(np.full((620, 820, 3), 80, dtype=np.uint8))
+    r_left = BubbleRegion(537, 263, 88, 268, "srcL", translated_text="I just wanna have normal sex, though...", bubble_id=-1, is_bubble_text=False)
+    r_right = BubbleRegion(631, 151, 79, 188, "srcR", translated_text="What's this Polynesian crap", bubble_id=-1, is_bubble_text=False)
+    cleaned = inp.inpaint(img, [r_left, r_right])
+    out = np.array(inp.render_text(cleaned, [r_left, r_right]))
+    # Midpoint gap between x=625 and x=631 is x=628; neither box border may cross x=628!
+    assert np.all(out[160:520, 627:630] == 80), "Adjacent narrow floating box_border rects overlapped across 6px gap"
+    print("[PASS] 48. narrow floating box_border pair with 6px gap stays cleanly separated (no row_spans rebuild)")
+
+
+def test_overlapping_floating_box_borders_split_zero_overlap():
+    """Even slightly overlapping raw floating bboxes (Niizuma p24 bottom-left & p33) split cleanly with zero border overlap."""
+    inp = _new_inpainter()
+    inp.cfg = dict(inp.cfg or {})
+    inp.cfg["floating_text_style"] = "box_border"
+    # 1. Stacked diagonal slight vertical overlap (p24 bottom-left: v_ov=10 < h_ov=27)
+    img1 = Image.fromarray(np.full((420, 420, 3), 80, dtype=np.uint8))
+    ra = BubbleRegion(141, 100, 94, 142, "srcA", translated_text="I have to hold back for now...", bubble_id=-1, is_bubble_text=False)
+    rb = BubbleRegion(109, 232, 59, 108, "srcB", translated_text="Hold back...", bubble_id=-1, is_bubble_text=False)
+    cl1 = inp.inpaint(img1, [ra, rb])
+    out1 = np.array(inp.render_text(cl1, [ra, rb]))
+    mid_y = (232 + 242) // 2  # 237 -> gap at y=236..238
+    assert np.all(out1[mid_y - 1 : mid_y + 2, 100:250] == 80), "Stacked slightly-overlapping boxes did not split vertically"
+
+    # 2. Side-by-side slight horizontal overlap (p33: h_ov=7 < v_ov=105)
+    img2 = Image.fromarray(np.full((700, 500, 3), 80, dtype=np.uint8))
+    rc = BubbleRegion(291, 100, 96, 307, "srcC", translated_text="I can't wait any longer...♡", bubble_id=-1, is_bubble_text=False)
+    rd = BubbleRegion(174, 302, 124, 314, "srcD", translated_text="Oh crap, just thinking about it got my nipples hard♡", bubble_id=-1, is_bubble_text=False)
+    cl2 = inp.inpaint(img2, [rc, rd])
+    out2 = np.array(inp.render_text(cl2, [rc, rd]))
+    mid_x = (291 + 298) // 2  # 294 -> gap at x=293..295
+    assert np.all(out2[100:620, mid_x : mid_x + 2] == 80), "Side-by-side slightly-overlapping boxes did not split horizontally"
+    print("[PASS] 49. slightly overlapping floating box_border pairs split cleanly with zero overlap")
+
+
+def test_min_area_box_shape_picks_oval_or_rect():
+    """_choose_min_area_box_shape picks oval for diamond/tapered strokes where oval area < rect area, and rect for rectangular blocks."""
+    inp = _new_inpainter()
+    # 1. Diamond/oval text blob inside a padded bbox -> oval area is strictly smaller than rounded rect
+    img1 = np.full((200, 200, 3), 240, dtype=np.uint8)
+    cv2.ellipse(img1, (100, 100), (42, 62), 0, 0, 360, (10, 10, 10), 6)
+    r_oval = BubbleRegion(40, 20, 120, 160, "src", translated_text="OK", bubble_id=-1, is_bubble_text=False)
+    sh1, _ = inp._choose_min_area_box_shape(img1, r_oval, 36, 16, 164, 184)
+    assert sh1 == "oval", f"Expected oval for elliptical stroke cluster, got {sh1}"
+
+    # 2. Dense rectangular text block filling all 4 corners -> rounded rect has strictly smaller area
+    img2 = np.full((220, 140, 3), 240, dtype=np.uint8)
+    cv2.rectangle(img2, (22, 22), (118, 198), (10, 10, 10), 4)
+    r_rect = BubbleRegion(20, 20, 100, 180, "src", translated_text="LONG COLUMN TEXT", bubble_id=-1, is_bubble_text=False)
+    sh2, _ = inp._choose_min_area_box_shape(img2, r_rect, 16, 16, 124, 204)
+    assert sh2 == "rect", f"Expected rect for rectangular stroke block, got {sh2}"
+    print("[PASS] 50. _choose_min_area_box_shape picks whichever of oval vs rounded rect has smaller area")
+
+
+def test_tilted_bubble_angle_and_safe_rotation():
+    """Slanted elongated bubbles get a subtle matching tilt angle inside the polygon; upright bubbles stay at 0 deg."""
+    inp = _new_inpainter()
+    # Upright elongated oval -> 0 deg
+    ang = np.linspace(0, 2 * np.pi, 36, endpoint=False)
+    up_pts = np.stack([150 + 50 * np.cos(ang), 200 + 130 * np.sin(ang)], axis=1).astype(np.int32).tolist()
+    r_up = BubbleRegion(110, 100, 80, 200, "src", translated_text="UPRIGHT", bubble_id=0, mask_pts=up_pts, is_bubble_text=True)
+    assert abs(inp._compute_bubble_tilt_deg(r_up)) < 1e-6, "Upright bubble should not tilt"
+
+    # Slanted oval bubble WITHOUT text_mask_pts must stay 0 deg (tilt depends strictly on text, not bubble shape)
+    cx, cy = 220.0, 240.0
+    th = np.deg2rad(18.0)
+    lx = 55.0 * np.cos(ang)
+    ly = 150.0 * np.sin(ang)
+    rx = cx + lx * np.cos(th) + ly * np.sin(th)
+    ry = cy - lx * np.sin(th) + ly * np.cos(th)
+    tilt_pts = np.stack([rx, ry], axis=1).astype(np.int32).tolist()
+    r_bubble_only = BubbleRegion(160, 120, 120, 240, "src", translated_text="Wait—!", bubble_id=1, mask_pts=tilt_pts, is_bubble_text=True)
+    assert abs(inp._compute_bubble_tilt_deg(r_bubble_only)) < 1e-6, "Bubble shape alone must never trigger tilt"
+
+    # Slanted text_mask_pts inside the oval tilts safely inside polygon
+    tlx = 24.0 * np.cos(ang)
+    tly = 120.0 * np.sin(ang)
+    trx = cx + tlx * np.cos(th) + tly * np.sin(th)
+    try_ = cy - tlx * np.sin(th) + tly * np.cos(th)
+    tilt_tpts = np.stack([trx, try_], axis=1).astype(np.int32).tolist()
+    r_tilt = BubbleRegion(160, 120, 120, 240, "src", translated_text="Wait—!", bubble_id=1, mask_pts=tilt_pts, text_mask_pts=tilt_tpts, is_bubble_text=True)
+    deg = inp._compute_bubble_tilt_deg(r_tilt)
+    assert 10.0 <= deg <= 18.0, f"Expected positive slant matching text (~18 deg), got {deg}"
+    # Render end-to-end with tilt active (must not crash or escape polygon)
+    canvas = Image.fromarray(np.full((480, 440, 3), 80, dtype=np.uint8))
+    cv_arr = np.array(canvas)
+    cv2.fillPoly(cv_arr, [np.asarray(tilt_pts, dtype=np.int32)], (255, 255, 255))
+    rendered = np.array(inp.render_text(Image.fromarray(cv_arr), [r_tilt]))
+    pm = np.zeros((480, 440), dtype=np.uint8)
+    cv2.fillPoly(pm, [np.asarray(tilt_pts, dtype=np.int32)], 255)
+    assert np.all(rendered[pm == 0] == 80), "Rotated text leaked outside tilted bubble polygon"
+    print("[PASS] 51. text-only tilt matches slanted text_mask_pts safely inside polygon and ignores bubble shape")
+
+
+def test_upright_figure8_double_bubble_no_fake_tilt():
+    """Upright figure-8 and uneven-column upright text_mask_pts stay 0 deg; slanted text inside upright bubble tilts."""
+    import cv2
+    inp = _new_inpainter()
+
+    # Upright text_mask_pts inside diagonally staggered upright figure-8 stays 0 deg
+    m_up = np.zeros((500, 400), dtype=np.uint8)
+    cv2.ellipse(m_up, (235, 175), (45, 115), 0, 0, 360, 255, -1)
+    cv2.ellipse(m_up, (165, 290), (45, 125), 0, 0, 360, 255, -1)
+    cnts_u, _ = cv2.findContours(m_up, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    pts_up = cnts_u[0][:, 0, :].tolist()
+    tpts_up = [[210, 80], [260, 80], [260, 260], [210, 260]]
+    r_fig8_up = BubbleRegion(190, 65, 90, 220, "src", translated_text="I appreciate the offer, but...", bubble_id=1, mask_pts=pts_up, text_mask_pts=tpts_up, is_bubble_text=True)
+    deg_up = inp._compute_bubble_tilt_deg(r_fig8_up)
+    assert abs(deg_up) < 1e-6, f"Upright figure-8 double bubble must not tilt, got {deg_up}"
+
+    # Uneven multi-column upright text (dead-vertical left edge, stepped right edge) stays 0 deg
+    tpts_uneven = [[100, 50], [160, 50], [160, 140], [125, 260], [100, 260]]
+    r_uneven = BubbleRegion(95, 45, 75, 225, "src", translated_text="Vertical multi-column", bubble_id=2, mask_pts=pts_up, text_mask_pts=tpts_uneven, is_bubble_text=True)
+    assert abs(inp._compute_bubble_tilt_deg(r_uneven)) < 1e-6, "Uneven upright text_mask_pts must stay 0 deg"
+
+    # Genuinely slanted text_mask_pts (both left and right edges lean left / negative) tilts even inside upright mask
+    m_rect = np.zeros((400, 300), dtype=np.uint8)
+    cv2.rectangle(m_rect, (40, 30), (260, 370), 255, -1)
+    cnts_r, _ = cv2.findContours(m_rect, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    pts_rect = cnts_r[0][:, 0, :].tolist()
+    tpts_sl = [[170, 50], [210, 50], [150, 310], [110, 310]]
+    r_sl_txt = BubbleRegion(105, 45, 110, 270, "src", translated_text="Slanted text!", bubble_id=3, mask_pts=pts_rect, text_mask_pts=tpts_sl, is_bubble_text=True)
+    deg_sl = inp._compute_bubble_tilt_deg(r_sl_txt)
+    assert -18.0 <= deg_sl <= -9.0, f"Slanted text inside upright bubble should tilt negative, got {deg_sl}"
+    print("[PASS] 52. uneven upright text & figure-8 stay 0 deg while slanted text tilts regardless of bubble shape")
+
+
+def test_continuous_sam_rotated_box_fallback():
+    """build_rotated_box_from_mask + apply_continuous_sam_fallback + clean/render rotated rounded rect."""
+    import cv2
+    from unittest.mock import patch
+    from core.sam_wrapper import apply_continuous_sam_fallback, build_rotated_box_from_mask
+
+    # 1. Empty queue must never load SAM (0 ms / 0 VRAM)
+    with patch("core.sam_wrapper.get_sam2_model", side_effect=AssertionError("SAM must not load when queue is empty")):
+        assert apply_continuous_sam_fallback([{"image": Image.new("RGB", (200, 200), (120, 120, 120)), "regions": [], "valid_regions": []}]) == 0
+
+    # 2. Tilted mask produces crisp rotated_box dict with expected negative PIL CCW tilt
+    img_np = np.full((420, 360, 3), 100, dtype=np.uint8)
+    m_bool = np.zeros((420, 360), dtype=bool)
+    m_u8 = np.zeros((420, 360), dtype=np.uint8)
+    cv2.ellipse(m_u8, (180, 210), (70, 130), 16, 0, 360, 255, -1)
+    img_np[m_u8 > 0] = 250
+    m_bool[m_u8 > 0] = True
+    rbox = build_rotated_box_from_mask(m_bool, img_np, pad=3)
+    assert rbox is not None and -25.0 <= rbox["angle"] <= -8.0, f"Unexpected rotated_box: {rbox}"
+    assert rbox["bg_color"] == [255, 255, 255]
+
+    # 3. Clean + render rotated_box end-to-end leaves unbordered fill in inpaint and crisp border + text in render
+    inp = _new_inpainter()
+    reg = BubbleRegion(110, 80, 140, 260, "しゃちょ", translated_text="Bosssss...", bubble_id=100, mask_pts=rbox["poly"], is_bubble_text=True, rotated_box=rbox)
+    cleaned = inp.inpaint(Image.fromarray(img_np), [reg])
+    rendered = inp.render_text(cleaned.copy(), [reg])
+    c_arr, r_arr = np.asarray(cleaned), np.asarray(rendered)
+    # Cleaned image must be bright white at center and must NOT draw dark border yet
+    assert c_arr[210, 180].min() >= 250, "Rotated box center not cleaned white"
+    assert not np.any(c_arr.min(axis=2) < 30), "Inpaint must not draw dark border (prevents double border on re-render)"
+    # Rendered image must draw dark border + text pixels inside the rotated box
+    assert int(np.sum(r_arr.min(axis=2) < 40)) > 400, "Rendered rotated box missing dark border/text"
+    print("[PASS] 53. continuous SAM fallback skips empty queues, builds tight rotated_box, cleans unbordered, renders tilted box+text")
+
+
+def test_raw_ink_tilt_deskew_and_sibling_inheritance():
+    """Projection deskew measures actual original Japanese ink strokes (independent of bubble shape) + short sibling inherit."""
+    import cv2
+    inp = _new_inpainter()
+
+    def _draw_vertical_bars(angle_cw_deg):
+        # 2 parallel vertical dotted columns representing Japanese text lines
+        arr = np.full((340, 220, 3), 255, dtype=np.uint8)
+        layer = np.full((340, 220), 255, dtype=np.uint8)
+        for col_x in (88, 132):
+            for y0 in range(55, 285, 34):
+                cv2.rectangle(layer, (col_x - 8, y0), (col_x + 8, y0 + 20), 20, -1)
+        M = cv2.getRotationMatrix2D((110, 170), -angle_cw_deg, 1.0)  # PIL CCW positive = CW negative in cv2
+        rot = cv2.warpAffine(layer, M, (220, 340), borderValue=255)
+        arr[:, :, :] = rot[:, :, None]
+        return arr
+
+    # Upright vertical columns inside a slanted bubble mask must measure 0.0 deg
+    up_np = _draw_vertical_bars(0.0)
+    r_up = BubbleRegion(20, 20, 180, 300, "せっかくのお誘い", bubble_id=1, is_bubble_text=True)
+    assert abs(inp._measure_raw_ink_tilt_deg(up_np, r_up)) < 1e-6, "Upright ink strokes must measure 0 deg"
+
+    # Slanted columns (+12 deg PIL CCW -> top left / bottom right)
+    sl_np = _draw_vertical_bars(-12.0)
+    r_sl = BubbleRegion(20, 20, 180, 300, "違うんです...っ!", bubble_id=2, is_bubble_text=True)
+    ang_pos = inp._measure_raw_ink_tilt_deg(sl_np, r_sl)
+    assert 8.0 <= ang_pos <= 16.0, f"Expected ~+12 deg ink tilt, got {ang_pos}"
+
+    # Opposite slant (-12 deg PIL CCW -> top right / bottom left)
+    sl_neg_np = _draw_vertical_bars(+12.0)
+    r_sl_neg = BubbleRegion(20, 20, 180, 300, "いや...これは...ッ", bubble_id=3, is_bubble_text=True)
+    ang_neg = inp._measure_raw_ink_tilt_deg(sl_neg_np, r_sl_neg)
+    assert -16.0 <= ang_neg <= -8.0, f"Expected ~-12 deg ink tilt, got {ang_neg}"
+
+    # Short sibling sharing bubble_id=3 inherits -12 deg when its own text_tilt_deg is 0.0
+    r_sl_neg.text_tilt_deg = ang_neg
+    r_short = BubbleRegion(130, 30, 60, 110, "ちょっ", bubble_id=3, is_bubble_text=True, text_tilt_deg=0.0)
+    assert abs(inp._compute_bubble_tilt_deg(r_short, other_regions=[r_sl_neg]) - ang_neg) < 0.01
+    # Upright figure-8 sibling stays 0 deg
+    r_up.text_tilt_deg = 0.0
+    r_up2 = BubbleRegion(90, 80, 80, 220, "流石に夫にも", bubble_id=1, is_bubble_text=True, text_tilt_deg=0.0)
+    assert abs(inp._compute_bubble_tilt_deg(r_up2, other_regions=[r_up])) < 1e-6
+    print("[PASS] 54. raw-ink projection deskew follows original text strokes (+ sibling inheritance) and keeps upright ink at 0 deg")
+
+
 if __name__ == "__main__":
     os.environ.setdefault("PYTHONUTF8", "1")
     test_maskless_white_oval()
@@ -1148,4 +1430,13 @@ if __name__ == "__main__":
     test_shared_double_bubble_no_span_overlap()
     test_adjacent_floating_box_borders_do_not_overlap()
     test_offline_fugashi_keeps_jp_dialogue_drops_sfx()
-    print("\nALL 45 SHARED REGRESSION TESTS PASSED!")
+    test_monochrome_heavy_ink_burst_no_blurry_gradient_rect()
+    test_jagged_brush_sfx_burst_dropped_while_normal_bubble_kept()
+    test_adjacent_narrow_floating_box_borders_no_rebuild_overlap()
+    test_overlapping_floating_box_borders_split_zero_overlap()
+    test_min_area_box_shape_picks_oval_or_rect()
+    test_tilted_bubble_angle_and_safe_rotation()
+    test_upright_figure8_double_bubble_no_fake_tilt()
+    test_continuous_sam_rotated_box_fallback()
+    test_raw_ink_tilt_deskew_and_sibling_inheritance()
+    print("\nALL 54 SHARED REGRESSION TESTS PASSED!")

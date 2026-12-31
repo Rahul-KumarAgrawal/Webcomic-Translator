@@ -1633,6 +1633,20 @@ def _process_pages_standard(
                 if pruned_count:
                     logger.info("  Seam dedup: pruned %d overlap-duplicate bubble(s) outside kept seams.", pruned_count)
 
+    # ── Phase 1.5: Continuous SAM 2.1 Small Fallback (runs ONCE after all detection/OCR/SFX & YOLO unload) ──
+    if any(
+        getattr(r, "bubble_id", -1) == -1 and getattr(r, "sam_prompt_box", None) is not None
+        for p_data in page_data_list
+        for r in (p_data.get("valid_regions") or p_data.get("regions") or [])
+    ):
+        try:
+            from core.sam_wrapper import apply_continuous_sam_fallback
+            if progress_callback:
+                progress_callback(720, 1000, text="Refining missed bubbles with SAM 2.1...")
+            apply_continuous_sam_fallback(page_data_list, pad=3)
+        except Exception as e:
+            logger.warning("  [Phase 1.5 SAM] Continuous fallback skipped: %s", e)
+
     # ── Phase 2: Chapter-Wide Batch Translation ──────────────────────────────
     if cfg.get("translation_engine") == "manual":
         logger.info("  Manual mode: skipping translation phase.")
@@ -1832,6 +1846,8 @@ def _save_session_data(
             "h":               region.h,
             "mask_pts":        getattr(region, "mask_pts", None),
             "text_mask_pts":   getattr(region, "text_mask_pts", None),
+            "rotated_box":     getattr(region, "rotated_box", None),
+            "text_tilt_deg":   getattr(region, "text_tilt_deg", None),
             "is_bubble":       bool(getattr(region, "bubble_id", -1) != -1 or getattr(region, "is_bubble_text", False)),
             # All bubbles detected by bubble detector are treated as "in bubble"
             # Use conservative threshold. If no metadata, assume it's real content.
